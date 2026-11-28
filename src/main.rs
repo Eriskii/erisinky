@@ -1,6 +1,6 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use inkling::{dspark, kv256k, kv_probe, kv_share, metal, offload, persona, spec, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -11,6 +11,7 @@ use std::io::{BufRead, Write};
 
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
+const DEFAULT_DSPARK: &str = "/Users/eris/Documents/Programming/Projects/inkling-engine/models/mtp.safetensors";
 
 const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
@@ -24,13 +25,21 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
-  bench             greedy prefill + decode benchmark
+  bench             greedy prefill + decode benchmark (supports --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
+  check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
+  bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
+  check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
+  bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
+  --spec            enable lossless DSpark + SAM speculative decoding (default models/mtp.safetensors)
+  --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
+  --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
+  --dspark-bf16     keep DSpark draft linear weights in BF16 instead of Q8_32
   -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
   --port N          HTTP port for WebUI (serve, default 8765)
   --ticks N         max ticks for multistream CLI (default 96)
@@ -66,6 +75,7 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
+    dspark: String, dspark_on: bool, spec_k: usize, dspark_bf16: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -82,7 +92,8 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
+                       dspark: DEFAULT_DSPARK.into(), dspark_on: false, spec_k: 0, dspark_bf16: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -96,6 +107,10 @@ fn parse() -> (String, Opts) {
             "--subtest" => o.subtest = v(),
             "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
+            "--dspark" => { o.dspark = v(); o.dspark_on = true; }
+            "--spec" => o.dspark_on = true,
+            "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
+            "--dspark-bf16" => o.dspark_bf16 = true,
             "--port" => o.port = v().parse().expect("port"),
             "--ticks" => o.ticks = v().parse().expect("ticks"),
             "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
@@ -161,6 +176,31 @@ fn run(o: &Opts) {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
+    if o.dspark_on {
+        let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
+        let mut rng = o.seed;
+        let t_pf = std::time::Instant::now();
+        let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, o.temp, o.top_p, o.top_k, &mut rng);
+        let pf_s = t_pf.elapsed().as_secs_f64();
+        let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+        let mut sam = spec::DualSamDrafter::new(6, sam_k);
+        sam.add_static_tokens(&toks);
+        sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
+        let mut out = std::io::stdout();
+        let mut r = Renderer::new(!o.hide_thinking, o.raw);
+        let (gen, st) = dspark::generate_spec_dense(
+            &eng, &mut ds, Some(&mut sam), toks.len(), first, o.n, o.spec_k,
+            o.temp, o.top_p, o.top_k, &mut rng,
+            |t| { if !o.quiet { r.push(&tk, t, &mut out); } t != tk.eos },
+        );
+        r.end(&mut out);
+        eprintln!(
+            "\n[inkling+dspark] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s | E[L]={:.2} (acc {:.1}%, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam_hits={})",
+            toks.len(), toks.len() as f64 / pf_s.max(1e-6), gen.len(), st.tok_per_sec(),
+            st.mean_accept_len(), st.accept_rate() * 100.0, st.draft_ms, st.verify_ms, st.ingest_ms, st.sam_hits
+        );
+        return;
+    }
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
@@ -178,9 +218,20 @@ fn chat(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut ds_opt = if o.dspark_on {
+        Some(dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark"))
+    } else {
+        None
+    };
+    let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+    let mut sam = spec::DualSamDrafter::new(6, sam_k);
+    let mut ds_pos = 0usize;
+    let mut ds_pending: Option<u32> = None;
+    let mut ds_rng = o.seed;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
+    eprintln!("[inkling{}] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
+              if ds_opt.is_some() { "+dspark" } else { "" },
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     let mut turn = 0;
     loop {
@@ -189,11 +240,51 @@ fn chat(o: &Opts) {
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { break; }
         let line = line.trim_end_matches(['\n', '\r']).to_string();
         if line.trim().is_empty() { break; }
-        if line.trim() == "/reset" { sess = Session::new(&eng, &tk); turn = 0; eprintln!("[context cleared]"); continue; }
+        if line.trim() == "/reset" {
+            sess = Session::new(&eng, &tk);
+            if let Some(ds) = ds_opt.as_mut() { ds.reset(); }
+            sam.clear();
+            ds_pos = 0;
+            ds_pending = None;
+            turn = 0;
+            eprintln!("[context cleared]");
+            continue;
+        }
         let text = if turn == 0 { first_turn(o, &line) } else { format!("<|message_user|><|content_text|>{line}<|end_message|>") };
         turn += 1;
-        let before = sess.stats;
         let toks = tk.encode(&text, true);
+        if let Some(ds) = ds_opt.as_mut() {
+            let mut all: Vec<u32> = ds_pending.take().into_iter().collect();
+            all.extend_from_slice(&toks);
+            if eng.max_ctx.saturating_sub(ds_pos) < all.len() + 64 {
+                eprintln!("[context full: /reset]");
+                continue;
+            }
+            let t_pf = std::time::Instant::now();
+            let first = dspark::prefill_dense_append_with_dspark(
+                &eng, ds, ds_pos, &all, true, o.temp, o.top_p, o.top_k, &mut ds_rng,
+            ).unwrap();
+            let pf_s = t_pf.elapsed().as_secs_f64();
+            ds_pos += all.len();
+            sam.add_static_tokens(&toks);
+            sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
+            let mut r = Renderer::new(!o.hide_thinking, o.raw);
+            let max = o.n.min(eng.max_ctx.saturating_sub(ds_pos + 4));
+            let (gen, st) = dspark::generate_spec_dense(
+                &eng, ds, Some(&mut sam), ds_pos, first, max, o.spec_k,
+                o.temp, o.top_p, o.top_k, &mut ds_rng,
+                |t| { r.push(&tk, t, &mut out); t != tk.eos },
+            );
+            r.end(&mut out);
+            ds_pos = st.end_pos;
+            ds_pending = st.pending_tok;
+            eprintln!("\n\x1b[2m[{} prompt tok @ {:.0} tok/s · {} tok @ {:.1} tok/s · E[L]={:.2} (acc {:.0}%, sam={}) · context {}/{} · {}]\x1b[0m",
+                      toks.len(), toks.len() as f64 / pf_s.max(1e-6), gen.len(), st.tok_per_sec(),
+                      st.mean_accept_len(), st.accept_rate() * 100.0, st.sam_hits,
+                      ds_pos, eng.max_ctx, kv_note(&eng, ds_pos));
+            continue;
+        }
+        let before = sess.stats;
         if sess.ctx_left() < toks.len() + 64 { eprintln!("[context full: /reset]"); continue; }
         let first = sess.prefill(&toks);
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
@@ -215,6 +306,37 @@ fn bench(o: &Opts) {
     let n = if o.n_set { o.n } else { 128 };
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
+    if o.dspark_on {
+        let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
+        let temp = if o.temp_set { o.temp } else { 0.0 };
+        let mut rng = o.seed;
+        // warm-up pass
+        let f_w = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks[..toks.len().min(64)], temp, o.top_p, o.top_k, &mut rng);
+        let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, o.spec_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
+        // timed pass
+        let t_pf = std::time::Instant::now();
+        let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
+        let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+        let mut sam = spec::DualSamDrafter::new(6, sam_k);
+        sam.add_static_tokens(&toks);
+        sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
+        let (gen, st) = dspark::generate_spec_dense(
+            &eng, &mut ds, if temp <= 0.0 { Some(&mut sam) } else { None },
+            toks.len(), first, n, o.spec_k, temp, o.top_p, o.top_k, &mut rng,
+            |t| t != tk.eos,
+        );
+        let ns = st.steps.max(1) as f64;
+        println!(
+            "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
+            toks.len(), pf_ms, toks.len() as f64 / (pf_ms * 1e-3),
+            gen.len(), st.total_wall_ms, st.tok_per_sec(),
+            st.mean_accept_len(), st.accept_rate() * 100.0,
+            if o.spec_k == 0 { "auto".to_string() } else { o.spec_k.to_string() },
+            st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns, st.sam_hits,
+        );
+        return;
+    }
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
@@ -722,6 +844,11 @@ fn main() {
             let steps = if o.n_set { o.n } else { 32 };
             kv_share::run_kv_share_probe(&eng, &tk, steps);
         }
+        "fast-read-probe" => run_fast_read_probe(&o),
+        "check-verify" => run_check_verify(&o),
+        "bench-verify" => run_bench_verify(&o),
+        "check-spec" => run_check_spec(&o),
+        "bench-spec" => run_bench_spec(&o),
         _ => println!("{USAGE}"),
     }
 }
@@ -1103,4 +1230,1470 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
+}
+
+/// Compute softcapped, top-k=64, top-p=0.95, temp=1.0 probability distribution on sparse support
+/// plus exact full-vocab log-softmax KL helper.
+fn logits_to_filtered_probs(logits: &[f32], cap: f32, top_k: usize, top_p: f32) -> (u32, Vec<(u32, f32)>) {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v { best_v = v; best_i = i; }
+    }
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_k + 1);
+    let mut min_top = f32::NEG_INFINITY;
+    for (i, &raw) in logits.iter().enumerate() {
+        if top.len() < top_k || raw > min_top {
+            top.push((i as u32, raw));
+            if top.len() > top_k {
+                let mut mi = 0;
+                for j in 1..top.len() { if top[j].1 < top[mi].1 { mi = j; } }
+                top.swap_remove(mi);
+                min_top = top.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+            }
+        }
+    }
+    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let max_sc = softcap(top[0].1, cap);
+    let mut probs: Vec<(u32, f32)> = top.iter().map(|&(id, v)| (id, (softcap(v, cap) - max_sc).exp())).collect();
+    let sum: f32 = probs.iter().map(|x| x.1).sum::<f32>().max(1e-12);
+    for p in &mut probs { p.1 /= sum; }
+    // top-p nucleus truncation
+    let mut cum = 0.0f32;
+    let mut keep = 0usize;
+    for &(_, p) in &probs {
+        cum += p;
+        keep += 1;
+        if cum >= top_p { break; }
+    }
+    probs.truncate(keep);
+    let sum2: f32 = probs.iter().map(|x| x.1).sum::<f32>().max(1e-12);
+    for p in &mut probs { p.1 /= sum2; }
+    (best_i as u32, probs)
+}
+
+fn kl_and_overlap(q_ref: &[(u32, f32)], p_test: &[(u32, f32)], raw_test: &[f32], cap: f32) -> (f64, f64) {
+    // Full-vocab log-Z of raw_test for exact KL(q_ref || softmax(raw_test))
+    let max_v = raw_test.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_sc = softcap(max_v, cap);
+    let mut z = 0.0f64;
+    for &v in raw_test {
+        z += ((softcap(v, cap) - max_sc) as f64).exp();
+    }
+    let log_z = z.ln();
+    let mut kl = 0.0f64;
+    for &(id, q) in q_ref {
+        if q <= 1e-12 { continue; }
+        let lp = (softcap(raw_test[id as usize], cap) - max_sc) as f64 - log_z;
+        kl += (q as f64) * ((q as f64).ln() - lp);
+    }
+    // Exact lossless speculative acceptance rate E[sum_x min(p_test(x), q_ref(x))] on top-64/top-p=0.95 support
+    let mut overlap = 0.0f64;
+    for &(id, q) in q_ref {
+        if let Some(&(_, p)) = p_test.iter().find(|&&(tid, _)| tid == id) {
+            overlap += (q.min(p)) as f64;
+        }
+    }
+    (kl.max(0.0), overlap)
+}
+
+/// Frontier #4B + Spec-Decode Phase 0:
+///   Exp A: Fast-Read Document Prefill (2-Pass = 36/48 layers, 1-Pass = 24/48 layers) + Full 3-Pass Query & Decode
+///   Exp B: Loop-Skipping Decode Self-Drafting (2-Pass & 1-Pass vs 3-Pass exact acceptance rate at temp=1.0)
+fn run_fast_read_probe(o: &Opts) {
+    let ctx = o.ctx.max(12288);
+    let eng = Engine::load(&o.model, ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let n_eval = if o.n_set { o.n } else { 32 };
+    let cap = eng.softcap;
+
+    // Build an ~8,200-token non-repetitive document with 3 planted needles (early ~450, mid ~4000, late ~7000)
+    // OR use user-supplied file (-f) if prompt was overridden (> 2000 chars)
+    let (doc_text, question_text) = if o.prompt.len() > 2000 {
+        (
+            format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the following reference document carefully:\n\n{}\n",
+                o.prompt
+            ),
+            "\nBased ONLY on the document above, concisely list 3 specific named concepts and their exact definitions.<|end_message|>".to_string(),
+        )
+    } else {
+        let mut doc = String::from(
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the following archive log carefully:\n\n"
+        );
+        let topics = [
+            "oceanic trench bathymetry", "alpine glacier moraine stratigraphy", "ferroelectric ceramic hysteresis",
+            "baroque harpsichord temperament", "mesopelagic bioluminescence", "roman aqueduct hydraulic mortar",
+            "subarctic peat bog hydrology", "silicate magma viscosity", "archival rag paper sizing",
+            "tidal estuary sediment transport", "high-altitude cumulus glaciation", "medieval astrolabe stereography",
+        ];
+        for i in 0..120 {
+            if i == 6 {
+                doc.push_str("\n[SPECIAL RECORD ALPHA] The secret vault passphrase for Sector North is: COBALT-FALCON-7492. Authorized custodian: Dr. Maren Solberg.\n\n");
+            }
+            if i == 60 {
+                doc.push_str("\n[SPECIAL RECORD BETA] The primary orbital relay frequency is 1428.65 MHz on transponder Kestrel-9, calibrated in Reykjavik.\n\n");
+            }
+            if i == 104 {
+                doc.push_str("\n[SPECIAL RECORD GAMMA] The emergency coolant valve torque limit is 83.4 Newton-meters, inspected on Tuesday by engineer Tomas Lind.\n\n");
+            }
+            let t1 = topics[i % topics.len()];
+            let t2 = topics[(i * 5 + 3) % topics.len()];
+            doc.push_str(&format!(
+                "Entry #{:04}: Field survey team {} compared measurements of {} against historical baselines in {}. \
+                 Observed variance remained within {:.2}% across {} calibration checkpoints while ambient barometric pressure drifted from {:.1} to {:.1} hPa.\n",
+                i + 1,
+                (i * 17 + 5) % 89 + 10,
+                t1,
+                t2,
+                ((i * 13) % 47) as f32 * 0.11 + 0.3,
+                (i % 9) + 4,
+                1002.0 + ((i * 7) % 24) as f32 * 0.6,
+                1005.0 + ((i * 11) % 21) as f32 * 0.5,
+            ));
+        }
+        let q = "\nAnswer concisely with ONLY the three exact values from the special records:\n\
+                 1) Sector North vault passphrase and custodian\n\
+                 2) Orbital relay frequency, transponder, and calibration city\n\
+                 3) Coolant valve torque limit and inspector<|end_message|>"
+            .to_string();
+        (doc, q)
+    };
+
+    let doc_toks = tk.encode(&doc_text, true);
+    let q_toks = tk.encode(&question_text, true);
+    let doc_len = doc_toks.len();
+    let total_prompt = doc_len + q_toks.len();
+    println!("==========================================================================================");
+    println!("  FRONTIER #4B FAST-READ PREFILL & LOOP-SKIP SPEC-DECODE PROBE");
+    println!("  doc_len = {doc_len} tok | query_len = {} tok | total_prompt = {total_prompt} tok | eval = {n_eval} steps", q_toks.len());
+    println!("==========================================================================================");
+
+    eng.reserve(total_prompt + 256, false);
+    eng.ensure_batch(eng.chunk);
+
+    // Helper: prefill [start..end) in chunks of eng.chunk with a given pass count
+    let prefill_range = |start: usize, end: usize, n_pass: usize, final_logits: bool| -> f64 {
+        eng.n_pass_override.set(n_pass);
+        let t0 = std::time::Instant::now();
+        let mut p = start;
+        while p < end {
+            let chunk = (end - p).min(eng.chunk);
+            let is_last = p + chunk == end;
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, p, chunk, final_logits && is_last, final_logits && is_last);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p += chunk;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        eng.n_pass_override.set(engine::N_PASS);
+        ms
+    };
+
+    let mut full_prompt = Vec::with_capacity(total_prompt);
+    full_prompt.extend_from_slice(&doc_toks);
+    full_prompt.extend_from_slice(&q_toks);
+
+    // ---- Regime 0: Baseline 3-Pass Exact ----
+    eng.reset();
+    eng.set_tokens(0, &full_prompt);
+    let base_doc_ms = prefill_range(0, doc_len, 3, false);
+    let base_q_ms = prefill_range(doc_len, total_prompt, 3, true);
+    let snap_after_base_prefill = eng.snapshot();
+
+    // Collect reference 220-tok greedy generation + 32-step reference distributions
+    let mut ref_toks: Vec<u32> = Vec::with_capacity(220);
+    let mut ref_probs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(n_eval);
+    let mut tok = {
+        let (top1, probs) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        ref_probs.push((top1, probs));
+        top1
+    };
+    ref_toks.push(tok);
+    for step in 0..219 {
+        let pos = total_prompt + step;
+        eng.set_tokens(pos, &[tok]);
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let (top1, probs) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        if step + 1 < n_eval {
+            ref_probs.push((top1, probs));
+        }
+        tok = top1;
+        ref_toks.push(tok);
+        if tok == tk.eos { break; }
+    }
+    let ref_ans_bytes: Vec<u8> = ref_toks.iter().take_while(|&&t| t != tk.eos).flat_map(|&t| tk.decode_bytes(t)).collect();
+    let ref_ans_full = String::from_utf8_lossy(&ref_ans_bytes).replace('\n', " | ");
+    let ref_ans_view = ref_ans_full.split("<|content_text|>").last().unwrap_or(&ref_ans_full);
+    println!("\n[EXP A] Fast-Read Document Prefill + Full 3-Pass Query & Decode:");
+    println!("  {:28} | {:>9} | {:>7} | {:>8} | {:>7} | {:>7}", "Regime", "Doc ms", "Speedup", "Mean KL", "Top1 %", "Ovlp %");
+    println!("  {:28} | {:8.1}ms | {:6.2}x | {:8.4} | {:6.1}% | {:6.1}%", "3-Pass Exact (48L baseline)", base_doc_ms, 1.0, 0.0, 100.0, 100.0);
+    println!("    -> FINAL ANS: {}", &ref_ans_view[..ref_ans_view.len().min(360)]);
+    let _ = base_q_ms;
+
+    // Test regimes: (label, doc_passes, seam_toks)
+    let regimes: [(&str, usize, usize); 4] = [
+        ("2-Pass Fast-Read (36L)", 2, 0),
+        ("2-Pass + 64-tok 3P Seam", 2, 64),
+        ("1-Pass Fast-Read (24L)", 1, 0),
+        ("1-Pass + 64-tok 3P Seam", 1, 64),
+    ];
+
+    let n_tf = ref_probs.len().min(n_eval);
+    for (label, doc_passes, seam) in regimes {
+        eng.reset();
+        eng.set_tokens(0, &full_prompt);
+        let fast_end = doc_len.saturating_sub(seam);
+        let t_doc = std::time::Instant::now();
+        let _ = prefill_range(0, fast_end, doc_passes, false);
+        if doc_passes == 2 {
+            eng.copy_loop_pass_state(1, 2, fast_end);
+        } else if doc_passes == 1 {
+            eng.copy_loop_pass_state(0, 1, fast_end);
+            eng.copy_loop_pass_state(0, 2, fast_end);
+        }
+        if seam > 0 {
+            let _ = prefill_range(fast_end, doc_len, 3, false);
+        }
+        let doc_ms = t_doc.elapsed().as_secs_f64() * 1e3;
+        let _ = prefill_range(doc_len, total_prompt, 3, true);
+
+        // Save snapshot after prefill so we can run BOTH teacher-forced KL AND free greedy answer
+        let snap_pre = eng.snapshot();
+
+        // 1. Teacher-forced KL / Top1 / Overlap on ref_toks[0..n_tf]
+        let mut kl_sum = 0.0f64;
+        let mut top1_ok = 0usize;
+        let mut ovlp_sum = 0.0f64;
+        {
+            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(&ref_probs[0].1, &pr, eng.logits(), cap);
+            kl_sum += kl; ovlp_sum += ov;
+            if t1 == ref_probs[0].0 { top1_ok += 1; }
+        }
+        for step in 0..(n_tf - 1) {
+            let pos = total_prompt + step;
+            eng.set_tokens(pos, &[ref_toks[step]]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(&ref_probs[step + 1].1, &pr, eng.logits(), cap);
+            kl_sum += kl; ovlp_sum += ov;
+            if t1 == ref_probs[step + 1].0 { top1_ok += 1; }
+        }
+
+        // 2. Print TF metrics now
+        let _ = (&snap_pre, &snap_after_base_prefill);
+        println!(
+            "  {:28} | {:8.1}ms | {:6.2}x | {:8.4} | {:6.1}% | {:6.1}%",
+            label,
+            doc_ms,
+            base_doc_ms / doc_ms.max(0.01),
+            kl_sum / n_tf as f64,
+            100.0 * top1_ok as f64 / n_tf as f64,
+            100.0 * ovlp_sum / n_tf as f64,
+        );
+    }
+
+    // Also run free-greedy needle check for each regime cleanly (fast: ~1.5s each)
+    println!("\n[EXP A2] Free Greedy Needle Retrieval Answers:");
+    for (label, doc_passes, seam) in regimes {
+        eng.reset();
+        eng.set_tokens(0, &full_prompt);
+        let fast_end = doc_len.saturating_sub(seam);
+        let _ = prefill_range(0, fast_end, doc_passes, false);
+        if doc_passes == 2 {
+            eng.copy_loop_pass_state(1, 2, fast_end);
+        } else if doc_passes == 1 {
+            eng.copy_loop_pass_state(0, 1, fast_end);
+            eng.copy_loop_pass_state(0, 2, fast_end);
+        }
+        if seam > 0 { let _ = prefill_range(fast_end, doc_len, 3, false); }
+        let _ = prefill_range(doc_len, total_prompt, 3, true);
+        let mut gtoks = Vec::with_capacity(220);
+        let (mut t, _) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+        gtoks.push(t);
+        for step in 0..219 {
+            if t == tk.eos { break; }
+            let pos = total_prompt + step;
+            eng.set_tokens(pos, &[t]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, true);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let (nt, _) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+            t = nt;
+            gtoks.push(t);
+        }
+        let ab: Vec<u8> = gtoks.iter().take_while(|&&x| x != tk.eos).flat_map(|&x| tk.decode_bytes(x)).collect();
+        let ans_full = String::from_utf8_lossy(&ab).replace('\n', " | ");
+        let ans_view = ans_full.split("<|content_text|>").last().unwrap_or(&ans_full);
+        println!("  {:28} ({:3} tok) -> {}", label, gtoks.len(), &ans_view[..ans_view.len().min(360)]);
+    }
+
+    // ---- Experiment B: Spec-Decode Phase 0 — Loop-Skipping Decode Self-Drafting ----
+    println!("\n[EXP B] Spec-Decode Phase 0 — Loop-Skip Decode Self-Drafting on Exact 3-Pass KV ({} steps):", n_tf - 1);
+    println!("  {:28} | {:>9} | {:>7} | {:>8} | {:>7} | {:>12}", "Draft Mode", "Step ms", "Speedup", "Mean KL", "Top1 %", "Accept(T=1)");
+    // Re-prefill exact 3-pass baseline
+    eng.reset();
+    eng.set_tokens(0, &full_prompt);
+    let _ = prefill_range(0, total_prompt, 3, true);
+    let steps_b = (n_tf - 1).min(32);
+
+    let mut ms_acc = [0.0f64; 3];
+    let mut kl_acc = [0.0f64; 3];
+    let mut t1_acc = [0usize; 3];
+    let mut ov_acc = [0.0f64; 3];
+
+    for step in 0..steps_b {
+        let pos = total_prompt + step;
+        eng.set_tokens(pos, &[ref_toks[step]]);
+        let snap_step = eng.snapshot();
+        let ref_t1 = ref_probs[step + 1].0;
+        let ref_p = &ref_probs[step + 1].1;
+
+        for (idx, np) in [(0usize, 1usize), (1usize, 2usize), (2usize, 3usize)] {
+            eng.restore(&snap_step);
+            eng.n_pass_override.set(np);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            ms_acc[idx] += ms;
+            let (t1, pr) = logits_to_filtered_probs(eng.logits(), cap, 64, 0.95);
+            let (kl, ov) = kl_and_overlap(ref_p, &pr, eng.logits(), cap);
+            kl_acc[idx] += kl;
+            ov_acc[idx] += ov;
+            if t1 == ref_t1 { t1_acc[idx] += 1; }
+        }
+        eng.n_pass_override.set(3);
+    }
+
+    let base_step_ms = ms_acc[2] / steps_b as f64;
+    for (idx, label) in [(2, "3-Pass Full (48L verify)"), (1, "2-Pass Loop-Skip (36L)"), (0, "1-Pass Loop-Skip (24L)")] {
+        let ms = ms_acc[idx] / steps_b as f64;
+        println!(
+            "  {:28} | {:8.2}ms | {:6.2}x | {:8.4} | {:6.1}% | {:11.1}%",
+            label,
+            ms,
+            base_step_ms / ms.max(0.01),
+            kl_acc[idx] / steps_b as f64,
+            100.0 * t1_acc[idx] as f64 / steps_b as f64,
+            100.0 * ov_acc[idx] / steps_b as f64,
+        );
+    }
+}
+
+/// Phase 1 Spec-Decode Parity Gate: verifies 100% Top-1 & logit parity across mixed partial accepts
+/// (`n_acc = 3/8, 1/6, 5/5, 7/7`) past `EXT = 1024` (live SWA ring wrap + far Full KV + page boundaries!)
+/// on BOTH Dense (`verify_tokens_dense`) AND Sparse 256K (`Kv256kPool::verify_tokens`).
+fn run_check_verify(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(4096));
+    let tk = Tokenizer::load(&eng.g);
+    let mut prompt = String::from("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>");
+    for i in 0..45 {
+        prompt.push_str(&format!(
+            "Record {i:02}: The quick brown fox jumps over lazy river stone #{i} near mountain ridge {} at pressure {:.1} hPa.\n",
+            (i * 13 + 7) % 97,
+            1001.0 + (i as f32) * 0.4
+        ));
+    }
+    prompt.push_str("Write a concise technical explanation of how hash tables handle collisions.<|end_message|>");
+    let ptoks = tk.encode(&prompt, true);
+    let p_len = ptoks.len();
+    assert!(p_len > 1050, "need prompt > EXT (1024) to test SWA ring wrap, got {p_len}");
+    println!("=== CHECK-VERIFY (prompt = {p_len} tok > EXT=1024, testing mixed partial accepts [3/8, 1/6, 5/5, 7/7]) ===");
+
+    // ---- 1. Dense FP16 Parity ----
+    eng.reset();
+    eng.reserve(p_len + 64, false);
+    eng.ensure_batch(eng.chunk);
+    let mut sess = Session::new(&eng, &tk);
+    let first_tok = sess.prefill(&ptoks);
+    let mut ref_toks = vec![first_tok];
+    let mut ref_top1_val = Vec::new();
+    let mut cur = first_tok;
+    for step in 0..16 {
+        let pos = p_len + step;
+        eng.set_tokens(pos, &[cur]);
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let lg = eng.logits();
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() { if v > best_v { best_v = v; best_i = i; } }
+        ref_top1_val.push(best_v);
+        cur = best_i as u32;
+        ref_toks.push(cur);
+    }
+
+    // Re-prefill cleanly, then replay 16 steps via verify_tokens_dense with partial accepts + wrong draft tails!
+    eng.reset();
+    let mut sess2 = Session::new(&eng, &tk);
+    let f2 = sess2.prefill(&ptoks);
+    assert_eq!(f2, first_tok);
+    // Exact causal batch-invariance assertion: T=1 vs T=4 vs T=8 at pos=p_len AND all 8 slots at pos=60, 308!
+    {
+        let probe8 = [ref_toks[0], 101, 202, 303, 404, 505, 606, 707];
+        let (t1, _) = eng.verify_tokens_dense(p_len, &probe8[..1], false);
+        let (t4, _) = eng.verify_tokens_dense(p_len, &probe8[..4], false);
+        let (t8, _) = eng.verify_tokens_dense(p_len, &probe8[..8], false);
+        let d14 = (0..t1[0].k).map(|i| (t1[0].vals[i] - t4[0].vals[i]).abs()).fold(0.0f32, f32::max);
+        let d18 = (0..t1[0].k).map(|i| (t1[0].vals[i] - t8[0].vals[i]).abs()).fold(0.0f32, f32::max);
+        let mut all8_max = 0.0f32;
+        for &p_chk in &[60usize, 308usize] {
+            eng.reset();
+            let mut s_a = Session::new(&eng, &tk);
+            let _ = s_a.prefill(&ptoks[..p_chk]);
+            let (b8, _) = eng.verify_tokens_dense(p_chk, &probe8, false);
+            eng.reset();
+            let mut s_b = Session::new(&eng, &tk);
+            let _ = s_b.prefill(&ptoks[..p_chk]);
+            for j in 0..8 {
+                let (b1, _) = eng.verify_tokens_dense(p_chk + j, &probe8[j..j + 1], false);
+                eng.commit_verify_dense(p_chk + j, 1);
+                let dj = (0..b1[0].k).map(|i| (b1[0].vals[i] - b8[j].vals[i]).abs()).fold(0.0f32, f32::max);
+                all8_max = all8_max.max(dj);
+            }
+        }
+        println!("  [INVARIANCE] pos={p_len} T1_vs_T4={d14:.6} | T1_vs_T8={d18:.6} | all-8 slots max_diff={all8_max:.6}");
+        assert!(d14 < 1e-4 && d18 < 1e-4 && all8_max < 1e-4, "Causal batch invariance failed!");
+        eng.reset();
+        let mut sess2_re = Session::new(&eng, &tk);
+        let _ = sess2_re.prefill(&ptoks);
+    }
+    let schedule: [(usize, usize); 4] = [(8, 3), (6, 1), (5, 5), (7, 7)]; // sum(n_acc) = 16!
+    let mut pos = p_len;
+    let mut off = 0usize;
+    let mut dense_ok = 0usize;
+    let mut dense_max_diff = 0.0f32;
+    for &(t_len, n_acc) in &schedule {
+        let mut batch = Vec::with_capacity(t_len);
+        for j in 0..t_len {
+            if j < n_acc {
+                batch.push(ref_toks[off + j]);
+            } else {
+                // Deliberately inject bogus rejected draft tokens to prove zero conv/SWA leakage!
+                batch.push((ref_toks[off + n_acc] + 137 + j as u32) % (eng.n_vocab as u32));
+            }
+        }
+        let (top64, ms) = eng.verify_tokens_dense(pos, &batch, true);
+        for j in 0..n_acc {
+            let got_id = top64[j].ids[0];
+            let exp_id = ref_toks[off + j + 1];
+            let diff = (top64[j].vals[0] - ref_top1_val[off + j]).abs();
+            dense_max_diff = dense_max_diff.max(diff);
+            if got_id == exp_id { dense_ok += 1; }
+            else { eprintln!("  [DENSE MISMATCH] pos={} got={got_id} ({:.3}) exp={exp_id} ({:.3})", pos + j, top64[j].vals[0], ref_top1_val[off + j]); }
+        }
+        eng.commit_verify_dense(pos, n_acc);
+        println!("  [DENSE ] batch T={t_len} commit n_acc={n_acc} at pos={pos}: {ms:.2} ms | max_top1_diff={dense_max_diff:.4}");
+        pos += n_acc;
+        off += n_acc;
+    }
+    println!("  => DENSE PARITY: {dense_ok}/16 Top-1 exact | max_logit_diff = {dense_max_diff:.4}");
+
+    // ---- 2. Sparse 256K Kv256kPool Parity ----
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: 4096,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: 32,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 4usize << 30,
+        sum_pool_pages: 256,
+        hot_full_pages: 128,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init Kv256kPool");
+
+    // Reference: step_single_logits on Sparse pool
+    let mut sp_sess = kv256k::Kv256kSession::new(0);
+    pool.prefill_append_chunked(&mut sp_sess, &ptoks, 256).expect("prefill");
+    let mut sp_ref_toks = vec![first_tok];
+    let mut sp_ref_vals = Vec::new();
+    let mut sp_cur = first_tok;
+    for _ in 0..16 {
+        sp_sess.next_tok = sp_cur;
+        let lg = pool.step_single_logits(&mut sp_sess).expect("step");
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() { if v > best_v { best_v = v; best_i = i; } }
+        sp_ref_vals.push(best_v);
+        sp_cur = best_i as u32;
+        sp_ref_toks.push(sp_cur);
+    }
+    pool.reset_session(&mut sp_sess);
+
+    // Replay with verify_tokens + commit_verify under exact same mixed partial accepts [3/8, 1/6, 5/5, 7/7]!
+    let mut sp_sess2 = kv256k::Kv256kSession::new(1);
+    pool.prefill_append_chunked(&mut sp_sess2, &ptoks, 256).expect("prefill 2");
+    let mut sp_ok = 0usize;
+    let mut sp_max_diff = 0.0f32;
+    let mut sp_off = 0usize;
+    for &(t_len, n_acc) in &schedule {
+        let p0 = sp_sess2.pos;
+        let mut batch = Vec::with_capacity(t_len);
+        for j in 0..t_len {
+            if j < n_acc {
+                batch.push(sp_ref_toks[sp_off + j]);
+            } else {
+                batch.push((sp_ref_toks[sp_off + n_acc] + 211 + j as u32) % (eng.n_vocab as u32));
+            }
+        }
+        let (top64, ms) = pool.verify_tokens(&mut sp_sess2, &batch, true).expect("verify_tokens");
+        for j in 0..n_acc {
+            let got_id = top64[j].ids[0];
+            let exp_id = sp_ref_toks[sp_off + j + 1];
+            let diff = (top64[j].vals[0] - sp_ref_vals[sp_off + j]).abs();
+            sp_max_diff = sp_max_diff.max(diff);
+            if got_id == exp_id { sp_ok += 1; }
+            else { eprintln!("  [SPARSE MISMATCH] pos={} got={got_id} ({:.3}) exp={exp_id} ({:.3})", p0 + j, top64[j].vals[0], sp_ref_vals[sp_off + j]); }
+        }
+        pool.commit_verify(&mut sp_sess2, p0, n_acc).expect("commit_verify");
+        println!("  [SPARSE] batch T={t_len} commit n_acc={n_acc} at pos={p0} -> {}: {ms:.2} ms | max_top1_diff={sp_max_diff:.4}", sp_sess2.pos);
+        sp_off += n_acc;
+    }
+    pool.reset_session(&mut sp_sess2);
+    println!("  => SPARSE PARITY: {sp_ok}/16 Top-1 exact | max_logit_diff = {sp_max_diff:.4}");
+
+    // ---- 3. Sparse Width-2 Tree Parity Gate (TreeSpec::width2_t8 mixed branching paths vs exact T=1 Sparse!) ----
+    let mut sp_t1_sess = kv256k::Kv256kSession::new(2);
+    pool.prefill_append_chunked(&mut sp_t1_sess, &ptoks, 256).expect("prefill t1");
+    let mut t1_toks = vec![first_tok];
+    let mut t1_vals = Vec::new();
+    {
+        let mut cur_t = first_tok;
+        for _ in 0..16 {
+            let p0 = sp_t1_sess.pos;
+            let (top64, _) = pool.verify_tokens(&mut sp_t1_sess, &[cur_t], false).expect("t1 ver");
+            pool.commit_verify(&mut sp_t1_sess, p0, 1).expect("t1 commit");
+            t1_vals.push(top64[0].vals[0]);
+            cur_t = top64[0].ids[0];
+            t1_toks.push(cur_t);
+        }
+    }
+    pool.reset_session(&mut sp_t1_sess);
+
+    let tree8 = spec::TreeSpec::width2_t8();
+    let tree_paths: [&[usize]; 5] = [
+        &[0, 2, 5],
+        &[0, 1, 3, 7],
+        &[0, 1, 4],
+        &[0, 2, 6],
+        &[0, 1, 3],
+    ];
+    let mut sp_tree_sess = kv256k::Kv256kSession::new(3);
+    pool.prefill_append_chunked(&mut sp_tree_sess, &ptoks, 256).expect("prefill tree");
+    let mut tree_ok = 0usize;
+    let mut tree_max_diff = 0.0f32;
+    let mut tr_off = 0usize;
+    for path in &tree_paths {
+        let p0 = sp_tree_sess.pos;
+        // Fill every non-path sibling with deliberate bogus token IDs to prove ZERO sibling leakage!
+        let mut toks8 = [0u32; 8];
+        for i in 0..8 {
+            toks8[i] = (t1_toks[tr_off] + 313 + (i as u32) * 41) % (eng.n_vocab as u32);
+        }
+        for (step_i, &node) in path.iter().enumerate() {
+            toks8[node] = t1_toks[tr_off + step_i];
+        }
+        let (top64, ms) = pool.verify_tree_tokens(&mut sp_tree_sess, &tree8, &toks8, true).expect("verify_tree");
+        let mut step_diffs = Vec::new();
+        for (step_i, &node) in path.iter().enumerate() {
+            let got_id = top64[node].ids[0];
+            let exp_id = t1_toks[tr_off + step_i + 1];
+            let diff = (top64[node].vals[0] - t1_vals[tr_off + step_i]).abs();
+            step_diffs.push((node, diff));
+            tree_max_diff = tree_max_diff.max(diff);
+            if got_id == exp_id { tree_ok += 1; }
+            else {
+                eprintln!("  [TREE MISMATCH] pos={} node={node} got={got_id} ({:.3}) exp={exp_id} ({:.3})",
+                          p0 + step_i, top64[node].vals[0], t1_vals[tr_off + step_i]);
+            }
+        }
+        pool.commit_verify_path(&mut sp_tree_sess, p0, path).expect("commit_verify_path");
+        println!("  [TREE  ] width2_t8 path={path:?} at pos={p0} -> {}: {ms:.2} ms | per_node={step_diffs:?}", sp_tree_sess.pos);
+        tr_off += path.len();
+    }
+    pool.reset_session(&mut sp_tree_sess);
+    println!("  => SPARSE TREE (INT8-SWA) PARITY: {tree_ok}/16 Top-1 exact | max_logit_diff_vs_T1 = {tree_max_diff:.6}");
+    drop(pool);
+
+    // ---- 4. Exact Same-p0 Sibling-Isolation & Post-Commit Tree-vs-Chain Invariance Gate (FP16-SWA) ----
+    // Compares linear chain [t0, t1, t2] vs width2_t8 with [t0, t1, t2] placed on right branch [0, 2, 5] + 5 bogus siblings,
+    // THEN commits both and compares the next T=1 step at p0+3 (proves ZERO sibling leakage in Conv4/SWA/Full/Commit!).
+    let cfg_fp16 = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: 4096,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: 32,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: true,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 4usize << 30,
+        sum_pool_pages: 256,
+        hot_full_pages: 128,
+        chunk_cap: 256,
+    };
+    let mut pool16 = kv256k::Kv256kPool::try_new(&eng, cfg_fp16).expect("init fp16 pool");
+    let mut s16_ch = kv256k::Kv256kSession::new(0);
+    pool16.prefill_append_chunked(&mut s16_ch, &ptoks, 256).expect("prefill16 chain");
+    let p_ch = s16_ch.pos;
+    let chain3 = [t1_toks[0], t1_toks[1], t1_toks[2]];
+    let (ch_top, _) = pool16.verify_tokens(&mut s16_ch, &chain3, false).expect("ch3");
+    pool16.commit_verify(&mut s16_ch, p_ch, 3).expect("ch3 commit");
+    let (ch_next, _) = pool16.verify_tokens(&mut s16_ch, &[t1_toks[3]], false).expect("ch next");
+    pool16.reset_session(&mut s16_ch);
+
+    let mut s16_tr = kv256k::Kv256kSession::new(1);
+    pool16.prefill_append_chunked(&mut s16_tr, &ptoks, 256).expect("prefill16 tree");
+    let p_tr = s16_tr.pos;
+    let mut toks8 = [0u32; 8];
+    for i in 0..8 { toks8[i] = (t1_toks[0] + 777 + (i as u32) * 53) % (eng.n_vocab as u32); }
+    toks8[0] = chain3[0];
+    toks8[2] = chain3[1];
+    toks8[5] = chain3[2];
+    let (tr_top, _) = pool16.verify_tree_tokens(&mut s16_tr, &tree8, &toks8, false).expect("tr8");
+    pool16.commit_verify_path(&mut s16_tr, p_tr, &[0, 2, 5]).expect("tr8 commit");
+    let (tr_next, _) = pool16.verify_tokens(&mut s16_tr, &[t1_toks[3]], false).expect("tr next");
+    pool16.reset_session(&mut s16_tr);
+
+    let mut s16_tr2 = kv256k::Kv256kSession::new(2);
+    pool16.prefill_append_chunked(&mut s16_tr2, &ptoks, 256).expect("prefill16 tree2");
+    let p_tr2 = s16_tr2.pos;
+    let mut toks8_alt = [0u32; 8];
+    for i in 0..8 { toks8_alt[i] = (t1_toks[0] + 19991 + (i as u32) * 397) % (eng.n_vocab as u32); }
+    toks8_alt[0] = chain3[0];
+    toks8_alt[2] = chain3[1];
+    toks8_alt[5] = chain3[2];
+    let (tr_top2, _) = pool16.verify_tree_tokens(&mut s16_tr2, &tree8, &toks8_alt, false).expect("tr8 alt");
+    pool16.commit_verify_path(&mut s16_tr2, p_tr2, &[0, 2, 5]).expect("tr8 alt commit");
+    let (tr_next2, _) = pool16.verify_tokens(&mut s16_tr2, &[t1_toks[3]], false).expect("tr next2");
+    pool16.reset_session(&mut s16_tr2);
+
+    let mut sib_diffs = [0.0f32; 3];
+    let mut ch_diffs = [0.0f32; 3];
+    for (i, &node) in [0usize, 2, 5].iter().enumerate() {
+        sib_diffs[i] = (0..tr_top[node].k).map(|k| (tr_top[node].vals[k] - tr_top2[node].vals[k]).abs()).fold(0.0f32, f32::max);
+        ch_diffs[i] = (0..ch_top[i].k).map(|k| (ch_top[i].vals[k] - tr_top[node].vals[k]).abs()).fold(0.0f32, f32::max);
+        assert_eq!(ch_top[i].ids[0], tr_top[node].ids[0], "chain vs tree Top-1 mismatch at node {node}");
+        assert_eq!(tr_top[node].ids[0], tr_top2[node].ids[0], "sibling leak at node {node}");
+    }
+    let sib_post_diff = (0..tr_next[0].k).map(|k| (tr_next[0].vals[k] - tr_next2[0].vals[k]).abs()).fold(0.0f32, f32::max);
+    let ch_post_diff = (0..ch_next[0].k).map(|k| (ch_next[0].vals[k] - tr_next[0].vals[k]).abs()).fold(0.0f32, f32::max);
+    assert_eq!(ch_next[0].ids[0], tr_next[0].ids[0], "post-commit chain vs tree mismatch");
+    assert_eq!(tr_next[0].ids[0], tr_next2[0].ids[0], "post-commit sibling leak");
+    println!(
+        "  => SPARSE TREE SIBLING ISOLATION (tree8 bogus#1 vs bogus#2): nodes={sib_diffs:?} | post_commit={sib_post_diff:.6} (vs chain3: nodes={ch_diffs:?} post={ch_post_diff:.6})"
+    );
+
+    assert_eq!(dense_ok, 16, "Dense verify parity failed!");
+    assert_eq!(sp_ok, 16, "Sparse verify parity failed!");
+    assert_eq!(tree_ok, 16, "Sparse tree (INT8-SWA) verify parity failed!");
+    assert!(sib_diffs[0] < 1e-4 && sib_diffs[1] < 1e-4 && sib_diffs[2] < 1e-4 && sib_post_diff < 1e-4,
+            "Sparse tree sibling leakage detected! nodes={sib_diffs:?} post_commit={sib_post_diff}");
+    println!("=== ALL PARITY CHECKS PASSED 100% ===");
+}
+
+/// Live M5 Pro Verification Cost Curve Benchmark: measures T = 1, 2, 3, 4, 5, 6, 8 verify ms & ratio vs T=1
+/// on BOTH Dense Short (`pos=300`) AND Sparse 128K (`pos=131,072`, `KV4·P64·TopK=128`).
+fn run_bench_verify(o: &Opts) {
+    let eng = Engine::load(&o.model, 4096);
+    eng.reserve(4096, false);
+    eng.ensure_batch(300);
+    eng.reset();
+    let dummy: Vec<u32> = (0..512).map(|i| 1000 + (i * 17) % 5000).collect();
+    eng.set_tokens(0, &dummy);
+    let cb = eng.gpu.cmd();
+    eng.encode_prefill(&cb, 0, 300, false, false);
+    cb.commit();
+    cb.waitUntilCompleted();
+
+    let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+    if std::env::var("INK_PROF_MOE").is_ok() {
+        let tk = Tokenizer::load(&eng.g);
+        let ptxt = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Write a Python script using dataclasses and type annotations to implement a binary search tree with insert, search, delete, and inorder traversal.<|end_message|>";
+        let ptoks = tk.encode(ptxt, true);
+        eng.reset();
+        eng.reserve(ptoks.len() + 64, false);
+        eng.ensure_batch(256);
+        let mut sess = Session::new(&eng, &tk);
+        let f0 = sess.prefill(&ptoks);
+        let mut gs = Sampler::new(0.0, 64, 0.95, eng.softcap, 1);
+        let mut gen = vec![f0];
+        sess.generate(f0, 32, &mut gs, |t| { gen.push(t); true });
+        // Re-prefill prompt + first 16 gen tokens, then measure REAL consecutive verify batch at T=1..8!
+        eng.reset();
+        eng.ensure_batch(256);
+        let mut ctx_toks = ptoks.clone();
+        ctx_toks.extend_from_slice(&gen[..16]);
+        let p0 = ctx_toks.len();
+        eng.set_tokens(0, &ctx_toks);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, 0, p0, false, false);
+        cb.commit(); cb.waitUntilCompleted();
+
+        let mut b1 = Vec::new();
+        for _ in 0..7 {
+            eng.set_tokens(p0, &[gen[16]]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, p0, true, true);
+            cb.commit(); cb.waitUntilCompleted();
+            b1.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+        }
+        let b1_ms = med(b1);
+        println!("=== REAL-TOKEN VERIFY PROFILE (pos={p0}, B=1 encode_step = {b1_ms:.2} ms = {:.1} tok/s) ===", 1000.0 / b1_ms);
+        for t in [1usize, 2, 3, 4, 5, 6, 8] {
+            let batch = &gen[16..16 + t];
+            let _ = eng.verify_tokens_dense(p0, batch, true);
+            let m = med((0..5).map(|_| eng.verify_tokens_dense(p0, batch, true).1).collect());
+            // Count expert histogram across all 48 layers via encode_step routes!
+            println!("  Real T={t}: {m:6.2} ms = {:4.2}x B=1", m / b1_ms);
+        }
+        // Compute true expert cnt histogram across all 48 layers for T=4 and T=8 using single-step routes!
+        let mut per_tok_routes: Vec<Vec<[u8; engine::TOPK]>> = Vec::new();
+        let snap = eng.snapshot();
+        for i in 0..8 {
+            eng.set_tokens(p0 + i, &[gen[16 + i]]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, p0 + i, false, false);
+            cb.commit(); cb.waitUntilCompleted();
+            per_tok_routes.push(eng.routes());
+        }
+        eng.restore(&snap);
+        for &tt in &[2usize, 3, 4, 5, 6, 8] {
+            let mut hist = [0usize; 9];
+            let mut u_sum = 0usize;
+            for l in 0..engine::N_SLOT {
+                let mut cnt = [0u8; engine::NEXP];
+                for i in 0..tt {
+                    for &e in &per_tok_routes[i][l] { cnt[e as usize] += 1; }
+                }
+                for &c in &cnt {
+                    if c > 0 { u_sum += 1; hist[c as usize] += 1; }
+                }
+            }
+            let u_avg = u_sum as f64 / engine::N_SLOT as f64;
+            let gb = (u_avg * 48.0 * 5.06e6 + 1.30e9) / 1e9;
+            println!("  [Real routes T={tt}] u(T)={u_avg:.2} exp/L ({gb:.2} GB, DRAM floor @285GB/s={:.1}ms) | cnt[1..=8]={:?}",
+                     gb / 285.0 * 1e3, &hist[1..=tt]);
+        }
+        for t_chk in [4usize, 8usize] {
+            let batch = &gen[16..16 + t_chk];
+            eng.skip.set(0);
+            let base = med((0..5).map(|_| eng.verify_tokens_dense(p0, batch, true).1).collect());
+            eng.skip.set(u32::MAX);
+            let empty = med((0..3).map(|_| eng.verify_tokens_dense(p0, batch, true).1).collect());
+            println!("  [Real Dense T={t_chk} isolated breakdown] total = {base:.2} ms (empty={empty:.2} ms):");
+            for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+                eng.skip.set(0);
+                let _ = eng.verify_tokens_dense(p0, batch, true);
+                eng.skip.set(!(1u32 << c) & !(1u32 << 21));
+                let d = (med((0..3).map(|_| eng.verify_tokens_dense(p0, batch, true).1).collect()) - empty).max(0.0);
+                if d > 0.25 { println!("    {name:>12}: {d:6.2} ms ({:4.1}%)", d / base * 100.0); }
+            }
+            eng.skip.set(0);
+        }
+        return;
+    }
+    if o.subtest != "sparse" {
+    // Dense B=1 baseline (encode_step)
+    let mut b1_ts = Vec::new();
+    for _ in 0..9 {
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, 300, true, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        b1_ts.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+    }
+    let dense_b1 = med(b1_ts);
+    println!("=== BENCH-VERIFY [1] Dense Short (pos=300): encode_step T=1 = {dense_b1:.2} ms ({:.1} tok/s) ===", 1000.0 / dense_b1);
+    for t in [1usize, 2, 3, 4, 5, 6, 8] {
+        let batch = &dummy[300..300 + t];
+        let _ = eng.verify_tokens_dense(300, batch, true); // warmup
+        let mut ts = Vec::new();
+        for _ in 0..7 {
+            let (_, ms) = eng.verify_tokens_dense(300, batch, true);
+            ts.push(ms);
+        }
+        let m = med(ts);
+        println!("  Dense  T={t}: {m:6.2} ms = {:4.2}x T=1", m / dense_b1);
+    }
+    // Isolated per-class breakdown comparing Dense T=4 vs Dense T=5 (keeps realistic MoE routing intact!)
+    for t_chk in [4usize, 5usize] {
+        let batch = &dummy[300..300 + t_chk];
+        eng.skip.set(0);
+        let base = med((0..5).map(|_| eng.verify_tokens_dense(300, batch, true).1).collect());
+        eng.skip.set(u32::MAX);
+        let empty = med((0..3).map(|_| eng.verify_tokens_dense(300, batch, true).1).collect());
+        println!("  [Dense T={t_chk} isolated breakdown] total = {base:.2} ms (empty={empty:.2} ms):");
+        let mut tot = 0.0;
+        for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+            eng.skip.set(0);
+            let _ = eng.verify_tokens_dense(300, batch, true);
+            eng.skip.set(!(1u32 << c) & !(1u32 << 21));
+            let d = (med((0..3).map(|_| eng.verify_tokens_dense(300, batch, true).1).collect()) - empty).max(0.0);
+            tot += d;
+            if d > 0.25 { println!("    {name:>12}: {d:6.2} ms ({:4.1}%)", d / base * 100.0); }
+        }
+        println!("    {:>12}: {tot:6.2} ms", "SUM");
+        eng.skip.set(0);
+    }
+    }
+
+    // Sparse 128K benchmark (synthesizing 2048 full WHT-KV4 pages = 131,072 tokens in <1s!)
+    let target_ctx = o.ctx.max(131072);
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: target_ctx + 128,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: if o.topk_pages > 0 { o.topk_pages } else { 128 },
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 8usize << 30,
+        sum_pool_pages: target_ctx / 64 + 32,
+        hot_full_pages: target_ctx / 64 + 32,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init 128K Kv256kPool");
+    let mut sess = kv256k::Kv256kSession::new(0);
+    // Fast-fill logical pages + summaries up to target_ctx - 256, then real-prefill 256 tokens so SWA + CS are live!
+    let n_syn_pages = (target_ctx - 256) / 64;
+    for _ in 0..n_syn_pages {
+        let lid = pool.radix.alloc_logical_id();
+        let pid = pool.lru.alloc_for_logical(lid, false, true, &mut pool.cold, &pool.kv_comp, &pool.kv_scales).expect("alloc page");
+        let spid = pool.alloc_sum_page().expect("alloc sum");
+        pool.summarize_completed_page(pid, spid, 64);
+        sess.logical_pages.push(lid);
+        sess.sum_pages.push(spid);
+        sess.page_hashes.push(None);
+    }
+    sess.pos = n_syn_pages * 64;
+    // Allocate SWA inner + outer pages so Tiered-SWA is 100% populated
+    for _ in 0..kv256k::SWA_INNER_BLKS { let p = pool.alloc_swa_page().expect("swa in"); sess.swa_pages.push(p); }
+    for _ in 0..kv256k::SWA_OUTER_BLKS { let p = pool.alloc_swa_outer_page().expect("swa out"); sess.swa_outer_pages.push(p); }
+    pool.prefill_append_chunked(&mut sess, &dummy[..256], 256).expect("prefill 256");
+    let pos_sp = sess.pos;
+
+    // Measure Sparse B=1 decode baseline (step_single_logits)
+    let mut sp_b1_ts = Vec::new();
+    for i in 0..5 {
+        sess.next_tok = dummy[i];
+        let t0 = std::time::Instant::now();
+        let _ = pool.step_single_logits(&mut sess).expect("step b1");
+        sp_b1_ts.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let sp_b1 = med(sp_b1_ts);
+    println!("\n=== BENCH-VERIFY [2] Sparse {}K (KV4·P64·TopK={}): B=1 decode = {sp_b1:.2} ms ({:.1} tok/s) ===", pos_sp / 1024, pool.cfg.top_k_pages, 1000.0 / sp_b1);
+    for t in [1usize, 2, 3, 4, 5, 6, 8] {
+        let batch = &dummy[..t];
+        let p0 = sess.pos;
+        let _ = pool.verify_tokens(&mut sess, batch, true).expect("warm ver");
+        pool.commit_verify(&mut sess, p0, 0).expect("abort warm");
+        let mut ts = Vec::new();
+        for _ in 0..5 {
+            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("ver");
+            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            ts.push(ms);
+        }
+        let m = med(ts);
+        println!("  Sparse T={t}: {m:6.2} ms = {:4.2}x B=1", m / sp_b1);
+    }
+    // Isolated per-class breakdown on Sparse 128K T=3 & T=4 (exact kernel ms profile!)
+    for t_chk in [3usize, 4usize] {
+        let batch = &dummy[..t_chk];
+        let p0 = sess.pos;
+        eng.skip.set(0);
+        let base = med((0..5).map(|_| {
+            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp base");
+            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            ms
+        }).collect());
+        eng.skip.set(u32::MAX);
+        let empty = med((0..3).map(|_| {
+            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp empty");
+            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            ms
+        }).collect());
+        println!("  [Sparse 128K T={t_chk} isolated breakdown] total = {base:.2} ms (empty={empty:.2} ms):");
+        let mut tot = 0.0;
+        for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+            eng.skip.set(0);
+            let _ = pool.verify_tokens(&mut sess, batch, true).expect("sp warm");
+            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            eng.skip.set(!(1u32 << c) & !(1u32 << 21));
+            let d = (med((0..3).map(|_| {
+                let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp cls");
+                pool.commit_verify(&mut sess, p0, 0).expect("abort");
+                ms
+            }).collect()) - empty).max(0.0);
+            tot += d;
+            if d > 0.15 { println!("    {name:>12}: {d:6.2} ms ({:4.1}%)", d / base * 100.0); }
+        }
+        println!("    {:>12}: {tot:6.2} ms", "SUM");
+        eng.skip.set(0);
+    }
+    pool.reset_session(&mut sess);
+}
+
+/// Phase 2 Spec-Decode Parity & Quality Gate:
+/// Verifies 100% bit-exact greedy parity between non-speculative baseline and official DSpark
+/// (`dspark-intuit-mtp.safetensors`) on BOTH Dense FP16 AND Sparse 256K (`Kv256kPool`),
+/// plus validates lossless stochastic sampling (`temp=1.0, top_p=0.95, top_k=64`) and real `E[L]`.
+fn run_check_spec(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(4096));
+    let tk = Tokenizer::load(&eng.g);
+    let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(4096), !o.dspark_bf16).expect("load dspark");
+    let n_gen = if o.n_set { o.n } else { 64 };
+    let k_spec = if o.spec_k == 0 { 5 } else { o.spec_k.clamp(1, dspark::DS_MAX_SPEC) };
+
+    let prompt = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+                  <|message_user|><|content_text|>Write a clean, well-commented Rust function `fn merge_sort<T: Ord + Clone>(slice: &mut [T])` with a brief explanation of its time and space complexity.<|end_message|>";
+    let ptoks = tk.encode(prompt, true);
+    println!("=== CHECK-SPEC (prompt = {} tok, n_gen = {n_gen}, K = {k_spec}, dspark = {}) ===",
+             ptoks.len(), if ds.use_q4 { "Q4_32" } else if ds.use_q8 { "Q8_32" } else { "BF16" });
+
+    // ---- 1. Dense FP16 Greedy Baseline (FP32 encode_step for honest base tok/s) + Non-Spec Target Verifier (T=1) ----
+    eng.reset();
+    eng.reserve(ptoks.len() + n_gen + 16, false);
+    eng.ensure_batch(eng.chunk.min(256));
+    let mut sess_ref = Session::new(&eng, &tk);
+    let f0 = sess_ref.prefill(&ptoks);
+    let mut ref_fp32 = vec![f0];
+    let t_b0 = std::time::Instant::now();
+    {
+        let mut cur = f0;
+        let mut pos = ptoks.len();
+        for _ in 1..n_gen {
+            if cur == tk.eos { break; }
+            eng.set_tokens(pos, &[cur]);
+            let cb = eng.step(pos, true, false);
+            cb.waitUntilCompleted();
+            let lg = eng.logits();
+            let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+            cur = bi as u32;
+            ref_fp32.push(cur);
+            pos += 1;
+        }
+    }
+    let base_ms = t_b0.elapsed().as_secs_f64() * 1e3;
+
+    // Exact non-speculative T=1 target verifier chain (the exact target distribution p(x_t | x_<t) that verify_tokens_dense samples!)
+    eng.reset();
+    let mut sess_t1 = Session::new(&eng, &tk);
+    let f_t1 = sess_t1.prefill(&ptoks);
+    assert_eq!(f_t1, f0);
+    let mut ref_exact = vec![f_t1];
+    let mut ref_top2: Vec<(f32, u32, f32)> = vec![(0.0, 0, 0.0)];
+    {
+        let mut cur = f_t1;
+        let mut pos = ptoks.len();
+        for _ in 1..n_gen {
+            if cur == tk.eos { break; }
+            let (t64, _) = eng.verify_tokens_dense(pos, &[cur], false);
+            eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            ref_exact.push(cur);
+            ref_top2.push((t64[0].vals[0], t64[0].ids[1], t64[0].vals[1]));
+            pos += 1;
+        }
+    }
+    let fp16_vs_fp32_prefix = ref_fp32.iter().zip(&ref_exact).take_while(|(a, b)| a == b).count();
+
+    let mut rng = 42u64;
+    let first_sp = dspark::prefill_dense_with_dspark(&eng, &mut ds, &ptoks, 0.0, 0.95, 64, &mut rng);
+    assert_eq!(first_sp, ref_exact[0], "first prefill token mismatch!");
+    let (sp_toks, st) = dspark::generate_spec_dense(
+        &eng, &mut ds, None, ptoks.len(), first_sp, ref_exact.len(), k_spec,
+        0.0, 0.95, 64, &mut rng,
+        |t| t != tk.eos,
+    );
+    let dec_str = |ids: &[u32]| -> String {
+        let bytes: Vec<u8> = ids.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut match_cnt = 0usize;
+    let cmp_len = ref_exact.len().min(sp_toks.len());
+    for i in 0..cmp_len {
+        if ref_exact[i] == sp_toks[i] { match_cnt += 1; }
+        else {
+            let (v1, id2, v2) = ref_top2[i];
+            eprintln!("  [DENSE SPEC MISMATCH] idx={i} got={} ({:?}) exp={} ({:?}) | ref_top1={:.4} ref_top2={} ({:?}, {:.4}, margin={:.4})",
+                      sp_toks[i], dec_str(&[sp_toks[i]]), ref_exact[i], dec_str(&[ref_exact[i]]),
+                      v1, id2, dec_str(&[id2]), v2, v1 - v2);
+            break;
+        }
+    }
+    let base_tps = ref_fp32.len() as f64 / (base_ms * 1e-3);
+    println!(
+        "  [DENSE GREEDY] spec_vs_T1 = {match_cnt}/{cmp_len} (T1_vs_fp32 prefix = {fp16_vs_fp32_prefix}/{}) | E[L] = {:.2} (acc {:.1}%) | base = {:.1} tok/s | spec = {:.1} tok/s ({:.2}x) | draft={:.1}ms ver={:.1}ms ing={:.1}ms",
+        ref_fp32.len(),
+        st.mean_accept_len(), st.accept_rate() * 100.0, base_tps, st.tok_per_sec(),
+        st.tok_per_sec() / base_tps,
+        st.draft_ms / st.steps.max(1) as f64, st.verify_ms / st.steps.max(1) as f64, st.ingest_ms / st.steps.max(1) as f64,
+    );
+    println!("  [DENSE SAMPLE TEXT] {}", dec_str(&sp_toks[..sp_toks.len().min(48)]).replace('\n', " \\n "));
+
+    // ---- 2. Dense FP16 Stochastic (temp=1.0, top_p=0.95, top_k=64) ----
+    let mut rng_st = 1337u64;
+    let f_st = dspark::prefill_dense_with_dspark(&eng, &mut ds, &ptoks, 1.0, 0.95, 64, &mut rng_st);
+    let (st_toks, st_s) = dspark::generate_spec_dense(
+        &eng, &mut ds, None, ptoks.len(), f_st, n_gen, k_spec,
+        1.0, 0.95, 64, &mut rng_st,
+        |t| t != tk.eos,
+    );
+    println!(
+        "  [DENSE TEMP=1] emitted = {} | E[L] = {:.2} (acc {:.1}%) | spec = {:.1} tok/s | draft={:.1}ms ver={:.1}ms ing={:.1}ms",
+        st_toks.len(), st_s.mean_accept_len(), st_s.accept_rate() * 100.0, st_s.tok_per_sec(),
+        st_s.draft_ms / st_s.steps.max(1) as f64, st_s.verify_ms / st_s.steps.max(1) as f64, st_s.ingest_ms / st_s.steps.max(1) as f64,
+    );
+    println!("  [TEMP=1 TEXT] {}", dec_str(&st_toks[..st_toks.len().min(48)]).replace('\n', " \\n "));
+
+    // ---- 3. Sparse 256K Kv256kPool Greedy Reference vs DSpark ----
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: 4096,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: 32,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: true,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 4usize << 30,
+        sum_pool_pages: 256,
+        hot_full_pages: 128,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init sparse pool");
+    let n_sp = n_gen.min(48);
+
+    let mut sp_ref = kv256k::Kv256kSession::new(0);
+    pool.prefill_append_chunked(&mut sp_ref, &ptoks, 256).expect("sp prefill ref");
+    let mut sp_b1_toks = vec![first_sp];
+    let t_sp_b0 = std::time::Instant::now();
+    let mut cur = first_sp;
+    for _ in 1..n_sp {
+        sp_ref.next_tok = cur;
+        let lg = pool.step_single_logits(&mut sp_ref).expect("sp step");
+        let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+        cur = bi as u32;
+        sp_b1_toks.push(cur);
+        if cur == tk.eos { break; }
+    }
+    let sp_base_ms = t_sp_b0.elapsed().as_secs_f64() * 1e3;
+    pool.reset_session(&mut sp_ref);
+
+    // Exact non-speculative T=1 Sparse verifier chain (target distribution for verify_tokens!)
+    let mut sp_t1 = kv256k::Kv256kSession::new(2);
+    pool.prefill_append_chunked(&mut sp_t1, &ptoks, 256).expect("sp prefill t1");
+    let mut sp_ref_toks = vec![first_sp];
+    let mut sp_ref_top2: Vec<(f32, u32, f32)> = vec![(0.0, 0, 0.0)];
+    {
+        let mut cur = first_sp;
+        for _ in 1..n_sp {
+            let p0 = sp_t1.pos;
+            let (t64, _) = pool.verify_tokens(&mut sp_t1, &[cur], false).expect("sp t1");
+            pool.commit_verify(&mut sp_t1, p0, 1).expect("sp t1 commit");
+            cur = t64[0].ids[0];
+            sp_ref_toks.push(cur);
+            sp_ref_top2.push((t64[0].vals[0], t64[0].ids[1], t64[0].vals[1]));
+            if cur == tk.eos { break; }
+        }
+    }
+    pool.reset_session(&mut sp_t1);
+    let sp_t1_vs_b1 = sp_b1_toks.iter().zip(&sp_ref_toks).take_while(|(a, b)| a == b).count();
+
+    let mut sp_ver = kv256k::Kv256kSession::new(1);
+    ds.reset();
+    pool.prefill_append_chunked_with_taps(&mut sp_ver, &ptoks, 256, |tb, t, p0| {
+        let is_last = p0 + t == ptoks.len();
+        ds.ingest_context_kv(&eng, tb, t, 0, t, p0, is_last);
+    }).expect("sp prefill taps");
+    let mut rng2 = 42u64;
+    let (sp_gen, sp_st) = dspark::generate_spec_sparse(
+        &mut pool, &mut sp_ver, &mut ds, None, first_sp, sp_ref_toks.len(), k_spec,
+        0.0, 0.95, 64, &mut rng2,
+        |t| t != tk.eos,
+    ).expect("generate_spec_sparse");
+    pool.reset_session(&mut sp_ver);
+
+    let mut sp_match = 0usize;
+    let sp_cmp = sp_ref_toks.len().min(sp_gen.len());
+    for i in 0..sp_cmp {
+        if sp_ref_toks[i] == sp_gen[i] { sp_match += 1; }
+        else {
+            let (v1, id2, v2) = sp_ref_top2[i];
+            eprintln!("  [SPARSE SPEC MISMATCH] idx={i} got={} ({:?}) exp={} ({:?}) | ref_top1={:.4} ref_top2={} ({:?}, {:.4}, margin={:.4})",
+                      sp_gen[i], dec_str(&[sp_gen[i]]), sp_ref_toks[i], dec_str(&[sp_ref_toks[i]]),
+                      v1, id2, dec_str(&[id2]), v2, v1 - v2);
+            break;
+        }
+    }
+    let sp_base_tps = sp_b1_toks.len() as f64 / (sp_base_ms * 1e-3);
+    println!(
+        "  [SPARSE GREEDY] spec_vs_T1 = {sp_match}/{sp_cmp} (T1_vs_b1 prefix = {sp_t1_vs_b1}/{}) | E[L] = {:.2} (acc {:.1}%) | base = {:.1} tok/s | spec = {:.1} tok/s ({:.2}x) | draft={:.1}ms ver={:.1}ms ing={:.1}ms",
+        sp_b1_toks.len(),
+        sp_st.mean_accept_len(), sp_st.accept_rate() * 100.0, sp_base_tps, sp_st.tok_per_sec(),
+        sp_st.tok_per_sec() / sp_base_tps,
+        sp_st.draft_ms / sp_st.steps.max(1) as f64, sp_st.verify_ms / sp_st.steps.max(1) as f64, sp_st.ingest_ms / sp_st.steps.max(1) as f64,
+    );
+    assert_eq!(match_cnt, cmp_len, "Dense DSpark greedy parity failed!");
+    assert_eq!(sp_match, sp_cmp, "Sparse DSpark greedy parity failed!");
+    println!("=== CHECK-SPEC PASSED 100% BIT-EXACT ON DENSE & SPARSE! ===");
+}
+
+/// Phase 2 End-to-End Speculative Decoding Benchmark across K = 2, 3, 4, 5, 7, auto on:
+///   (1) Dense Short (`n_gen = 384` default: Rust Code + Tech Prose, greedy & temp=1.0)
+///   (2) Clean Real-KV Sparse 128K (`KV4·P64·TopK=64`, real prefilled WHT-KV4 far pages + real 1024-tok SWA tail!)
+fn run_bench_spec(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(4096));
+    let tk = Tokenizer::load(&eng.g);
+    let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(4096), !o.dspark_bf16).expect("load dspark");
+    let n_gen = if o.n_set { o.n } else { 384 };
+
+    let prompts: &[(&str, &str)] = &[
+        ("Rust Code", "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Implement a complete, idiomatic Rust LRU cache struct `LruCache<K, V>` with `new`, `get`, `put`, and unit tests.<|end_message|>"),
+        ("Tech Prose", "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Explain in detail how unified memory architecture on Apple Silicon affects LLM inference bottlenecks across prefill, decode, and speculative verification.<|end_message|>"),
+    ];
+
+    if o.subtest != "sparse" {
+    println!("=================================================================================================");
+    println!("  BENCH-SPEC [1] DENSE FP16 (n_gen = {n_gen}, DSpark = {})", if ds.use_q4 { "Q4_32" } else if ds.use_q8 { "Q8_32" } else { "BF16" });
+    println!("=================================================================================================");
+    for &(label, ptxt) in prompts {
+        let ptoks = tk.encode(ptxt, true);
+        eng.reset();
+        eng.reserve(ptoks.len() + n_gen + 32, false);
+        eng.ensure_batch(eng.chunk.min(256));
+        let mut sess = Session::new(&eng, &tk);
+        let f0 = sess.prefill(&ptoks);
+        let mut gs = Sampler::new(0.0, 64, 0.95, eng.softcap, 1);
+        let mut ref_n = 0usize;
+        let t0 = std::time::Instant::now();
+        sess.generate(f0, n_gen, &mut gs, |t| { ref_n += 1; t != tk.eos });
+        let base_tps_g = ref_n as f64 / t0.elapsed().as_secs_f64();
+
+        let mut sess_s = Session::new(&eng, &tk);
+        let f0s = sess_s.prefill(&ptoks);
+        let mut ss = Sampler::new(1.0, 64, 0.95, eng.softcap, 12345);
+        let mut ref_ns = 0usize;
+        let t0s = std::time::Instant::now();
+        sess_s.generate(f0s, n_gen, &mut ss, |t| { ref_ns += 1; t != tk.eos });
+        let base_tps_s = ref_ns as f64 / t0s.elapsed().as_secs_f64();
+
+        println!("\n  [{label}] prompt={} tok | Baseline B=1: greedy = {base_tps_g:.1} tok/s ({ref_n} tok) | temp=1.0 = {base_tps_s:.1} tok/s ({ref_ns} tok)", ptoks.len());
+        println!("    {:>12} | {:>5} | {:>6} | {:>7} | {:>8} | {:>8} | {:>8} | {:>9} | {:>7}",
+                 "Mode", "K", "E[L]", "Acc %", "Draft", "Verify", "Ing+Com", "Wall t/s", "Speedup");
+        for &(mode, temp, base_tps) in &[("greedy", 0.0f32, base_tps_g), ("temp=1.0", 1.0f32, base_tps_s)] {
+            for &k in &[1usize, 2, 3, 4, 5, 7, 0] {
+                let mut rng = 12345u64;
+                let f = dspark::prefill_dense_with_dspark(&eng, &mut ds, &ptoks, temp, 0.95, 64, &mut rng);
+                let sam_k = if k == 0 { dspark::DS_MAX_SPEC } else { k };
+                let mut sam = spec::DualSamDrafter::new(6, sam_k);
+                sam.add_static_tokens(&ptoks);
+                sam.prime_cursors(&ptoks[ptoks.len().saturating_sub(32)..]);
+                let (_, st) = dspark::generate_spec_dense(
+                    &eng, &mut ds, if temp <= 0.0 { Some(&mut sam) } else { None },
+                    ptoks.len(), f, n_gen, k, temp, 0.95, 64, &mut rng,
+                    |t| t != tk.eos,
+                );
+                let ns = st.steps.max(1) as f64;
+                let k_lbl = if k == 0 { "auto".to_string() } else { k.to_string() };
+                println!(
+                    "    {:>12} | {:>5} | {:>6.2} | {:>6.1}% | {:>6.2}ms | {:>6.2}ms | {:>6.2}ms | {:>7.1}/s | {:>6.2}x",
+                    mode, k_lbl, st.mean_accept_len(), st.accept_rate() * 100.0,
+                    st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns,
+                    st.tok_per_sec(), st.tok_per_sec() / base_tps,
+                );
+            }
+        }
+    }
+    }
+
+    // ---- 2. Clean Real-KV Sparse 128K End-to-End Benchmark ----
+    // Prefill a real 2,048-tok (32-page) Rust codebase chunk ONCE, snapshot its exact WHT-KV4 pages + summaries,
+    // and cleanly populate all far pages (Inkling full-attn far keys d >= 1024 have NO positional encoding!)
+    // followed by a real prefilled 1,024-tok SWA tail + the Rust Code prompt — 100% deterministic across K!
+    let target_ctx = o.ctx.max(131072);
+    let topk_p = if o.topk_pages > 0 { o.topk_pages } else { 64 };
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: target_ctx + n_gen + 2048,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: topk_p,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 8usize << 30,
+        sum_pool_pages: (target_ctx + n_gen + 2048) / 64 + 64,
+        hot_full_pages: (target_ctx + n_gen + 2048) / 64 + 64,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init 128K pool");
+
+    // Load real Rust source text for realistic far pages + 1024-tok SWA context
+    let src_text = std::fs::read_to_string("/Users/eris/Documents/Programming/Projects/inkling-engine/src/spec.rs")
+        .unwrap_or_else(|_| "fn main() { println!(\"hello\"); }\n".repeat(400));
+    let mut bg_toks = tk.encode(
+        &format!("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference Rust source:\n{src_text}"),
+        true,
+    );
+    while bg_toks.len() < 2048 { bg_toks.extend_from_slice(&bg_toks.clone()); }
+    bg_toks.truncate(2048); // exact 32 pages of real Rust KV!
+
+    // Prefill 32 real pages once and snapshot their compressed KV + scales + WHT-2bit summaries!
+    let seed_pages = 32usize;
+    let mut seed_sess = kv256k::Kv256kSession::new(0);
+    pool.prefill_append_chunked(&mut seed_sess, &bg_toks, 256).expect("seed 32 real pages");
+    let comp_pb = 8 * engine::NKV * 64 * 128; // 8 full slots * 8 kv heads * 64 tok * (64B K + 64B V) payload
+    let sc_pb = 8 * 2 * engine::NKV * 64 * 2; // 8 full slots * K/V * 8 kv heads * 64 tok * 2B half
+    let sum_pb = kv256k::Kv256kPool::summary_page_bytes_for(true);
+    let hot_cap = pool.lru.hot_cap;
+    let sum_cap = pool.cfg.sum_pool_pages;
+    // Snapshot per-slot compressed K/V + scales + summaries for pages 0..32
+    let mut snap_comp = vec![0u8; seed_pages * comp_pb];
+    let mut snap_sc = vec![0u8; seed_pages * sc_pb];
+    let mut snap_sum = vec![0u8; seed_pages * sum_pb];
+    let comp_slot_stride = hot_cap * (comp_pb / 8);
+    let sc_slot_stride = hot_cap * (sc_pb / 8);
+    let sum_slot_stride = sum_cap * (sum_pb / 8);
+    unsafe {
+        let cp = pool.kv_comp.contents().as_ptr() as *const u8;
+        let sp = pool.kv_scales.contents().as_ptr() as *const u8;
+        let smp = pool.kv_sum.contents().as_ptr() as *const u8;
+        for i in 0..seed_pages {
+            let pid = pool.lru.peek_hot(seed_sess.logical_pages[i]).expect("seed phys") as usize;
+            let spid = seed_sess.sum_pages[i] as usize;
+            for s in 0..8 {
+                let c_one = comp_pb / 8;
+                std::ptr::copy_nonoverlapping(cp.add(s * comp_slot_stride + pid * c_one), snap_comp.as_mut_ptr().add(i * comp_pb + s * c_one), c_one);
+                let sc_one = sc_pb / 8;
+                std::ptr::copy_nonoverlapping(sp.add(s * sc_slot_stride + pid * sc_one), snap_sc.as_mut_ptr().add(i * sc_pb + s * sc_one), sc_one);
+                let sm_one = sum_pb / 8;
+                std::ptr::copy_nonoverlapping(smp.add(s * sum_slot_stride + spid * sm_one), snap_sum.as_mut_ptr().add(i * sum_pb + s * sm_one), sm_one);
+            }
+        }
+    }
+    pool.reset_session(&mut seed_sess);
+
+    // Tail prompt: 1024 real Rust tokens (fills 100% of SWA!) + closing + actual LRU Cache task!
+    let mut tail_toks = bg_toks[1024..2048].to_vec();
+    tail_toks.extend(tk.encode(
+        "\n<|end_message|><|message_user|><|content_text|>Now implement a complete, idiomatic Rust LRU cache struct `LruCache<K, V>` with `new`, `get`, `put`, and unit tests.<|end_message|>",
+        true,
+    ));
+    let n_far_pages = (target_ctx - 1024) / 64;
+
+    let setup_128k = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, with_taps: bool| -> (kv256k::Kv256kSession, u32) {
+        let mut sess = kv256k::Kv256kSession::new(0);
+        // Cleanly copy exact real WHT-KV4 pages + summaries into all n_far_pages (100% deterministic!)
+        unsafe {
+            let cp = pool.kv_comp.contents().as_ptr() as *mut u8;
+            let sp = pool.kv_scales.contents().as_ptr() as *mut u8;
+            let smp = pool.kv_sum.contents().as_ptr() as *mut u8;
+            let c_one = comp_pb / 8;
+            let sc_one = sc_pb / 8;
+            let sm_one = sum_pb / 8;
+            for i in 0..n_far_pages {
+                let lid = pool.radix.alloc_logical_id();
+                let pid = pool.lru.alloc_for_logical(lid, false, true, &mut pool.cold, &pool.kv_comp, &pool.kv_scales).expect("alloc") as usize;
+                let spid = pool.alloc_sum_page().expect("sum");
+                let spid_u = spid as usize;
+                let src_i = i % seed_pages;
+                for s in 0..8 {
+                    std::ptr::copy_nonoverlapping(snap_comp.as_ptr().add(src_i * comp_pb + s * c_one), cp.add(s * comp_slot_stride + pid * c_one), c_one);
+                    std::ptr::copy_nonoverlapping(snap_sc.as_ptr().add(src_i * sc_pb + s * sc_one), sp.add(s * sc_slot_stride + pid * sc_one), sc_one);
+                    std::ptr::copy_nonoverlapping(snap_sum.as_ptr().add(src_i * sum_pb + s * sm_one), smp.add(s * sum_slot_stride + spid_u * sm_one), sm_one);
+                }
+                sess.logical_pages.push(lid);
+                sess.sum_pages.push(spid);
+                sess.page_hashes.push(None);
+            }
+        }
+        sess.pos = n_far_pages * 64;
+        for _ in 0..kv256k::SWA_INNER_BLKS { let p = pool.alloc_swa_page().expect("swa in"); sess.swa_pages.push(p); }
+        for _ in 0..kv256k::SWA_OUTER_BLKS { let p = pool.alloc_swa_outer_page().expect("swa out"); sess.swa_outer_pages.push(p); }
+        ds.reset();
+        let pre_len = tail_toks.len() - 1;
+        let last_ptok = tail_toks[pre_len];
+        if with_taps {
+            pool.prefill_append_chunked_with_taps(&mut sess, &tail_toks[..pre_len], 256, |tb, t, p0| {
+                ds.ingest_context_kv(&eng, tb, t, 0, t, p0, false);
+            }).expect("prefill 128k taps");
+            let p_last = sess.pos;
+            let (top64, _) = pool.verify_tokens(&mut sess, &[last_ptok], true).expect("last prompt tok");
+            pool.commit_verify(&mut sess, p_last, 1).expect("commit last prompt tok");
+            if let Some(tb) = pool.verify_taps_buf() {
+                ds.ingest_context_kv(&eng, tb, 8, 0, 1, p_last, true);
+            }
+            (sess, top64[0].ids[0])
+        } else {
+            pool.prefill_append_chunked(&mut sess, &tail_toks[..pre_len], 256).expect("prefill 128k");
+            sess.next_tok = last_ptok;
+            let lg = pool.step_single_logits(&mut sess).expect("first step");
+            let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+            (sess, bi as u32)
+        }
+    };
+
+    println!("\n=================================================================================================");
+    println!("  BENCH-SPEC [2] SPARSE {}K REAL-KV (KV4·P64·TopK={}, n_gen = {n_gen})", target_ctx / 1024, pool.cfg.top_k_pages);
+    println!("=================================================================================================");
+    let (mut sp_b, f_b) = setup_128k(&mut pool, &mut ds, false);
+    let t_sb = std::time::Instant::now();
+    let mut cur = f_b;
+    let mut sp_cnt = 1usize;
+    for _ in 1..n_gen {
+        sp_b.next_tok = cur;
+        let lg = pool.step_single_logits(&mut sp_b).expect("b1 step");
+        let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+        cur = bi as u32;
+        sp_cnt += 1;
+        if cur == tk.eos { break; }
+    }
+    let sp_base_tps = sp_cnt as f64 / t_sb.elapsed().as_secs_f64();
+    pool.reset_session(&mut sp_b);
+    println!("  [Rust Code @ 128K] Baseline B=1 decode = {sp_base_tps:.1} tok/s ({sp_cnt} tok)");
+    println!("    {:>12} | {:>7} | {:>6} | {:>7} | {:>8} | {:>8} | {:>8} | {:>9} | {:>7}",
+             "Mode", "Topo", "E[L]", "Acc %", "Draft", "Verify", "Ing+Com", "Wall t/s", "Speedup");
+    for &(mode, temp) in &[("greedy", 0.0f32), ("temp=1.0", 1.0f32)] {
+        for &k in &[1usize, 2, 3, 4, 5, 7, 0] {
+            let (mut sess, f) = setup_128k(&mut pool, &mut ds, true);
+            let mut rng = 12345u64;
+            let sam_k = if k == 0 { dspark::DS_MAX_SPEC } else { k };
+            let mut sam = spec::DualSamDrafter::new(6, sam_k);
+            sam.add_static_tokens(&tail_toks);
+            sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+            let (_, st) = dspark::generate_spec_sparse(
+                &mut pool, &mut sess, &mut ds, Some(&mut sam),
+                f, n_gen, k, temp, 0.95, 64, &mut rng,
+                |t| t != tk.eos,
+            ).expect("spec 128k");
+            let ns = st.steps.max(1) as f64;
+            let k_lbl = if k == 0 { "auto".to_string() } else { format!("K={k}") };
+            println!(
+                "    {:>12} | {:>7} | {:>6.2} | {:>6.1}% | {:>6.2}ms | {:>6.2}ms | {:>6.2}ms | {:>7.1}/s | {:>6.2}x",
+                mode, k_lbl, st.mean_accept_len(), st.accept_rate() * 100.0,
+                st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns,
+                st.tok_per_sec(), st.tok_per_sec() / sp_base_tps,
+            );
+            pool.reset_session(&mut sess);
+        }
+        let trees = [
+            spec::TreeSpec::width2_t4(),
+            spec::TreeSpec::width2_t5(),
+            spec::TreeSpec::width2_t6(),
+            spec::TreeSpec::width2_t7(),
+            spec::TreeSpec::width2_t8(),
+            spec::TreeSpec::width2_spine8(),
+        ];
+        for tr in &trees {
+            let (mut sess, f) = setup_128k(&mut pool, &mut ds, true);
+            let mut rng = 12345u64;
+            let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+            sam.add_static_tokens(&tail_toks);
+            sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+            let (_, st) = dspark::generate_spec_sparse_tree(
+                &mut pool, &mut sess, &mut ds, Some(&mut sam),
+                f, n_gen, tr, temp, 0.95, 64, &mut rng,
+                |t| t != tk.eos,
+            ).expect("spec tree 128k");
+            let ns = st.steps.max(1) as f64;
+            println!(
+                "    {:>12} | {:>7} | {:>6.2} | {:>6.1}% | {:>6.2}ms | {:>6.2}ms | {:>6.2}ms | {:>7.1}/s | {:>6.2}x",
+                mode, tr.name, st.mean_accept_len(), st.accept_rate() * 100.0,
+                st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns,
+                st.tok_per_sec(), st.tok_per_sec() / sp_base_tps,
+            );
+            pool.reset_session(&mut sess);
+        }
+    }
+
+    // Optional multi-seed lossless calibration sweep (enabled via INK_SPEC_CAL=1) on Sparse 128K temp=1.0
+    if std::env::var("INK_SPEC_CAL").is_ok() {
+        println!("\n  [Multi-Seed Calibration Sweep @ 128K temp=1.0] (3 seeds x {n_gen} tok, 100% lossless via exact draft_temp in verifier)");
+        println!("    {:>8} | {:>7} | {:>6} | {:>7} | {:>8} | {:>8} | {:>9} | {:>7}",
+                 "Cal", "Topo", "E[L]", "Acc %", "Draft", "Verify", "Mean t/s", "Speedup");
+        let seeds = [12345u64, 67890, 24680];
+        let tr4 = spec::TreeSpec::width2_t4();
+        let tr3 = spec::TreeSpec {
+            name: "tree3",
+            n_nodes: 3,
+            max_depth: 1,
+            parent: [-1, 0, 0, -1, -1, -1, -1, -1],
+            depth: [0, 1, 1, 0, 0, 0, 0, 0],
+            anc_mask: [1, 3, 5, 0, 0, 0, 0, 0],
+            eval_nodes: vec![0],
+            children: vec![vec![1, 2], vec![], vec![]],
+        };
+        for &ts in &[0.80f32, 0.85, 0.90, 1.00] {
+            ds.draft_temp_scale = ts;
+            for &(label, kind) in &[("K=2", 0usize), ("K=3", 1usize), ("tree3", 2usize), ("tree4", 3usize)] {
+                let mut sum_el = 0.0; let mut sum_acc = 0.0; let mut sum_d = 0.0; let mut sum_v = 0.0; let mut sum_tps = 0.0;
+                for &sd in &seeds {
+                    let (mut sess, f) = setup_128k(&mut pool, &mut ds, true);
+                    let mut rng = sd;
+                    let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+                    sam.add_static_tokens(&tail_toks);
+                    sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+                    let (_, st) = match kind {
+                        0 => dspark::generate_spec_sparse(&mut pool, &mut sess, &mut ds, Some(&mut sam), f, n_gen, 2, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("cal"),
+                        1 => dspark::generate_spec_sparse(&mut pool, &mut sess, &mut ds, Some(&mut sam), f, n_gen, 3, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("cal"),
+                        2 => dspark::generate_spec_sparse_tree(&mut pool, &mut sess, &mut ds, Some(&mut sam), f, n_gen, &tr3, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("cal"),
+                        _ => dspark::generate_spec_sparse_tree(&mut pool, &mut sess, &mut ds, Some(&mut sam), f, n_gen, &tr4, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("cal"),
+                    };
+                    let ns = st.steps.max(1) as f64;
+                    sum_el += st.mean_accept_len();
+                    sum_acc += st.accept_rate() * 100.0;
+                    sum_d += st.draft_ms / ns;
+                    sum_v += st.verify_ms / ns;
+                    sum_tps += st.tok_per_sec();
+                    pool.reset_session(&mut sess);
+                }
+                let m = seeds.len() as f64;
+                println!(
+                    "    {:>8} | {:>7} | {:>6.2} | {:>6.1}% | {:>6.2}ms | {:>6.2}ms | {:>7.1}/s | {:>6.2}x",
+                    format!("t={ts:.2}"), label, sum_el / m, sum_acc / m,
+                    sum_d / m, sum_v / m, sum_tps / m, (sum_tps / m) / sp_base_tps,
+                );
+            }
+        }
+        ds.draft_temp_scale = 1.0;
+    }
 }

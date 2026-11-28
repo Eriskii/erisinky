@@ -10,6 +10,8 @@ pub mod offload;
 pub mod persona;
 pub mod sampler;
 pub mod session;
+pub mod spec;
+pub mod dspark;
 pub mod tokenizer;
 pub mod unicode_tables;
 pub mod webui;
