@@ -93,7 +93,7 @@ inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgrou
         if (*flag) atomic_store_explicit(ctr, 0u, memory_order_relaxed);
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     return *flag != 0;
 }
 
