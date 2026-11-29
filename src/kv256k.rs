@@ -667,7 +667,7 @@ fn enc_mv_post(eng: &Engine, e: &Enc, skip: u32, cls: u32, segs: &[Seg], post: M
 }
 
 fn enc_ctrl_dec(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, jobs: &[CtrlJob]) {
-    e.buf(&eng.ctr, 0, 7);
+    if !eng.sep_norm { e.buf(&eng.ctr, 0, 7); }
     let segs: Vec<Seg> = jobs.iter().map(|j| {
         let c = d.b1_ctrlg.iter().position(|&o| o == j.out_off).unwrap();
         Engine::seg_pb(j.d_off, 64, (2 * E) as u32, d.b1_cat[c], j.out_off)
@@ -4426,7 +4426,7 @@ impl<'a> Kv256kPool<'a> {
                     });
                 }
                 enc_ctrl_dec(self.eng, e, skip, da, &cj);
-                e.buf(&self.meta[meta_idx], 0, 7);
+                if !self.eng.sep_norm { e.buf(&self.meta[meta_idx], 0, 7); }
                 xin = da.b1_cin;
             } else {
                 let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
@@ -4582,7 +4582,7 @@ impl<'a> Kv256kPool<'a> {
                     gain_off: lw.gain[3], forget_off: lw.forget[3],
                     res_out: da.b1_finc, ss_off: da.b1_ssp[3], norm_w: l.ffn_norm as i32, ctr: 11,
                 }]);
-                e.buf(&self.meta[meta_idx], 0, 7);
+                if !self.eng.sep_norm { e.buf(&self.meta[meta_idx], 0, 7); }
                 da.b1_finc
             } else {
                 let jf = self.eng.mix_job_off(&st, l.ffn_res_query as i32, 1, &[da.fin], &[l.ffn_norm as i32], 0);

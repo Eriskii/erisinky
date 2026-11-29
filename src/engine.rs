@@ -137,12 +137,12 @@ pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub 
 pub(crate) struct CtrlArgs { pub n_c: u32, pub tstride: u32, pub pad: [u32; 2], pub job: [CtrlJob; 4] }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct AttnArgs {
-    pos: u32, nkeys: u32, first_pos: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32,
-    q_off: u32, k_off: u32, v_off: u32, r_off: u32, sink_off: u32, kdyn_off: i32, vdyn_off: i32, part_off: u32,
-    kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, relbias_w: u32, tau: f32, kps: u32, nsplit: u32,
-    ctr: u32, gate_off: u32, out_off: u32, pad: u32,
-    sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
+pub(crate) struct AttnArgs {
+    pub pos: u32, pub nkeys: u32, pub first_pos: u32, pub ring: u32, pub cap: u32, pub k_base: u32, pub v_base: u32, pub cs_off: u32,
+    pub q_off: u32, pub k_off: u32, pub v_off: u32, pub r_off: u32, pub sink_off: u32, pub kdyn_off: i32, pub vdyn_off: i32, pub part_off: u32,
+    pub kconv_w: u32, pub vconv_w: u32, pub qclip_w: u32, pub relclip_w: u32, pub relbias_w: u32, pub tau: f32, pub kps: u32, pub nsplit: u32,
+    pub ctr: u32, pub gate_off: u32, pub out_off: u32, pub pad: u32,
+    pub sp0: u32, pub noown: u32, pub gstr: u32, pub istr: u32, pub idx0: u32, pub lastbias: f32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
@@ -150,7 +150,7 @@ struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
+pub(crate) struct CombineArgs { pub part_off: u32, pub nsplit: u32, pub gate_off: u32, pub out_off: u32 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MoeArgs {
@@ -1853,13 +1853,9 @@ impl Engine {
         self.mv(e, C_CTRLD, &segs);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
-        if self.sep_norm {
-            let na = split_ctrl_norm(&mut a);
-            self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
-            if na.n > 0 { self.go(e, C_CTRLA, "k_norm", &na, (na.n as usize, 1, 1), 256); }
-            return;
-        }
+        let na = if self.sep_norm { split_ctrl_norm(&mut a) } else { NormArgs::default() };
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        if na.n > 0 { self.go(e, C_CTRLA, "k_norm", &na, (na.n as usize, 1, 1), 256); }
     }
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
