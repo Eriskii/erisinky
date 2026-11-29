@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice, MTLGPUFamily};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -127,6 +127,10 @@ pub(crate) struct Seg {
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: u32, pub bias_off: u32, pub sel_off: u32, pub wscale: f32, pub pad: u32, pub seg: [Seg; 12] }
 
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormJob { in_off: u32, out_off: u32, w_off: u32, ss_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct NormArgs { n: u32, nparts: u32, eps: f32, tstride: u32, job: [NormJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -409,7 +413,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, sep_norm: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -514,6 +518,11 @@ impl Engine {
         let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
+        // The fused "last threadgroup done" reductions (router top-k, controller RMSNorm, attention combine) read other
+        // threadgroups' device writes after a seq_cst device fence. On M1 Max (Apple7) those reads intermittently see stale
+        // values - wrong experts, then NaN - so outside Apple10, where the fused paths were validated, the reduction runs
+        // as a separate dispatch.
+        let fused_ok = gpu.dev.supportsFamily(MTLGPUFamily::Apple10);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
@@ -567,7 +576,7 @@ impl Engine {
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err() || !fused_ok, sep_topk: std::env::var("INK_SEP_TOPK").is_ok() || !fused_ok, sep_norm: std::env::var("INK_SEP_NORM").is_ok() || !fused_ok,
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -1831,6 +1840,17 @@ impl Engine {
         self.mv(e, C_CTRLD, &segs);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
+        if self.sep_norm {
+            // RMSNorm as its own dispatch: its partial sums come from every k_ctrl_apply threadgroup
+            let mut na = NormArgs { n: 0, nparts: (E / 32) as u32, eps: 1e-6, tstride: 0, job: Default::default() };
+            for j in a.job.iter_mut().take(jobs.len()) {
+                if j.norm_w >= 0 { na.job[na.n as usize] = NormJob { in_off: j.res_out, out_off: j.res_out, w_off: j.norm_w as u32, ss_off: j.ss_off }; na.n += 1; }
+                j.norm_w = -1;
+            }
+            self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+            if na.n > 0 { self.go(e, C_CTRLA, "k_norm", &na, (na.n as usize, 1, 1), 256); }
+            return;
+        }
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
     }
 
