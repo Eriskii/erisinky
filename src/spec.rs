@@ -117,6 +117,11 @@ impl TreeSpec {
         Self::from_parents("tree6", &[-1, 0, 0, 1, 1, 2])
     }
 
+    /// `T = 6` deep-spine width-2 tree (`0 -> {1, 2}, 1 -> 3, 3 -> 4, 4 -> 5`): 4 Markov evals, `max_depth = 4`, fits `<6>` kernels!
+    pub fn width2_spine6() -> Self {
+        Self::from_parents("spine6", &[-1, 0, 0, 1, 3, 4])
+    }
+
     /// `T = 7` width-2 tree (`0 -> {1, 2}, 1 -> {3, 4}, 2 -> 5, 3 -> 6`): 4 Markov evals, `max_depth = 3`.
     pub fn width2_t7() -> Self {
         Self::from_parents("tree7", &[-1, 0, 0, 1, 1, 2, 3])
@@ -197,6 +202,95 @@ impl TreeVerifyOutcome {
     }
 }
 
+/// Speculative acceptance policy for stochastic decoding (`temp > 0`).
+///
+/// - `AcceptPolicy::exact()` (default): 100% mathematically lossless Leviathan / Sequoia rejection sampling.
+/// - `alpha_mul > 1.0`: bounded-KL multiplier (`accept_prob = min(1, alpha_mul * q_d / p_d)` whenever `q_d > 0`).
+/// - `typical_eps > 0.0`: Medusa/EAGLE-2 typical acceptance (`q_d >= min(eps, delta * exp(-H(q)))`).
+/// - `min_p_ratio > 0.0`: relative target-peak margin (`q_d >= min_p_ratio * q_max`).
+///
+/// All relaxed modes ALWAYS reject tokens outside the target's filtered `(top_k, top_p)` support (`q_d <= 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AcceptPolicy {
+    pub alpha_mul: f32,
+    pub typical_eps: f32,
+    pub typical_delta: f32,
+    pub min_p_ratio: f32,
+}
+
+impl Default for AcceptPolicy {
+    fn default() -> Self {
+        Self::exact()
+    }
+}
+
+impl AcceptPolicy {
+    pub const fn exact() -> Self {
+        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0 }
+    }
+
+    pub const fn bounded_kl(alpha_mul: f32) -> Self {
+        Self { alpha_mul, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0 }
+    }
+
+    pub const fn typical(eps: f32, delta: f32) -> Self {
+        Self { alpha_mul: 1.0, typical_eps: eps, typical_delta: delta, min_p_ratio: 0.0 }
+    }
+
+    pub const fn min_p(ratio: f32) -> Self {
+        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: ratio }
+    }
+
+    #[inline]
+    pub fn is_exact(&self) -> bool {
+        self.alpha_mul <= 1.0 && self.typical_eps <= 0.0 && self.min_p_ratio <= 0.0
+    }
+}
+
+#[inline]
+fn should_accept_relaxed(
+    q: &[(u32, f32)],
+    q_d: f32,
+    p_d: f32,
+    policy: AcceptPolicy,
+    rng_state: &mut u64,
+) -> bool {
+    if q_d <= 0.0 {
+        // Still advance RNG identically when exact, or reject immediately for out-of-support tokens
+        let _ = next_u01(rng_state);
+        return false;
+    }
+    let mul = policy.alpha_mul.max(1.0);
+    let accept_prob = if p_d <= 0.0 {
+        1.0f32
+    } else {
+        (mul * q_d / p_d).min(1.0)
+    };
+    let u = next_u01(rng_state);
+    if u <= accept_prob {
+        return true;
+    }
+    if policy.typical_eps > 0.0 {
+        let mut h = 0.0f32;
+        for &(_, qx) in q {
+            if qx > 1e-12 {
+                h -= qx * qx.ln();
+            }
+        }
+        let thr = policy.typical_eps.min(policy.typical_delta * (-h).exp());
+        if q_d >= thr {
+            return true;
+        }
+    }
+    if policy.min_p_ratio > 0.0 {
+        let q_max = q.iter().map(|&(_, qx)| qx).fold(0.0f32, f32::max);
+        if q_d >= policy.min_p_ratio * q_max {
+            return true;
+        }
+    }
+    false
+}
+
 /// Exact lossless SpecInfer / Sequoia without-replacement multi-step residual tree verification.
 ///
 /// - Guarantees **100% bit-exact greedy parity** when `temp <= 0.0`.
@@ -209,6 +303,23 @@ pub fn verify_tree_topk(
     top_p: f32,
     top_k: usize,
     softcap_val: f32,
+    rng_state: &mut u64,
+) -> TreeVerifyOutcome {
+    verify_tree_topk_with_policy(
+        target_top64, draft, temp, top_p, top_k, softcap_val, AcceptPolicy::exact(), rng_state,
+    )
+}
+
+/// Tree verification supporting both exact lossless (`AcceptPolicy::exact()`) and bounded-KL/typical acceptance.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_tree_topk_with_policy(
+    target_top64: &[TopKLogits],
+    draft: &TreeDraftProposal,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    softcap_val: f32,
+    policy: AcceptPolicy,
     rng_state: &mut u64,
 ) -> TreeVerifyOutcome {
     let t = draft.tree.n_nodes;
@@ -297,14 +408,18 @@ pub fn verify_tree_topk(
                 None => 1.0f32,
             };
 
-            let accept_prob = if p_d <= 0.0 {
-                0.0f32
+            let accepted = if policy.is_exact() {
+                let accept_prob = if p_d <= 0.0 {
+                    0.0f32
+                } else {
+                    (q_d / p_d).min(1.0)
+                };
+                next_u01(rng_state) <= accept_prob
             } else {
-                (q_d / p_d).min(1.0)
+                should_accept_relaxed(&q_cur, q_d, p_d, policy, rng_state)
             };
 
-            let u_acc = next_u01(rng_state);
-            if u_acc <= accept_prob {
+            if accepted {
                 accepted_child = Some((c, d_tok));
                 break;
             }
@@ -437,6 +552,23 @@ pub fn verify_draft_topk(
     softcap_val: f32,
     rng_state: &mut u64,
 ) -> VerifyOutcome {
+    verify_draft_topk_with_policy(
+        target_top64, draft, temp, top_p, top_k, softcap_val, AcceptPolicy::exact(), rng_state,
+    )
+}
+
+/// Linear-chain verification supporting both exact lossless (`AcceptPolicy::exact()`) and relaxed acceptance.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_draft_topk_with_policy(
+    target_top64: &[TopKLogits],
+    draft: &DraftProposal,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    softcap_val: f32,
+    policy: AcceptPolicy,
+    rng_state: &mut u64,
+) -> VerifyOutcome {
     let k = draft.tokens.len();
     assert_eq!(target_top64.len(), k + 1, "expected K+1 target logit rows");
 
@@ -457,7 +589,7 @@ pub fn verify_draft_topk(
         };
     }
 
-    // Probabilistic lossless path (exact Leviathan et al. 2023 rejection + residual sampling)
+    // Probabilistic path (exact Leviathan et al. 2023 or bounded-KL/typical acceptance)
     for i in 0..k {
         let d_tok = draft.tokens[i];
         let q = filtered_target_dist(&target_top64[i], temp, top_p, top_k, softcap_val);
@@ -469,14 +601,18 @@ pub fn verify_draft_topk(
             None => 1.0f32, // deterministic drafter (e.g., SAM lookup): p(d_tok) = 1
         };
 
-        let accept_prob = if p_d <= 0.0 {
-            if q_d > 0.0 { 1.0 } else { 0.0 }
+        let accepted = if policy.is_exact() {
+            let accept_prob = if p_d <= 0.0 {
+                if q_d > 0.0 { 1.0 } else { 0.0 }
+            } else {
+                (q_d / p_d).min(1.0)
+            };
+            next_u01(rng_state) <= accept_prob
         } else {
-            (q_d / p_d).min(1.0)
+            should_accept_relaxed(&q, q_d, p_d, policy, rng_state)
         };
 
-        let u = next_u01(rng_state);
-        if u <= accept_prob {
+        if accepted {
             continue;
         }
 
@@ -906,5 +1042,54 @@ mod tests {
                 assert_ne!(tr.anc_mask[i] & (1 << i), 0, "{}: node {i} missing self", tr.name);
             }
         }
+    }
+
+    #[test]
+    fn test_relaxed_accept_policy_bounds_and_zero_garbage() {
+        // Target puts mass ONLY on tokens 0..4; token 99 has q(99) == 0.0 (out of support!)
+        let mut tk = TopKLogits::default();
+        tk.k = 4;
+        let q_true = [0.40f32, 0.30, 0.20, 0.10];
+        for i in 0..4 {
+            tk.ids[i] = i as u32;
+            tk.vals[i] = q_true[i].ln();
+        }
+        // Out-of-support draft token 99 MUST NEVER be accepted under ANY relaxed policy!
+        let bad_prop = DraftProposal {
+            tokens: vec![99],
+            dists: Some(vec![vec![(99, 0.90), (0, 0.10)]]),
+        };
+        for pol in [
+            AcceptPolicy::exact(),
+            AcceptPolicy::bounded_kl(2.0),
+            AcceptPolicy::typical(0.05, 0.25),
+            AcceptPolicy::min_p(0.15),
+        ] {
+            let mut rng = 777u64;
+            for _ in 0..500 {
+                let out = verify_draft_topk_with_policy(&[tk.clone(), tk.clone()], &bad_prop, 1.0, 1.0, 64, 0.0, pol, &mut rng);
+                assert_eq!(out.n_acc, 1, "out-of-support token must always be rejected for {pol:?}");
+                assert!(out.next_token < 4, "correction must stay inside target support");
+            }
+        }
+        // Valid target token 1 (q=0.30, p=0.60): exact accepts 50%, alpha=2.0 accepts 100%!
+        let good_prop = DraftProposal {
+            tokens: vec![1],
+            dists: Some(vec![vec![(1, 0.60), (0, 0.40)]]),
+        };
+        let mut rng_ex = 123u64;
+        let mut rng_rl = 123u64;
+        let mut acc_ex = 0usize;
+        let mut acc_rl = 0usize;
+        for _ in 0..2000 {
+            if verify_draft_topk_with_policy(&[tk.clone(), tk.clone()], &good_prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::exact(), &mut rng_ex).n_acc == 2 {
+                acc_ex += 1;
+            }
+            if verify_draft_topk_with_policy(&[tk.clone(), tk.clone()], &good_prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::bounded_kl(2.0), &mut rng_rl).n_acc == 2 {
+                acc_rl += 1;
+            }
+        }
+        assert!(acc_ex > 900 && acc_ex < 1100, "exact should be ~50%, got {acc_ex}");
+        assert_eq!(acc_rl, 2000, "alpha=2.0 with q/p=0.5 should accept 100%");
     }
 }

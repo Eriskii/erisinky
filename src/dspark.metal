@@ -1483,6 +1483,48 @@ kernel void k_ds_markov_logits_q4(device const uchar * FOLD_QS [[buffer(0)]],
     }
 }
 
+struct DsGatherSlArgs {
+    uint n_sl, k_lm, pad0, pad1;
+};
+
+// Gather shortlisted rows of lm_q4 + folded Q4_32 Markov head into compact contiguous buffers (< 2 ms!).
+// Grid: (n_sl, 1, 1), TG = 256.
+kernel void k_ds_gather_shortlist(device const uint * SL_IDS [[buffer(0)]],
+                                  device const uchar * LM_QS_IN [[buffer(1)]],
+                                  device const half * LM_SC_IN [[buffer(2)]],
+                                  device const uchar * FOLD_QS_IN [[buffer(3)]],
+                                  device const half * FOLD_SC_IN [[buffer(4)]],
+                                  constant DsGatherSlArgs & a [[buffer(5)]],
+                                  device const float * FOLD_B_IN [[buffer(6)]],
+                                  device uchar * LM_QS_OUT [[buffer(7)]],
+                                  device half * LM_SC_OUT [[buffer(8)]],
+                                  device uchar * FOLD_QS_OUT [[buffer(9)]],
+                                  device half * FOLD_SC_OUT [[buffer(10)]],
+                                  device float * FOLD_B_OUT [[buffer(11)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]]) {
+    if (row >= a.n_sl) return;
+    const ulong src = (ulong) SL_IDS[row];
+    const ulong dst = (ulong) row;
+    const uint lm_qb = a.k_lm >> 1;
+    for (uint i = tid; i < lm_qb; i += 256u) {
+        LM_QS_OUT[dst * lm_qb + i] = LM_QS_IN[src * lm_qb + i];
+    }
+    const uint lm_sb = a.k_lm >> 5;
+    if (tid < lm_sb) {
+        LM_SC_OUT[dst * lm_sb + tid] = LM_SC_IN[src * lm_sb + tid];
+    }
+    if (tid < (DS_RANK >> 1)) {
+        FOLD_QS_OUT[dst * (DS_RANK >> 1) + tid] = FOLD_QS_IN[src * (DS_RANK >> 1) + tid];
+    }
+    if (tid < (DS_RANK >> 5)) {
+        FOLD_SC_OUT[dst * (DS_RANK >> 5) + tid] = FOLD_SC_IN[src * (DS_RANK >> 5) + tid];
+    }
+    if (tid == 0u) {
+        FOLD_B_OUT[dst] = FOLD_B_IN[src];
+    }
+}
+
 kernel void k_ds_markov_argmax_q4(device const uchar * FOLD_QS [[buffer(0)]],
                                   device const half * FOLD_SC [[buffer(1)]],
                                   device const float * FOLD_BIAS [[buffer(2)]],
@@ -1491,6 +1533,7 @@ kernel void k_ds_markov_argmax_q4(device const uchar * FOLD_QS [[buffer(0)]],
                                   constant DsMarkovLogitsArgs & a [[buffer(5)]],
                                   device float * PART_V [[buffer(6)]],
                                   device uint * PART_I [[buffer(7)]],
+                                  device const uint * SL_IDS [[buffer(8)]],
                                   uint tg [[threadgroup_position_in_grid]],
                                   ushort sg [[simdgroup_index_in_threadgroup]],
                                   ushort lane [[thread_index_in_simdgroup]]) {
@@ -1556,7 +1599,10 @@ kernel void k_ds_markov_argmax_q4(device const uchar * FOLD_QS [[buffer(0)]],
         const uint i2 = (lane < 4) ? si[lane] : 0xFFFFFFFFu;
         const float m2 = simd_max(v2);
         const uint w2 = simd_min((v2 == m2) ? i2 : 0xFFFFFFFFu);
-        if (lane == 0) { PART_V[tg] = m2; PART_I[tg] = w2; }
+        if (lane == 0) {
+            PART_V[tg] = m2;
+            PART_I[tg] = (a.write_logits != 0u && w2 < a.n_vocab) ? SL_IDS[w2] : w2;
+        }
     }
 }
 
@@ -1570,6 +1616,7 @@ kernel void k_ds_markov_topk_q4(device const uchar * FOLD_QS [[buffer(0)]],
                                 constant DsMarkovLogitsArgs & a [[buffer(5)]],
                                 device float * PART_V [[buffer(6)]],
                                 device uint * PART_I [[buffer(7)]],
+                                device const uint * SL_IDS [[buffer(8)]],
                                 uint tg [[threadgroup_position_in_grid]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
@@ -1663,7 +1710,7 @@ kernel void k_ds_markov_topk_q4(device const uchar * FOLD_QS [[buffer(0)]],
         }
         if (lane < 8u) {
             PART_V[tg * 8u + lane] = v;
-            PART_I[tg * 8u + lane] = id;
+            PART_I[tg * 8u + lane] = (a.write_logits != 0u && id < a.n_vocab) ? SL_IDS[id] : id;
         }
     }
 }

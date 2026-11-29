@@ -14,8 +14,9 @@ use crate::engine::{Engine, E, HD, NH, NKV};
 use crate::kv256k::{Kv256kPool, Kv256kSession};
 use crate::metal::{Buf, Enc, Pso};
 use crate::spec::{
-    filtered_target_dist, next_u01, pack_node_path, verify_draft_topk, verify_tree_topk,
-    DraftProposal, DualSamDrafter, TopKLogits, TreeDraftProposal, TreeSpec,
+    filtered_target_dist, next_u01, pack_node_path, verify_draft_topk_with_policy,
+    verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
+    TreeDraftProposal, TreeSpec,
 };
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_quant_bf16_q4",
     "k_ds_quant_fold_blk32_q4",
     "k_ds_quant_q6k_q4",
+    "k_ds_gather_shortlist",
     "k_ds_copy_verify_toks",
     "k_ds_copy_tree_toks",
     "k_ds_mix_rmsnorm",
@@ -367,6 +369,16 @@ struct DsLayerWeights {
 }
 
 /// Official `Inkling2DSpark` GPU drafter (`models/dspark-intuit-mtp.safetensors`).
+struct DsShortlist {
+    size: usize,
+    ids: Buf,
+    lm_qs: Buf,
+    lm_sc: Buf,
+    fold_qs: Buf,
+    fold_sc: Buf,
+    fold_bias: Buf,
+}
+
 pub struct DSpark {
     psos: HashMap<String, Pso>,
     pub use_q8: bool,
@@ -376,6 +388,8 @@ pub struct DSpark {
     pub draft_temp_scale: f32,
     /// Optional lossless draft nucleus override (`0.0` = match target `top_p`).
     pub draft_top_p: f32,
+    /// Acceptance policy for stochastic verification (`AcceptPolicy::exact()` by default = 100% lossless).
+    pub accept_policy: AcceptPolicy,
     pub fuse_alpha: [[f32; 4]; 4],
     mask_embed: Buf,
     final_norm: Buf,
@@ -390,6 +404,7 @@ pub struct DSpark {
     fold_sc: Buf,       // [n_vocab, 8] half
     fold_bias: Buf,     // [n_vocab] f32
     lm_q4: Option<(Buf, Buf)>, // draft-only Q4_32 copy of target lm_head (249 MiB -> -1.9 ms/step incl. SLC, 100% lossless!)
+    shortlist: Option<DsShortlist>, // optional 100%-lossless active vocab shortlist (top-S BPE + prompt tokens!)
     // Reusable scratch buffers
     act_h: Buf,         // half scratch for block & context ingestion
     res_f: Buf,         // [8][E] f32 residual
@@ -724,9 +739,10 @@ impl DSpark {
 
         Ok(Self {
             psos, use_q8, use_q4, fold_q8: !use_fold_q4, draft_temp_scale: 1.0, draft_top_p: 0.0,
+            accept_policy: AcceptPolicy::exact(),
             fuse_alpha, mask_embed, final_norm, layers,
             markov_dflare_norm, markov_w1, rnn_proj_w, rnn_step_w, rnn_proj_b,
-            fold_qs, fold_sc, fold_bias, lm_q4,
+            fold_qs, fold_sc, fold_bias, lm_q4, shortlist: None,
             act_h, res_f, attn_part, base_logits, ctx_rnn, m_state, m_state_bank, m_latent,
             amax_v, amax_i, topk_v, topk_i, prev_tok_buf, draft_out_buf, taps_k0,
             off_xnorm, off_q, off_k, off_v, off_aout, off_oout, off_gate, off_up, off_silu,
@@ -740,6 +756,79 @@ impl DSpark {
     pub fn reset(&mut self) {
         self.first_ingested_pos = usize::MAX;
         self.ingested_pos = 0;
+    }
+
+    /// Build a 100% mathematically lossless draft-only vocabulary shortlist from an explicit list of token IDs.
+    /// Target verification still scores the full 201,088 vocab, preserving exact distribution invariance!
+    pub fn set_shortlist_ids(&mut self, eng: &Engine, raw_ids: &[u32]) -> usize {
+        if self.lm_q4.is_none() || !self.fold_is_q4() {
+            return eng.n_vocab;
+        }
+        let nv = eng.n_vocab;
+        let mut seen = vec![false; nv];
+        let mut ids: Vec<u32> = Vec::with_capacity(raw_ids.len());
+        for &tok in raw_ids {
+            let t = tok as usize;
+            if t < nv && !seen[t] {
+                seen[t] = true;
+                ids.push(tok);
+            }
+        }
+        let size = ids.len();
+        if size == 0 || size >= nv {
+            self.shortlist = None;
+            return nv;
+        }
+        let ids_buf = eng.gpu.buffer_with(unsafe {
+            std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4)
+        });
+        let k_lm = eng.output.k as usize;
+        let lm_qs = eng.gpu.buffer(size * (k_lm / 2));
+        let lm_sc = eng.gpu.buffer(size * (k_lm / 32) * 2);
+        let fold_qs = eng.gpu.buffer(size * (DS_RANK / 2));
+        let fold_sc = eng.gpu.buffer(size * (DS_RANK / 32) * 2);
+        let fold_bias = eng.gpu.buffer(size * 4);
+
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct DsGatherSlArgs { n_sl: u32, k_lm: u32, pad0: u32, pad1: u32 }
+        let ga = DsGatherSlArgs { n_sl: size as u32, k_lm: k_lm as u32, pad0: 0, pad1: 0 };
+        let (ref src_lm_qs, ref src_lm_sc) = self.lm_q4.as_ref().unwrap();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&self.psos["k_ds_gather_shortlist"]);
+        e.buf(&ids_buf, 0, 0);
+        e.buf(src_lm_qs, 0, 1);
+        e.buf(src_lm_sc, 0, 2);
+        e.buf(&self.fold_qs, 0, 3);
+        e.buf(&self.fold_sc, 0, 4);
+        e.bytes(&ga, 5);
+        e.buf(&self.fold_bias, 0, 6);
+        e.buf(&lm_qs, 0, 7);
+        e.buf(&lm_sc, 0, 8);
+        e.buf(&fold_qs, 0, 9);
+        e.buf(&fold_sc, 0, 10);
+        e.buf(&fold_bias, 0, 11);
+        e.dispatch((size, 1, 1), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        self.shortlist = Some(DsShortlist { size, ids: ids_buf, lm_qs, lm_sc, fold_qs, fold_sc, fold_bias });
+        size
+    }
+
+    pub fn set_shortlist(&mut self, eng: &Engine, base_size: usize, prompt_toks: &[u32]) -> usize {
+        let mut ids: Vec<u32> = (0..base_size.min(eng.n_vocab) as u32).collect();
+        ids.extend_from_slice(prompt_toks);
+        self.set_shortlist_ids(eng, &ids)
+    }
+
+    pub fn clear_shortlist(&mut self) {
+        self.shortlist = None;
+    }
+
+    pub fn shortlist_size(&self) -> Option<usize> {
+        self.shortlist.as_ref().map(|s| s.size)
     }
 
     #[inline]
@@ -1140,9 +1229,21 @@ impl DSpark {
             e.barrier();
         }
 
-        // 3. Base logits (draft-only Q4_32 lm_head or target Q6_K lm_head on slots 1..1+n_slices) + Markov context concurrently!
+        // 3. Base logits (shortlisted or full Q4_32 lm_head, or target Q6_K lm_head on slots 1..1+n_slices) + Markov context concurrently!
         let hidden1_off = self.off_xnorm + E;
-        if let Some((ref lqs, ref lsc)) = self.lm_q4 {
+        if let Some(ref sl) = self.shortlist {
+            let la = DsLinArgs {
+                n: sl.size as u32, k: eng.output.k, t: n_slices as u32,
+                x_off: hidden1_off as u32, out_off: 0, ldx: E as u32, ldo: sl.size as u32, out_f32: 0,
+            };
+            e.pso(&self.psos["k_ds_lin_q4"]);
+            e.buf(&sl.lm_qs, 0, 0);
+            e.buf(&sl.lm_sc, 0, 1);
+            e.buf(&self.act_h, 0, 2);
+            e.buf(&self.base_logits, 0, 3);
+            e.bytes(&la, 5);
+            e.dispatch((sl.size.div_ceil(4), 1, 1), 128);
+        } else if let Some((ref lqs, ref lsc)) = self.lm_q4 {
             let la = DsLinArgs {
                 n: nv as u32, k: eng.output.k, t: n_slices as u32,
                 x_off: hidden1_off as u32, out_off: 0, ldx: E as u32, ldo: nv as u32, out_f32: 0,
@@ -1239,16 +1340,22 @@ impl DSpark {
             e.barrier();
 
             if greedy {
-                let la = DsMarkovLogitsArgs { n_vocab: nv as u32, step: step as u32, softcap: eng.softcap, write_logits: 0 };
+                let (nv_eff, use_sl, fqs, fsc, fbias, sl_ids) = if let Some(ref sl) = self.shortlist {
+                    (sl.size as u32, 1u32, &sl.fold_qs, &sl.fold_sc, &sl.fold_bias, &sl.ids)
+                } else {
+                    (nv as u32, 0u32, &self.fold_qs, &self.fold_sc, &self.fold_bias, &self.prev_tok_buf)
+                };
+                let la = DsMarkovLogitsArgs { n_vocab: nv_eff, step: step as u32, softcap: eng.softcap, write_logits: use_sl };
                 e.pso(&self.psos[if fold_q4 { "k_ds_markov_argmax_q4" } else { "k_ds_markov_argmax_q8" }]);
-                e.buf(&self.fold_qs, 0, 0);
-                e.buf(&self.fold_sc, 0, 1);
-                e.buf(&self.fold_bias, 0, 2);
+                e.buf(fqs, 0, 0);
+                e.buf(fsc, 0, 1);
+                e.buf(fbias, 0, 2);
                 e.buf(&self.base_logits, 0, 3);
                 e.buf(&self.m_latent, 0, 4);
                 e.bytes(&la, 5);
                 e.buf(&self.amax_v, 0, 6);
                 e.buf(&self.amax_i, 0, 7);
+                if fold_q4 { e.buf(sl_ids, 0, 8); }
                 e.dispatch((256, 1, 1), 128);
                 e.barrier();
 
@@ -1264,16 +1371,22 @@ impl DSpark {
             } else {
                 // Fused persistent stochastic Markov Top-8/TG (Q4_32 or Q8_32) -> 1024-entry bitonic merge+sample!
                 // ZERO m_logits DRAM round-trip, ZERO 201K tanh (softcap applied only to final top-64)!
-                let la = DsMarkovLogitsArgs { n_vocab: nv as u32, step: step as u32, softcap: eng.softcap, write_logits: 0 };
+                let (nv_eff, use_sl, fqs, fsc, fbias, sl_ids) = if let Some(ref sl) = self.shortlist {
+                    (sl.size as u32, 1u32, &sl.fold_qs, &sl.fold_sc, &sl.fold_bias, &sl.ids)
+                } else {
+                    (nv as u32, 0u32, &self.fold_qs, &self.fold_sc, &self.fold_bias, &self.prev_tok_buf)
+                };
+                let la = DsMarkovLogitsArgs { n_vocab: nv_eff, step: step as u32, softcap: eng.softcap, write_logits: use_sl };
                 e.pso(&self.psos[if fold_q4 { "k_ds_markov_topk_q4" } else { "k_ds_markov_topk_q8" }]);
-                e.buf(&self.fold_qs, 0, 0);
-                e.buf(&self.fold_sc, 0, 1);
-                e.buf(&self.fold_bias, 0, 2);
+                e.buf(fqs, 0, 0);
+                e.buf(fsc, 0, 1);
+                e.buf(fbias, 0, 2);
                 e.buf(&self.base_logits, 0, 3);
                 e.buf(&self.m_latent, 0, 4);
                 e.bytes(&la, 5);
                 e.buf(&self.amax_v, 0, 6);
                 e.buf(&self.amax_i, 0, 7);
+                if fold_q4 { e.buf(sl_ids, 0, 8); }
                 e.dispatch((128, 1, 1), 128);
                 e.barrier();
 
@@ -1346,16 +1459,22 @@ impl DSpark {
             e.dispatch((1, 1, 1), DS_RANK);
             e.barrier();
 
-            let la = DsMarkovLogitsArgs { n_vocab: nv as u32, step: ctx_step, softcap: eng.softcap, write_logits: 0 };
+            let (nv_eff, use_sl, fqs, fsc, fbias, sl_ids) = if let Some(ref sl) = self.shortlist {
+                (sl.size as u32, 1u32, &sl.fold_qs, &sl.fold_sc, &sl.fold_bias, &sl.ids)
+            } else {
+                (nv as u32, 0u32, &self.fold_qs, &self.fold_sc, &self.fold_bias, &self.prev_tok_buf)
+            };
+            let la = DsMarkovLogitsArgs { n_vocab: nv_eff, step: ctx_step, softcap: eng.softcap, write_logits: use_sl };
             e.pso(&self.psos[if fold_q4 { "k_ds_markov_topk_q4" } else { "k_ds_markov_topk_q8" }]);
-            e.buf(&self.fold_qs, 0, 0);
-            e.buf(&self.fold_sc, 0, 1);
-            e.buf(&self.fold_bias, 0, 2);
+            e.buf(fqs, 0, 0);
+            e.buf(fsc, 0, 1);
+            e.buf(fbias, 0, 2);
             e.buf(&self.base_logits, 0, 3);
             e.buf(&self.m_latent, 0, 4);
             e.bytes(&la, 5);
             e.buf(&self.amax_v, 0, 6);
             e.buf(&self.amax_i, 0, 7);
+            if fold_q4 { e.buf(sl_ids, 0, 8); }
             e.dispatch((128, 1, 1), 128);
             e.barrier();
 
@@ -1805,7 +1924,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 
     while out.len() < max_new_toks {
         let k_act = cur_prop.tokens.len();
-        let outcome = verify_draft_topk(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, rng);
+        let outcome = verify_draft_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
         let n_commit_full = outcome.n_acc;
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
@@ -2118,7 +2237,7 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
         let p0 = sess.pos;
         let k_act = cur_prop.tokens.len();
 
-        let outcome = verify_draft_topk(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, rng);
+        let outcome = verify_draft_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
         let n_commit_full = outcome.n_acc;
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
@@ -2292,7 +2411,7 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
     while out.len() < max_new_toks {
         let p0 = sess.pos;
         let cur_depth = cur_prop.tree.max_depth;
-        let outcome = verify_tree_topk(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, rng);
+        let outcome = verify_tree_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
 
         let mut emit_count = 0usize;
         let mut last_emitted = outcome.next_token;

@@ -2415,6 +2415,8 @@ pub struct PreparedSparseVerify {
     pub parent_hi: u32,
 }
 
+pub use crate::engine::VerifyMoeOpt;
+
 pub struct Kv256kPool<'a> {
     pub eng: &'a Engine,
     pub cfg: Kv256kConfig,
@@ -2459,6 +2461,8 @@ pub struct Kv256kPool<'a> {
     pub tau_pos_cap: usize,
     /// Lazily allocated zero-corruption staging buffers for `verify_tokens` / `commit_verify` (~6.6 MiB).
     pub verify_buf: Option<SparseVerifyBuf>,
+    /// Optional verify-time MoE pruning / batch-shared expert budget (default `VerifyMoeOpt::exact()`).
+    pub verify_moe: VerifyMoeOpt,
 }
 
 impl<'a> Kv256kPool<'a> {
@@ -2648,6 +2652,7 @@ impl<'a> Kv256kPool<'a> {
             moe_cfg: MoeRouteCfg::opt_6class_dyn4(true),
             tau_pos_cap: 0,
             verify_buf: None,
+            verify_moe: VerifyMoeOpt::exact(),
         })
     }
 
@@ -4525,7 +4530,7 @@ impl<'a> Kv256kPool<'a> {
                     depth_lo, depth_hi,
                     pad1: 0, pad2: 0,
                 };
-                let swa_k = if t <= 4 { "k_attn_swa_tiered_verify_sk_4" } else { "k_attn_swa_tiered_verify_sk_8" };
+                let swa_k = if t <= 4 { "k_attn_swa_tiered_verify_sk_4" } else if t <= 6 { "k_attn_swa_tiered_verify_sk_6" } else { "k_attn_swa_tiered_verify_sk_8" };
                 enc_go(self.eng, e, skip, C_ATTN, swa_k, &ta, (nsplit_swa, NH, 1), 128);
                 enc_go(self.eng, e, skip, C_COMB, "k_attn_swa_combine_verify", &ta, (t, NH, 1), 32);
             } else {
@@ -4610,7 +4615,7 @@ impl<'a> Kv256kPool<'a> {
                     anc_mask_lo, anc_mask_hi,
                     depth_lo, depth_hi,
                 };
-                let wht_k = if t <= 4 { "k_attn_wht_verify_sk_4" } else { "k_attn_wht_verify_sk_8" };
+                let wht_k = if t <= 4 { "k_attn_wht_verify_sk_4" } else if t <= 6 { "k_attn_wht_verify_sk_6" } else { "k_attn_wht_verify_sk_8" };
                 enc_go(self.eng, e, skip, C_COMB2, wht_k, &ca, (nsplit_wht, NH, 1), 128);
                 enc_go(self.eng, e, skip, C_COMB, "k_attn_wht_combine_verify_sg", &ca, (t, NH, 1), 32);
             }
@@ -4657,7 +4662,7 @@ impl<'a> Kv256kPool<'a> {
                 sel_off: da.sel, t: t as u32, perm_off: da.perm, inv_off: da.inv,
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
                 gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
-                ctr: 12, pad0: 0, pad1: 0,
+                ctr: 12, pad0: self.verify_moe.pack(), pad1: 0,
                 wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
@@ -4678,15 +4683,27 @@ impl<'a> Kv256kPool<'a> {
             }
 
             if skip & (1 << C_DOWN) == 0 {
+                let dn_q4_ref = self.eng.dn_q4.borrow();
+                let use_q4_dn = dn_q4_ref.as_ref().is_some_and(|v| v.2);
+                let (w_off, exp_b, row_b, w_ty) = if let Some((ref q4_buf, ref offs, true)) = *dn_q4_ref {
+                    e.buf(q4_buf, 0, 0);
+                    let rb = ((FF / 32) * 18) as u32;
+                    (offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
+                } else {
+                    (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
+                };
                 let d = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
+                    w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
+                    wtype: w_ty, nrows: es, k: FF as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&self.eng.gpu.pso("k_moe_u_dn_p"));
                 e.bytes(&d, 5);
                 e.dispatch_indirect(&self.act, (da.ind as usize + 12) * 4, 64);
                 e.barrier();
+                if use_q4_dn {
+                    e.buf(&self.eng.w, 0, 0);
+                }
             }
 
             let mut live: Vec<usize> = blks.clone(); live.push(mid); live.extend_from_slice(pinned);
@@ -4710,13 +4727,14 @@ impl<'a> Kv256kPool<'a> {
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let n_pass = self.eng.n_pass_override.get().clamp(1, N_PASS);
+        for pass in 0..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
                 if pass == 1 && ip == 11 { cap_tap(da.vec(cur), 1); } // visit 23
-                if pass == 2 && ip == 17 { cap_tap(da.vec(cur), 2); } // visit 41
+                if pass == n_pass - 1 && ip == 17 { cap_tap(da.vec(cur), 2); } // visit 41 (or last pass)
                 cur = run_ver_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
@@ -4746,7 +4764,7 @@ impl<'a> Kv256kPool<'a> {
                 xh_off: da.ver_fout_h,
                 cand_off: da.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             enc_go(self.eng, e, skip, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: da.ver_topk,

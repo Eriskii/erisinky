@@ -119,10 +119,11 @@ pub const KERNELS: &[&str] = &[
     "k_ctrl_gf_verify", "k_ver_topk_part", "k_ver_topk_final",
     "k_gemm_tc16_bk64_4l", "k_gemm_u_4l", "k_moe_u_gu_p", "k_moe_u_dn_p", "k_router_topk_route_verify",
     "k_score_chunk_pages_wht2_s1", "k_score_chunk_pages_wht2_s2",
-    "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
-    "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
+    "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_6", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
+    "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_6", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
     "k_kvprep_wht_verify", "k_full_commit_verify_sparse",
-    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_8", "k_ver_topk_final_bitonic",
+    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8", "k_ver_topk_final_bitonic",
+    "k_repack_dn_to_q4",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -477,6 +478,32 @@ impl VecAlloc {
     }
 }
 
+/// Optional verify-time MoE routing optimization (default all zeros = 100% lossless exact Top-8!).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifyMoeOpt {
+    /// Static per-token Top-K cap (`0` = full 8, `1..=8` = cap per token).
+    pub topk: u8,
+    /// Batch-shared unique expert budget across all `T` verify tokens (`0` = unlimited).
+    pub budget: u8,
+    /// Priority pin count per token for `budget` / minimum experts per token for `mass_pct` (`0` = default 3/4).
+    pub pin_k: u8,
+    /// Dynamic cumulative weight mass threshold in percent (`0` = disabled, e.g. `85` keeps top-k until 85% of Top-8 mass).
+    pub mass_pct: u8,
+}
+
+impl VerifyMoeOpt {
+    pub const fn exact() -> Self {
+        Self { topk: 0, budget: 0, pin_k: 0, mass_pct: 0 }
+    }
+    #[inline]
+    pub const fn pack(self) -> u32 {
+        (self.topk as u32)
+            | ((self.budget as u32) << 8)
+            | ((self.pin_k as u32) << 16)
+            | ((self.mass_pct as u32) << 24)
+    }
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -494,6 +521,10 @@ pub struct Engine {
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
     pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
+    /// Optional GPU-repacked Q4_0 moe_down weights `(buf, per_layer_byte_offs, active)` — `None` by default (100% lossless).
+    pub dn_q4: RefCell<Option<(Buf, Vec<u64>, bool)>>,
+    /// Optional verify-time MoE routing optimization for Dense verify (default `VerifyMoeOpt::exact()`, 100% lossless).
+    pub verify_moe: std::cell::Cell<VerifyMoeOpt>,
     pub layers: Vec<Layer>,
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
@@ -654,7 +685,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -673,6 +704,65 @@ impl Engine {
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
+    }
+
+    /// GPU-repack all 24 physical layers' `moe_down` (`Q8_0`/`Q5_0`, 6.64 GiB) into compact `Q4_0` (4.27 GiB) in ~150 ms.
+    /// Zero disk changes; can be toggled on/off instantaneously via `set_moe_down_q4(bool)`.
+    pub fn init_moe_down_q4(&self) {
+        if self.dn_q4.borrow().is_some() {
+            if let Some(ref mut v) = *self.dn_q4.borrow_mut() { v.2 = true; }
+            return;
+        }
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct RepackDnQ4Args {
+            src_lo: u32, src_hi: u32, dst_lo: u32, dst_hi: u32,
+            n_blocks: u32, src_type: u32, pad0: u32, pad1: u32,
+        }
+        let t0 = std::time::Instant::now();
+        let blocks_per_layer = NEXP * E * (FF / 32);
+        let layer_bytes = (blocks_per_layer * 18) as u64;
+        let total_bytes = (N_PHYS as u64 * layer_bytes) as usize;
+        let dst = self.gpu.buffer(total_bytes);
+        let mut offs = Vec::with_capacity(N_PHYS);
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&self.gpu.pso("k_repack_dn_to_q4"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&dst, 0, 1);
+        for (ip, l) in self.layers.iter().enumerate() {
+            let doff = (ip as u64) * layer_bytes;
+            offs.push(doff);
+            let a = RepackDnQ4Args {
+                src_lo: l.dn.off as u32,
+                src_hi: (l.dn.off >> 32) as u32,
+                dst_lo: doff as u32,
+                dst_hi: (doff >> 32) as u32,
+                n_blocks: blocks_per_layer as u32,
+                src_type: l.dn.ty,
+                pad0: 0, pad1: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((blocks_per_layer.div_ceil(256), 1, 1), 256);
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        eprintln!(
+            "[inkling] GPU-repacked moe_down (24 layers) -> Q4_0 ({:.2} GiB) in {:.0} ms",
+            total_bytes as f64 / 1073741824.0,
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+        *self.dn_q4.borrow_mut() = Some((dst, offs, true));
+    }
+
+    pub fn set_moe_down_q4(&self, on: bool) {
+        if let Some(ref mut v) = *self.dn_q4.borrow_mut() {
+            v.2 = on;
+        }
+    }
+
+    pub fn moe_down_q4_active(&self) -> bool {
+        self.dn_q4.borrow().as_ref().is_some_and(|v| v.2)
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
@@ -2925,7 +3015,7 @@ impl Engine {
                 xh_off: b.ver_fout_h,
                 cand_off: b.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             self.go(e, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: b.ver_topk,
@@ -3218,7 +3308,7 @@ impl Engine {
             sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv,
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
-            ctr: 12, pad0: 0, pad1: 0,
+            ctr: 12, pad0: self.verify_moe.get().pack(), pad1: 0,
             wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
@@ -3238,15 +3328,27 @@ impl Engine {
             e.barrier();
         }
         if self.skip.get() & (1 << C_DOWN) == 0 {
+            let dn_q4_ref = self.dn_q4.borrow();
+            let use_q4_dn = dn_q4_ref.as_ref().is_some_and(|v| v.2);
+            let (w_off, exp_b, row_b, w_ty) = if let Some((ref q4_buf, ref offs, true)) = *dn_q4_ref {
+                e.buf(q4_buf, 0, 0);
+                let rb = ((FF / 32) * 18) as u32;
+                (offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
+            } else {
+                (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
+            };
             let d = MoeGemmHArgs {
-                w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[0], ntiles_off: b.ind,
+                w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
+                wtype: w_ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
             };
             e.pso(&self.gpu.pso("k_moe_u_dn_p"));
             e.bytes(&d, 5);
             e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
             e.barrier();
+            if use_q4_dn {
+                e.buf(&self.w, 0, 0);
+            }
         }
 
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);

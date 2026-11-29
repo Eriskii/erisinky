@@ -31,6 +31,7 @@ commands:
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
   bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
+  bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
@@ -40,6 +41,16 @@ options:
   --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
   --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
   --dspark-bf16     keep DSpark draft linear weights in BF16 instead of Q8_32
+  --turbo MODE      opt-in Turbo speculative preset (implies --spec): safe | balanced | fast | max
+  --spec-relax F    bounded-KL acceptance multiplier alpha >= 1.0 (default 1.0 = lossless)
+  --spec-typical E,D  typical acceptance (eps,delta), e.g. 0.03,0.15 (default off = lossless)
+  --spec-min-p F    min-p relative acceptance threshold, e.g. 0.10 (default off = lossless)
+  --draft-temp F    draft temperature scale <= 1.0, e.g. 0.15 or 0.50 (default 1.0 = lossless)
+  --moe-topk K      verify-time MoE experts/token cap 4..8 (default 0 = exact Top-8)
+  --moe-budget B    verify-time SpecMoE batch-shared unique expert budget, e.g. 10 (default 0 = off)
+  --moe-pin-k P     pinned top-P experts per token for --moe-budget / --moe-mass (default 2)
+  --moe-mass PCT    dynamic cumulative routing mass % threshold, e.g. 85 (default 0 = off)
+  --dn-q4           on-load GPU repack moe_down (Q8_0/Q5_0 -> Q4_0, ~140ms, saves 2.37 GiB)
   -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
   --port N          HTTP port for WebUI (serve, default 8765)
   --ticks N         max ticks for multistream CLI (default 96)
@@ -76,6 +87,9 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, spec_k: usize, dspark_bf16: bool,
+    turbo: String, spec_relax: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
+    draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
+    moe_mass: Option<u8>, dn_q4: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -93,7 +107,10 @@ fn parse() -> (String, Opts) {
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
-                       dspark: DEFAULT_DSPARK.into(), dspark_on: false, spec_k: 0, dspark_bf16: false };
+                       dspark: DEFAULT_DSPARK.into(), dspark_on: false, spec_k: 0, dspark_bf16: false,
+                       turbo: String::new(), spec_relax: None, spec_typical: None, spec_min_p: None,
+                       draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
+                       moe_mass: None, dn_q4: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -111,6 +128,20 @@ fn parse() -> (String, Opts) {
             "--spec" => o.dspark_on = true,
             "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
             "--dspark-bf16" => o.dspark_bf16 = true,
+            "--turbo" => { o.turbo = v(); o.dspark_on = true; }
+            "--spec-relax" => o.spec_relax = Some(v().parse().expect("spec-relax")),
+            "--spec-typical" => {
+                let s = v();
+                let (e, d) = s.split_once(',').expect("--spec-typical expects EPS,DELTA (e.g. 0.03,0.15)");
+                o.spec_typical = Some((e.parse().expect("typical eps"), d.parse().expect("typical delta")));
+            }
+            "--spec-min-p" => o.spec_min_p = Some(v().parse().expect("spec-min-p")),
+            "--draft-temp" => o.draft_temp = Some(v().parse().expect("draft-temp")),
+            "--moe-topk" => o.moe_topk = Some(v().parse().expect("moe-topk")),
+            "--moe-budget" => o.moe_budget = Some(v().parse().expect("moe-budget")),
+            "--moe-pin-k" => o.moe_pin_k = Some(v().parse().expect("moe-pin-k")),
+            "--moe-mass" => o.moe_mass = Some(v().parse().expect("moe-mass")),
+            "--dn-q4" => o.dn_q4 = true,
             "--port" => o.port = v().parse().expect("port"),
             "--ticks" => o.ticks = v().parse().expect("ticks"),
             "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
@@ -168,6 +199,97 @@ fn first_turn(o: &Opts, user: &str) -> String {
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+/// Apply opt-in Turbo speculative presets (`--turbo safe|balanced|fast|max`) and/or granular lever flags.
+/// Defaults (when no Turbo flags are passed) leave everything 100% lossless!
+fn apply_turbo_opts(
+    o: &Opts,
+    eng: &Engine,
+    ds: &mut dspark::DSpark,
+    pool: Option<&mut kv256k::Kv256kPool<'_>>,
+) -> (usize, String) {
+    let mut pol = spec::AcceptPolicy::exact();
+    let mut dt = 1.0f32;
+    let mut moe = engine::VerifyMoeOpt::exact();
+    let mut dn_q4 = false;
+    let mut preset_k = 0usize;
+
+    match o.turbo.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "lossless" => {}
+        "safe" => {
+            // Exact Top-8 Q8/Q5 weights, sharpened draft + min_p=0.10 (3-seed @ 128K: 70.0 tok/s / 2.14x, RefPPL=1.88!)
+            pol = spec::AcceptPolicy::min_p(0.10);
+            dt = 0.15;
+            preset_k = 3;
+        }
+        "balanced" => {
+            // tk5 + dnQ4 + dt=0.50 + typical(0.03,0.15) (3-seed @ 128K: 80.8 tok/s / 2.47x, RefPPL=2.27, In64=100%!)
+            pol = spec::AcceptPolicy::typical(0.03, 0.15);
+            dt = 0.50;
+            moe.topk = 5;
+            dn_q4 = true;
+            preset_k = 3;
+        }
+        "fast" => {
+            // SpecMoE budget=10(pin=2) + dnQ4 + dt=0.15 + min_p=0.10 (@ 128K: 89.3 tok/s / 2.73x, RefPPL=2.04, In64=100%!)
+            pol = spec::AcceptPolicy::min_p(0.10);
+            dt = 0.15;
+            moe.topk = 8;
+            moe.budget = 10;
+            moe.pin_k = 2;
+            dn_q4 = true;
+            preset_k = 3;
+        }
+        "max" => {
+            // SpecMoE budget=8(pin=2) + dnQ4 + dt=0.15 + min_p=0.08 (3-seed @ 128K: 87.4 tok/s / 2.67x, up to 100+ on code!)
+            pol = spec::AcceptPolicy::min_p(0.08);
+            dt = 0.15;
+            moe.topk = 8;
+            moe.budget = 8;
+            moe.pin_k = 2;
+            dn_q4 = true;
+            preset_k = 4;
+        }
+        other => {
+            eprintln!("unknown --turbo mode `{other}` (expected: safe | balanced | fast | max)");
+            std::process::exit(2);
+        }
+    }
+
+    if let Some(a) = o.spec_relax { pol.alpha_mul = a; }
+    if let Some((e, d)) = o.spec_typical { pol.typical_eps = e; pol.typical_delta = d; }
+    if let Some(m) = o.spec_min_p { pol.min_p_ratio = m; }
+    if let Some(t) = o.draft_temp { dt = t; }
+    if let Some(k) = o.moe_topk { moe.topk = k; }
+    if let Some(b) = o.moe_budget { moe.budget = b; if moe.topk == 0 { moe.topk = 8; } if moe.pin_k == 0 { moe.pin_k = 2; } }
+    if let Some(p) = o.moe_pin_k { moe.pin_k = p; }
+    if let Some(mp) = o.moe_mass { moe.mass_pct = mp; if moe.topk == 0 { moe.topk = 8; } }
+    if o.dn_q4 { dn_q4 = true; }
+
+    ds.accept_policy = pol;
+    ds.draft_temp_scale = dt;
+    eng.verify_moe.set(moe);
+    if let Some(p) = pool { p.verify_moe = moe; }
+    if dn_q4 { eng.init_moe_down_q4(); }
+
+    let eff_k = if o.spec_k > 0 { o.spec_k } else { preset_k };
+    let mut parts = Vec::new();
+    if !o.turbo.is_empty() && o.turbo != "off" && o.turbo != "lossless" {
+        parts.push(format!("turbo={}", o.turbo));
+    }
+    if dn_q4 { parts.push("dnQ4".into()); }
+    if moe.budget > 0 { parts.push(format!("b{}(p{})", moe.budget, moe.pin_k)); }
+    else if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
+    if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
+    if (dt - 1.0).abs() > 1e-3 { parts.push(format!("dt={dt:.2}")); }
+    if !pol.is_exact() {
+        if pol.min_p_ratio > 0.0 { parts.push(format!("minp={:.2}", pol.min_p_ratio)); }
+        if pol.typical_eps > 0.0 { parts.push(format!("typ=({:.2},{:.2})", pol.typical_eps, pol.typical_delta)); }
+        if pol.alpha_mul > 1.0 { parts.push(format!("a={:.2}", pol.alpha_mul)); }
+    }
+    let tag = if parts.is_empty() { "lossless".into() } else { parts.join("+") };
+    (eff_k, tag)
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
@@ -178,24 +300,25 @@ fn run(o: &Opts) {
     let toks = tk.encode(&text, true);
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
+        let (eff_k, tag) = apply_turbo_opts(o, &eng, &mut ds, None);
         let mut rng = o.seed;
         let t_pf = std::time::Instant::now();
         let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, o.temp, o.top_p, o.top_k, &mut rng);
         let pf_s = t_pf.elapsed().as_secs_f64();
-        let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+        let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
         let mut sam = spec::DualSamDrafter::new(6, sam_k);
         sam.add_static_tokens(&toks);
         sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
         let mut out = std::io::stdout();
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
         let (gen, st) = dspark::generate_spec_dense(
-            &eng, &mut ds, Some(&mut sam), toks.len(), first, o.n, o.spec_k,
+            &eng, &mut ds, Some(&mut sam), toks.len(), first, o.n, eff_k,
             o.temp, o.top_p, o.top_k, &mut rng,
             |t| { if !o.quiet { r.push(&tk, t, &mut out); } t != tk.eos },
         );
         r.end(&mut out);
         eprintln!(
-            "\n[inkling+dspark] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s | E[L]={:.2} (acc {:.1}%, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam_hits={})",
+            "\n[inkling+dspark:{tag}] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s | E[L]={:.2} (acc {:.1}%, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam_hits={})",
             toks.len(), toks.len() as f64 / pf_s.max(1e-6), gen.len(), st.tok_per_sec(),
             st.mean_accept_len(), st.accept_rate() * 100.0, st.draft_ms, st.verify_ms, st.ingest_ms, st.sam_hits
         );
@@ -223,7 +346,12 @@ fn chat(o: &Opts) {
     } else {
         None
     };
-    let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+    let (chat_spec_k, chat_tag) = if let Some(ds) = ds_opt.as_mut() {
+        apply_turbo_opts(o, &eng, ds, None)
+    } else {
+        (o.spec_k, String::new())
+    };
+    let sam_k = if chat_spec_k == 0 { dspark::DS_MAX_SPEC } else { chat_spec_k };
     let mut sam = spec::DualSamDrafter::new(6, sam_k);
     let mut ds_pos = 0usize;
     let mut ds_pending: Option<u32> = None;
@@ -231,7 +359,7 @@ fn chat(o: &Opts) {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!("[inkling{}] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
-              if ds_opt.is_some() { "+dspark" } else { "" },
+              if ds_opt.is_some() { format!("+dspark:{chat_tag}") } else { String::new() },
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     let mut turn = 0;
     loop {
@@ -271,7 +399,7 @@ fn chat(o: &Opts) {
             let mut r = Renderer::new(!o.hide_thinking, o.raw);
             let max = o.n.min(eng.max_ctx.saturating_sub(ds_pos + 4));
             let (gen, st) = dspark::generate_spec_dense(
-                &eng, ds, Some(&mut sam), ds_pos, first, max, o.spec_k,
+                &eng, ds, Some(&mut sam), ds_pos, first, max, chat_spec_k,
                 o.temp, o.top_p, o.top_k, &mut ds_rng,
                 |t| { r.push(&tk, t, &mut out); t != tk.eos },
             );
@@ -308,31 +436,32 @@ fn bench(o: &Opts) {
     let toks = tk.encode(&text, true);
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
+        let (eff_k, tag) = apply_turbo_opts(o, &eng, &mut ds, None);
         let temp = if o.temp_set { o.temp } else { 0.0 };
         let mut rng = o.seed;
         // warm-up pass
         let f_w = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks[..toks.len().min(64)], temp, o.top_p, o.top_k, &mut rng);
-        let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, o.spec_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
+        let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
         // timed pass
         let t_pf = std::time::Instant::now();
         let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
         let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
-        let sam_k = if o.spec_k == 0 { dspark::DS_MAX_SPEC } else { o.spec_k };
+        let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
         let mut sam = spec::DualSamDrafter::new(6, sam_k);
         sam.add_static_tokens(&toks);
         sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
         let (gen, st) = dspark::generate_spec_dense(
             &eng, &mut ds, if temp <= 0.0 { Some(&mut sam) } else { None },
-            toks.len(), first, n, o.spec_k, temp, o.top_p, o.top_k, &mut rng,
+            toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
             |t| t != tk.eos,
         );
         let ns = st.steps.max(1) as f64;
         println!(
-            "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
+            "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
             toks.len(), pf_ms, toks.len() as f64 / (pf_ms * 1e-3),
             gen.len(), st.total_wall_ms, st.tok_per_sec(),
             st.mean_accept_len(), st.accept_rate() * 100.0,
-            if o.spec_k == 0 { "auto".to_string() } else { o.spec_k.to_string() },
+            if eff_k == 0 { "auto".to_string() } else { eff_k.to_string() },
             st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns, st.sam_hits,
         );
         return;
@@ -849,6 +978,7 @@ fn main() {
         "bench-verify" => run_bench_verify(&o),
         "check-spec" => run_check_spec(&o),
         "bench-spec" => run_bench_spec(&o),
+        "bench-turbo" => run_bench_turbo(&o),
         _ => println!("{USAGE}"),
     }
 }
@@ -2696,4 +2826,640 @@ fn run_bench_spec(o: &Opts) {
         }
         ds.draft_temp_scale = 1.0;
     }
+}
+
+fn run_bench_turbo(o: &Opts) {
+    let eng = Engine::load(&o.model, 8192);
+    let tk = Tokenizer::load(&eng.g);
+    let n_gen = if o.n_set { o.n } else { 384 };
+    let target_ctx = o.ctx.max(4096);
+    let sub = o.subtest.as_str();
+
+    // 0. Audit exact weight quantization types & sizes across all 24 physical layers (guides Lever #3 & #6A!)
+    let mut dn_bytes = 0usize;
+    let mut gu_bytes = 0usize;
+    let mut qkv_bytes = 0usize;
+    let mut wo_bytes = 0usize;
+    let mut dn_types = std::collections::BTreeMap::<&str, usize>::new();
+    let mut wv_types = std::collections::BTreeMap::<&str, usize>::new();
+    for l in &eng.layers {
+        dn_bytes += (l.dn.expert_bytes as usize) * engine::NEXP;
+        gu_bytes += (l.gu.expert_bytes as usize) * engine::NEXP;
+        qkv_bytes += (l.wq.rows as usize) * (l.wq.row_bytes as usize)
+            + (l.wgate.rows as usize) * (l.wgate.row_bytes as usize)
+            + (l.wk.rows as usize) * (l.wk.row_bytes as usize)
+            + (l.wv.rows as usize) * (l.wv.row_bytes as usize)
+            + (l.wrel.rows as usize) * (l.wrel.row_bytes as usize)
+            + (l.wsink.rows as usize) * (l.wsink.row_bytes as usize);
+        wo_bytes += (l.wo.rows as usize) * (l.wo.row_bytes as usize);
+        *dn_types.entry(inkling::gguf::type_name(l.dn.ty)).or_default() += 1;
+        *wv_types.entry(inkling::gguf::type_name(l.wv.ty)).or_default() += 1;
+    }
+    println!("\n=== MODEL WEIGHT AUDIT (24 phys layers / 48 visits) ===");
+    println!(
+        "  moe_down: {:.2} GiB {:?} | moe_gu: {:.2} GiB (Q4_K) | QKV+gate+rel: {:.2} GiB (wv={:?}) | WO: {:.2} GiB",
+        dn_bytes as f64 / 1073741824.0, dn_types,
+        gu_bytes as f64 / 1073741824.0,
+        qkv_bytes as f64 / 1073741824.0, wv_types,
+        wo_bytes as f64 / 1073741824.0,
+    );
+
+    let mut ds = dspark::DSpark::load(&eng, &o.dspark, target_ctx.max(4096), !o.dspark_bf16).expect("load dspark");
+    let topk_p = if o.topk_pages > 0 { o.topk_pages } else { 64 };
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: target_ctx + n_gen + 2048,
+        page_toks: 64,
+        kv_bits: o.kv_bits,
+        top_k_pages: topk_p,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 8usize << 30,
+        sum_pool_pages: (target_ctx + n_gen + 2048) / 64 + 64,
+        hot_full_pages: (target_ctx + n_gen + 2048) / 64 + 64,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("kv256k pool");
+
+    // Load exact same Rust source text as bench-spec for 100% apples-to-apples comparison!
+    let seed_pages = 32usize;
+    let src_text = std::fs::read_to_string("/Users/eris/Documents/Programming/Projects/inkling-engine/src/spec.rs")
+        .unwrap_or_else(|_| "fn main() { println!(\"hello\"); }\n".repeat(400));
+    let mut bg_toks = tk.encode(
+        &format!("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference Rust source:\n{src_text}"),
+        true,
+    );
+    bg_toks.truncate(seed_pages * 64);
+    let mut seed_sess = kv256k::Kv256kSession::new(0);
+    pool.prefill_append_chunked(&mut seed_sess, &bg_toks, 256).expect("seed 32 pages");
+    let comp_pb = 8 * engine::NKV * 64 * 128;
+    let sc_pb = 8 * 2 * engine::NKV * 64 * 2;
+    let sum_pb = kv256k::Kv256kPool::summary_page_bytes_for(true);
+    let hot_cap = pool.lru.hot_cap;
+    let sum_cap = pool.cfg.sum_pool_pages;
+    let mut snap_comp = vec![0u8; seed_pages * comp_pb];
+    let mut snap_sc = vec![0u8; seed_pages * sc_pb];
+    let mut snap_sum = vec![0u8; seed_pages * sum_pb];
+    let comp_slot_stride = hot_cap * (comp_pb / 8);
+    let sc_slot_stride = hot_cap * (sc_pb / 8);
+    let sum_slot_stride = sum_cap * (sum_pb / 8);
+    unsafe {
+        let cp = pool.kv_comp.contents().as_ptr() as *const u8;
+        let sp = pool.kv_scales.contents().as_ptr() as *const u8;
+        let smp = pool.kv_sum.contents().as_ptr() as *const u8;
+        for i in 0..seed_pages {
+            let pid = pool.lru.peek_hot(seed_sess.logical_pages[i]).expect("seed phys") as usize;
+            let spid = seed_sess.sum_pages[i] as usize;
+            for s in 0..8 {
+                let c_one = comp_pb / 8;
+                std::ptr::copy_nonoverlapping(cp.add(s * comp_slot_stride + pid * c_one), snap_comp.as_mut_ptr().add(i * comp_pb + s * c_one), c_one);
+                let sc_one = sc_pb / 8;
+                std::ptr::copy_nonoverlapping(sp.add(s * sc_slot_stride + pid * sc_one), snap_sc.as_mut_ptr().add(i * sc_pb + s * sc_one), sc_one);
+                let sm_one = sum_pb / 8;
+                std::ptr::copy_nonoverlapping(smp.add(s * sum_slot_stride + spid * sm_one), snap_sum.as_mut_ptr().add(i * sum_pb + s * sm_one), sm_one);
+            }
+        }
+    }
+    pool.reset_session(&mut seed_sess);
+
+    let mut tail_toks = bg_toks[1024..2048].to_vec();
+    tail_toks.extend(tk.encode(
+        "\n<|end_message|><|message_user|><|content_text|>Now implement a complete, idiomatic Rust LRU cache struct `LruCache<K, V>` with `new`, `get`, `put`, and unit tests.<|end_message|>",
+        true,
+    ));
+    let n_far_pages = (target_ctx - 1024) / 64;
+
+    let setup_128k = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, with_taps: bool| -> (kv256k::Kv256kSession, u32) {
+        // Always prefill with 100% unmodified lossless 3-pass Top-8 Q8/Q5 target so initial KV is identical across all tests!
+        let saved_moe = pool.verify_moe;
+        let saved_np = pool.eng.n_pass_override.get();
+        let saved_q4 = pool.eng.moe_down_q4_active();
+        pool.verify_moe = kv256k::VerifyMoeOpt::exact();
+        pool.eng.n_pass_override.set(engine::N_PASS);
+        pool.eng.set_moe_down_q4(false);
+
+        let mut sess = kv256k::Kv256kSession::new(0);
+        unsafe {
+            let cp = pool.kv_comp.contents().as_ptr() as *mut u8;
+            let sp = pool.kv_scales.contents().as_ptr() as *mut u8;
+            let smp = pool.kv_sum.contents().as_ptr() as *mut u8;
+            let c_one = comp_pb / 8;
+            let sc_one = sc_pb / 8;
+            let sm_one = sum_pb / 8;
+            for i in 0..n_far_pages {
+                let lid = pool.radix.alloc_logical_id();
+                let pid = pool.lru.alloc_for_logical(lid, false, true, &mut pool.cold, &pool.kv_comp, &pool.kv_scales).expect("alloc") as usize;
+                let spid = pool.alloc_sum_page().expect("sum");
+                let spid_u = spid as usize;
+                let src_i = i % seed_pages;
+                for s in 0..8 {
+                    std::ptr::copy_nonoverlapping(snap_comp.as_ptr().add(src_i * comp_pb + s * c_one), cp.add(s * comp_slot_stride + pid * c_one), c_one);
+                    std::ptr::copy_nonoverlapping(snap_sc.as_ptr().add(src_i * sc_pb + s * sc_one), sp.add(s * sc_slot_stride + pid * sc_one), sc_one);
+                    std::ptr::copy_nonoverlapping(snap_sum.as_ptr().add(src_i * sum_pb + s * sm_one), smp.add(s * sum_slot_stride + spid_u * sm_one), sm_one);
+                }
+                sess.logical_pages.push(lid);
+                sess.sum_pages.push(spid);
+                sess.page_hashes.push(None);
+            }
+        }
+        sess.pos = n_far_pages * 64;
+        for _ in 0..kv256k::SWA_INNER_BLKS { let p = pool.alloc_swa_page().expect("swa in"); sess.swa_pages.push(p); }
+        for _ in 0..kv256k::SWA_OUTER_BLKS { let p = pool.alloc_swa_outer_page().expect("swa out"); sess.swa_outer_pages.push(p); }
+        ds.reset();
+        let pre_len = tail_toks.len() - 1;
+        let last_ptok = tail_toks[pre_len];
+        let first_tok = if with_taps {
+            pool.prefill_append_chunked_with_taps(&mut sess, &tail_toks[..pre_len], 256, |tb, t, p0| {
+                ds.ingest_context_kv(&eng, tb, t, 0, t, p0, false);
+            }).expect("prefill taps");
+            let p_last = sess.pos;
+            let (top64, _) = pool.verify_tokens(&mut sess, &[last_ptok], true).expect("last tok");
+            pool.commit_verify(&mut sess, p_last, 1).expect("commit last tok");
+            if let Some(tb) = pool.verify_taps_buf() {
+                ds.ingest_context_kv(&eng, tb, 8, 0, 1, p_last, true);
+            }
+            top64[0].ids[0]
+        } else {
+            pool.prefill_append_chunked(&mut sess, &tail_toks[..pre_len], 256).expect("prefill");
+            sess.next_tok = last_ptok;
+            let lg = pool.step_single_logits(&mut sess).expect("first step");
+            let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+            bi as u32
+        };
+
+        pool.verify_moe = saved_moe;
+        pool.eng.n_pass_override.set(saved_np);
+        pool.eng.set_moe_down_q4(saved_q4);
+        (sess, first_tok)
+    };
+
+    // Exact True-Model Reference Quality Scorer: evaluates every generated token out[1..] under
+    // the UNMODIFIED 100%-lossless 3-pass Top-8 Q8/Q5 target distribution at temp=1.0, top_p=0.95, top_k=64!
+    let score_true_model = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, out_toks: &[u32]| -> (f64, f64, f64) {
+        if out_toks.len() < 2 { return (1.0, 100.0, 100.0); }
+        let saved_moe = pool.verify_moe;
+        let saved_np = pool.eng.n_pass_override.get();
+        let saved_q4 = pool.eng.moe_down_q4_active();
+        pool.verify_moe = kv256k::VerifyMoeOpt::exact();
+        pool.eng.n_pass_override.set(engine::N_PASS);
+        pool.eng.set_moe_down_q4(false);
+        let (mut sess, _) = setup_128k(pool, ds, false);
+        let mut nll_sum = 0.0f64;
+        let mut top1_hits = 0usize;
+        let mut top64_hits = 0usize;
+        let total = out_toks.len() - 1;
+        let mut idx = 0usize;
+        while idx < total {
+            let chunk = (total - idx).min(8);
+            let p0 = sess.pos;
+            let (top64, _) = pool.verify_tokens(&mut sess, &out_toks[idx..idx + chunk], false).expect("ref score");
+            for j in 0..chunk {
+                let target_tok = out_toks[idx + j + 1];
+                let q = spec::filtered_target_dist(&top64[j], 1.0, 0.95, 64, eng.softcap);
+                if top64[j].ids[0] == target_tok { top1_hits += 1; }
+                let in_64 = top64[j].ids[..top64[j].k].contains(&target_tok);
+                if in_64 { top64_hits += 1; }
+                let p_t = q.iter().find(|&&(id, _)| id == target_tok).map_or(1e-5f32, |&(_, p)| p.max(1e-5));
+                nll_sum -= (p_t as f64).ln();
+            }
+            pool.commit_verify(&mut sess, p0, chunk).expect("ref commit");
+            idx += chunk;
+        }
+        pool.reset_session(&mut sess);
+        pool.verify_moe = saved_moe;
+        pool.eng.n_pass_override.set(saved_np);
+        pool.eng.set_moe_down_q4(saved_q4);
+        let ppl = (nll_sum / total as f64).exp();
+        (ppl, 100.0 * top1_hits as f64 / total as f64, 100.0 * top64_hits as f64 / total as f64)
+    };
+
+    // Baseline B=1
+    let (mut sp_b, f_b) = setup_128k(&mut pool, &mut ds, false);
+    let t_sb = std::time::Instant::now();
+    let mut cur = f_b;
+    let mut sp_cnt = 1usize;
+    for _ in 1..n_gen {
+        sp_b.next_tok = cur;
+        let lg = pool.step_single_logits(&mut sp_b).expect("b1 step");
+        let mut bi = 0usize; let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() { if v > bv { bv = v; bi = i; } }
+        cur = bi as u32;
+        sp_cnt += 1;
+        if cur == tk.eos { break; }
+    }
+    let b1_tps = sp_cnt as f64 / t_sb.elapsed().as_secs_f64();
+    pool.reset_session(&mut sp_b);
+
+    println!("\n====================================================================================================================");
+    println!("  BENCH-TURBO @ SPARSE {}K (KV4·P64·TopK={}, temp=1.0, n_gen={n_gen}) | Baseline B=1 = {:.1} tok/s",
+             target_ctx / 1024, pool.cfg.top_k_pages, b1_tps);
+    println!("====================================================================================================================");
+    println!("  {:>30} | {:>6} | {:>5} | {:>6} | {:>7} | {:>8} | {:>6} | {:>7} | {:>6} | {:>6}",
+             "Config", "Topo", "E[L]", "Acc %", "StepMs", "Wall t/s", "Spdup", "RefPPL", "Top1%", "In64%");
+
+    let run_case = |pool: &mut kv256k::Kv256kPool<'_>,
+                    ds: &mut dspark::DSpark,
+                    label: &str,
+                    topo: &str,
+                    moe: kv256k::VerifyMoeOpt,
+                    pol: spec::AcceptPolicy,
+                    dn_q4: bool,
+                    n_pass: usize,
+                    show_preview: bool| {
+        pool.verify_moe = moe;
+        ds.accept_policy = pol;
+        pool.eng.set_moe_down_q4(dn_q4);
+        pool.eng.n_pass_override.set(n_pass);
+        let (mut sess, first) = setup_128k(pool, ds, true);
+        let mut rng = 12345u64;
+        let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+        sam.add_static_tokens(&tail_toks);
+        sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+        let (out, st) = match topo {
+            "K=2" => dspark::generate_spec_sparse(pool, &mut sess, ds, Some(&mut sam), first, n_gen, 2, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("spec"),
+            "K=3" => dspark::generate_spec_sparse(pool, &mut sess, ds, Some(&mut sam), first, n_gen, 3, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("spec"),
+            "K=4" => dspark::generate_spec_sparse(pool, &mut sess, ds, Some(&mut sam), first, n_gen, 4, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("spec"),
+            "K=5" => dspark::generate_spec_sparse(pool, &mut sess, ds, Some(&mut sam), first, n_gen, 5, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("spec"),
+            "K=7" => dspark::generate_spec_sparse(pool, &mut sess, ds, Some(&mut sam), first, n_gen, 7, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("spec"),
+            "tree4" => dspark::generate_spec_sparse_tree(pool, &mut sess, ds, Some(&mut sam), first, n_gen, &spec::TreeSpec::width2_t4(), 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("tree"),
+            "tree6" => dspark::generate_spec_sparse_tree(pool, &mut sess, ds, Some(&mut sam), first, n_gen, &spec::TreeSpec::width2_t6(), 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("tree"),
+            "spine6" => dspark::generate_spec_sparse_tree(pool, &mut sess, ds, Some(&mut sam), first, n_gen, &spec::TreeSpec::width2_spine6(), 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("tree"),
+            "tree8" => dspark::generate_spec_sparse_tree(pool, &mut sess, ds, Some(&mut sam), first, n_gen, &spec::TreeSpec::width2_t8(), 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("tree"),
+            _ => dspark::generate_spec_sparse_tree(pool, &mut sess, ds, Some(&mut sam), first, n_gen, &spec::TreeSpec::width2_spine8(), 1.0, 0.95, 64, &mut rng, |t| t != tk.eos).expect("tree"),
+        };
+        pool.reset_session(&mut sess);
+        let (ppl, t1p, in64p) = score_true_model(pool, ds, &out);
+        let ns = st.steps.max(1) as f64;
+        let step_ms = st.total_wall_ms / ns;
+        println!(
+            "  {:>30} | {:>6} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | {:>7.2} | {:>5.1}% | {:>5.1}%",
+            label, topo, st.mean_accept_len(), st.accept_rate() * 100.0,
+            step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+            ppl, t1p, in64p,
+        );
+        if show_preview {
+            let bytes: Vec<u8> = out[..out.len().min(120)].iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let txt = String::from_utf8_lossy(&bytes).replace('\n', "\\n");
+            let clip: String = txt.chars().take(140).collect();
+            println!("      [sample] {clip}");
+        }
+    };
+
+    let ex_moe = kv256k::VerifyMoeOpt::exact();
+    let ex_pol = spec::AcceptPolicy::exact();
+
+    // Reference 100% lossless baseline rows (includes Lever #6A 4-lane Q6_K TC unpack!)
+    run_case(&mut pool, &mut ds, "0. Baseline Lossless (+6A)", "K=2", ex_moe, ex_pol, false, 3, false);
+    run_case(&mut pool, &mut ds, "0. Baseline Lossless (+6A)", "K=3", ex_moe, ex_pol, false, 3, false);
+
+    // ---- LEVER #4 INDEPENDENT (100% Lossless DSpark Shortlist LM Head) ----
+    if sub == "all" || sub == "4" || sub == "stage2" {
+        println!("  --- LEVER #4 INDEPENDENT (100% Lossless DSpark Shortlist LM Head: top-S BPE + prompt toks) ---");
+        let mut prompt_union = bg_toks.clone();
+        prompt_union.extend_from_slice(&tail_toks);
+        for &sz in &[16384usize, 32768, 49152] {
+            let act_sz = ds.set_shortlist(&eng, sz, &prompt_union);
+            let lbl = format!("4. Shortlist({}K)", act_sz / 1024);
+            run_case(&mut pool, &mut ds, &lbl, "K=2", ex_moe, ex_pol, false, 3, false);
+            run_case(&mut pool, &mut ds, &lbl, "K=3", ex_moe, ex_pol, false, 3, false);
+        }
+        ds.clear_shortlist();
+    }
+
+    // ---- LEVER #3 INDEPENDENT (On-Load moe_down Q8_0/Q5_0 -> Q4_0 Repack) ----
+    if sub == "all" || sub == "3" || sub == "stage2" || sub == "combo" {
+        eng.init_moe_down_q4();
+    }
+    if sub == "all" || sub == "3" || sub == "stage2" {
+        println!("  --- LEVER #3 INDEPENDENT (On-Load GPU moe_down Q4_0 Repack, exact Top-8, exact accept) ---");
+        run_case(&mut pool, &mut ds, "3. moe_down=Q4_0", "K=2", ex_moe, ex_pol, true, 3, false);
+        run_case(&mut pool, &mut ds, "3. moe_down=Q4_0", "K=3", ex_moe, ex_pol, true, 3, true);
+        run_case(&mut pool, &mut ds, "3. moe_down=Q4_0", "tree4", ex_moe, ex_pol, true, 3, false);
+    }
+
+    // ---- STRONGER LEVER #1 INDEPENDENT (Push E[L] further on K=3 / K=4) ----
+    if sub == "all" || sub == "1" || sub == "stage2" {
+        println!("  --- LEVER #1 STRONGER KNOBS (Independent, exact Top-8, unmodified weights) ---");
+        for &(lbl, pol, topo, prev) in &[
+            ("1B. typical(0.03,0.15)", spec::AcceptPolicy::typical(0.03, 0.15), "K=3", true),
+            ("1B. typical(0.02,0.10)", spec::AcceptPolicy::typical(0.02, 0.10), "K=3", true),
+            ("1C. min_p=0.10", spec::AcceptPolicy::min_p(0.10), "K=3", false),
+            ("1C. min_p=0.08", spec::AcceptPolicy::min_p(0.08), "K=3", true),
+            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 }, "K=3", false),
+            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 }, "K=4", false),
+        ] {
+            run_case(&mut pool, &mut ds, lbl, topo, ex_moe, pol, false, 3, prev);
+        }
+    }
+
+    // ---- FULL COMBINED STACKS (#1 + #2 + #3 + #4 + #6A!) ----
+    if sub == "all" || sub == "combo" || sub == "stage2" {
+        println!("  --- FULL STACKED PARETO FRONTIER (#1 + #2 + #3 + #4 + #6A, all with 100% Full 128K TopK=64 Attn!) ---");
+        let mut prompt_union = bg_toks.clone();
+        prompt_union.extend_from_slice(&tail_toks);
+        let sl_sz = ds.set_shortlist(&eng, 32768, &prompt_union);
+        println!("  [active DSpark shortlist = {sl_sz} tokens (top-32K BPE + prompt union)]");
+
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+        let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
+        let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
+        let p_t02 = spec::AcceptPolicy::typical(0.02, 0.10);
+        let p_mp10 = spec::AcceptPolicy::min_p(0.10);
+        let p_mp08 = spec::AcceptPolicy::min_p(0.08);
+
+        for &(lbl, moe, pol, dn_q4, topo, prev) in &[
+            // Tier A: Near-zero divergence (#3 Q4_0 + #4 Shortlist + #6A)
+            ("3+4: dnQ4+SL32K (exact)", ex_moe, ex_pol, true, "K=2", false),
+            ("3+4: dnQ4+SL32K (exact)", ex_moe, ex_pol, true, "K=3", false),
+            // Tier B1: Mild divergence (+ #2 topk5/bud14, exact accept)
+            ("2+3+4: tk5+dnQ4+SL (exact)", moe_tk5, ex_pol, true, "K=3", false),
+            ("2+3+4: b14+dnQ4+SL (exact)", moe_b14, ex_pol, true, "K=3", false),
+            // Tier B2: Sweet-spot Turbo (+ #1 typical(0.05,0.25) / typical(0.03,0.15))
+            ("ALL: tk6+dnQ4+SL+typ05", moe_tk6, p_t05, true, "K=3", false),
+            ("ALL: tk5+dnQ4+SL+typ05", moe_tk5, p_t05, true, "K=3", true),
+            ("ALL: b14+dnQ4+SL+typ05", moe_b14, p_t05, true, "K=3", false),
+            ("ALL: tk5+dnQ4+SL+typ03", moe_tk5, p_t03, true, "K=3", true),
+            ("ALL: b14+dnQ4+SL+typ03", moe_b14, p_t03, true, "K=3", false),
+            ("ALL: tk5+dnQ4+SL+typ03", moe_tk5, p_t03, true, "tree4", false),
+            ("ALL: tk5+dnQ4+SL+minp10", moe_tk5, p_mp10, true, "K=3", false),
+            // Tier C: Full-send Turbo (stronger typical/min_p + topk4/bud12 + deep K=5/tree8)
+            ("ALL: tk5+dnQ4+SL+typ02", moe_tk5, p_t02, true, "K=3", true),
+            ("ALL: tk5+dnQ4+SL+minp08", moe_tk5, p_mp08, true, "K=3", true),
+            ("ALL: tk4+dnQ4+SL+typ03", moe_tk4, p_t03, true, "K=3", true),
+            ("ALL: b12+dnQ4+SL+typ03", moe_b12, p_t03, true, "K=3", false),
+            ("ALL: b12+dnQ4+SL+typ02", moe_b12, p_t02, true, "K=3", true),
+            ("ALL: b12+dnQ4+SL+typ02", moe_b12, p_t02, true, "K=5", false),
+            ("ALL: b12+dnQ4+SL+typ02", moe_b12, p_t02, true, "tree8", false),
+            ("ALL: tk4+dnQ4+SL+typ02", moe_tk4, p_t02, true, "K=3", true),
+            ("ALL: tk4+dnQ4+SL+minp08", moe_tk4, p_mp08, true, "K=3", true),
+        ] {
+            run_case(&mut pool, &mut ds, lbl, topo, moe, pol, dn_q4, 3, prev);
+        }
+        ds.clear_shortlist();
+    }
+
+    // ---- STAGE 3: FIXED ASCII-BPE SHORTLIST (#4) + SHARPENED DRAFT + <6> KERNELS + FULL 100+ TOK/S STACK ----
+    if sub == "stage3" {
+        eng.init_moe_down_q4();
+        let mut prompt_union = bg_toks.clone();
+        prompt_union.extend_from_slice(&tail_toks);
+
+        println!("  --- LEVER #4 FIXED (100% Lossless ASCII-BPE Merge-Ranked Shortlist + Specials + Prompt) ---");
+        for &sz in &[16384usize, 32768, 49152] {
+            let sl_ids = tk.build_ascii_shortlist(sz, &prompt_union);
+            let act_sz = ds.set_shortlist_ids(&eng, &sl_ids);
+            let lbl = format!("4F. AsciiSL({}K)", act_sz / 1024);
+            run_case(&mut pool, &mut ds, &lbl, "K=2", ex_moe, ex_pol, false, 3, false);
+            run_case(&mut pool, &mut ds, &lbl, "K=3", ex_moe, ex_pol, false, 3, false);
+        }
+        ds.clear_shortlist();
+
+        println!("  --- LEVER #1E INDEPENDENT (Sharpened Draft + Typical/MinP, full 201K DSpark, unmodified Top-8 Q8/Q5) ---");
+        let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
+        let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
+        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 };
+        let p_mp10 = spec::AcceptPolicy::min_p(0.10);
+        let p_mp08 = spec::AcceptPolicy::min_p(0.08);
+        for &(lbl, pol, dt, topo, prev) in &[
+            ("1E(ind): dt=0.50+typ05", p_t05, 0.50f32, "K=3", false),
+            ("1E(ind): dt=0.25+typ05", p_t05, 0.25, "K=3", true),
+            ("1E(ind): dt=0.25+minp10", p_mp10, 0.25, "K=5", false),
+            ("1E(ind): dt=0.25+minp08", p_mp08, 0.25, "K=5", true),
+        ] {
+            ds.draft_temp_scale = dt;
+            run_case(&mut pool, &mut ds, lbl, topo, ex_moe, pol, false, 3, prev);
+        }
+        ds.draft_temp_scale = 1.0;
+
+        // Lock in 32K ASCII-BPE shortlist (100% lossless!) for full combined Pareto tests
+        let sl_ids32 = tk.build_ascii_shortlist(32768, &prompt_union);
+        let act32 = ds.set_shortlist_ids(&eng, &sl_ids32);
+        println!("  --- FULL STACKED PARETO FRONTIER (Fixed AsciiSL={act32} + dnQ4 + #2 MoE + #1 Relaxed + Sharpened Draft) ---");
+
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+
+        for &(lbl, moe, pol, dn_q4, dt, topo, prev) in &[
+            ("3+4F: dnQ4+ASL32 (exact)", ex_moe, ex_pol, true, 1.00f32, "K=3", false),
+            ("2+3+4F: tk5+dnQ4+ASL (exact)", moe_tk5, ex_pol, true, 1.00, "K=3", false),
+            ("2+3+4F: b14+dnQ4+ASL (exact)", moe_b14, ex_pol, true, 1.00, "K=3", false),
+            ("ALL: tk6+dnQ4+ASL+a15t03", moe_tk6, p_a15_t03, true, 1.00, "K=3", false),
+            ("ALL: tk5+dnQ4+ASL+a15t03", moe_tk5, p_a15_t03, true, 1.00, "K=3", true),
+            ("ALL: b14+dnQ4+ASL+a15t03", moe_b14, p_a15_t03, true, 1.00, "K=3", false),
+            ("ALL: tk5+dnQ4+ASL+minp10", moe_tk5, p_mp10, true, 1.00, "K=3", false),
+            ("ALL: tk4+dnQ4+ASL+a15t03", moe_tk4, p_a15_t03, true, 1.00, "K=3", true),
+            ("ALL: tk4+dnQ4+ASL+a15t03", moe_tk4, p_a15_t03, true, 1.00, "K=5", false),
+            // FULL SEND (#1E Sharpened Draft + Typical/MinP + #2 MoE + #3 dnQ4 + #4F AsciiSL + #6A/<6>)
+            ("MAX: tk5+dnQ4+ASL+dt05+t05", moe_tk5, p_t05, true, 0.50, "K=3", true),
+            ("MAX: tk5+dnQ4+ASL+dt05+t03", moe_tk5, p_t03, true, 0.50, "K=3", false),
+            ("MAX: tk5+dnQ4+ASL+dt05+t03", moe_tk5, p_t03, true, 0.50, "K=5", true),
+            ("MAX: b14+dnQ4+ASL+dt05+t03", moe_b14, p_t03, true, 0.50, "K=5", false),
+            ("MAX: tk5+dnQ4+ASL+dt025+t05", moe_tk5, p_t05, true, 0.25, "K=5", true),
+            ("MAX: tk5+dnQ4+ASL+dt025+m10", moe_tk5, p_mp10, true, 0.25, "K=5", true),
+            ("MAX: tk5+dnQ4+ASL+dt025+m10", moe_tk5, p_mp10, true, 0.25, "K=7", false),
+            ("MAX: tk4+dnQ4+ASL+dt025+t03", moe_tk4, p_t03, true, 0.25, "K=5", true),
+            ("MAX: tk4+dnQ4+ASL+dt025+m08", moe_tk4, p_mp08, true, 0.25, "K=5", true),
+            ("MAX: tk4+dnQ4+ASL+dt025+m08", moe_tk4, p_mp08, true, 0.25, "K=7", true),
+            ("MAX: b12+dnQ4+ASL+dt025+m08", moe_b12, p_mp08, true, 0.25, "K=5", false),
+            ("MAX: b12+dnQ4+ASL+dt025+m08", moe_b12, p_mp08, true, 0.25, "K=7", true),
+            ("MAX: tk4+dnQ4+ASL+dt005+m08", moe_tk4, p_mp08, true, 0.05, "K=7", true),
+            ("MAX: b12+dnQ4+ASL+dt005+m08", moe_b12, p_mp08, true, 0.05, "tree8", true),
+        ] {
+            ds.draft_temp_scale = dt;
+            run_case(&mut pool, &mut ds, lbl, topo, moe, pol, dn_q4, 3, prev);
+        }
+        ds.draft_temp_scale = 1.0;
+        ds.clear_shortlist();
+    }
+
+    // ---- STAGE 4: FULL 201K DSPARK (NO LOSSY SHORTLIST!) + #1E + #2 (tk5/tk4/b12/b10/b8) + #3 (dnQ4) + #6A + <6> ----
+    if sub == "stage4" {
+        eng.init_moe_down_q4();
+        ds.clear_shortlist();
+
+        // Quick check: does FULL-ASCII shortlist (~110K tokens) keep E[L] intact?
+        let mut prompt_union = bg_toks.clone();
+        prompt_union.extend_from_slice(&tail_toks);
+        let all_ascii = tk.build_ascii_shortlist(200_000, &prompt_union);
+        let act_all = ds.set_shortlist_ids(&eng, &all_ascii);
+        println!("  --- LEVER #4 ALL-ASCII CHECK (size={act_all} / {} = {:.1}% vocab, 100% lossless) ---",
+                 eng.n_vocab, 100.0 * act_all as f64 / eng.n_vocab as f64);
+        run_case(&mut pool, &mut ds, &format!("4F. AllAscii({}K)", act_all / 1024), "K=3", ex_moe, ex_pol, false, 3, false);
+        ds.clear_shortlist();
+
+        println!("  --- FULL 201K DSPARK PARETO FRONTIER (#1/#1E + #2 + #3 dnQ4 + #6A + <6>, 100% Full 128K TopK=64 Attn!) ---");
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 1, mass_pct: 0 };
+        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 1, mass_pct: 0 };
+
+        let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
+        let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
+        let p_t02 = spec::AcceptPolicy::typical(0.02, 0.10);
+        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 };
+        let p_mp10 = spec::AcceptPolicy::min_p(0.10);
+        let p_mp06 = spec::AcceptPolicy::min_p(0.06);
+        let p_mp04 = spec::AcceptPolicy::min_p(0.04);
+
+        for &(lbl, moe, pol, dn_q4, dt, topo, prev) in &[
+            // Tier A: Cleanest quality (exact accept, #2 + #3)
+            ("2+3: tk5+dnQ4 (exact)", moe_tk5, ex_pol, true, 1.00f32, "K=3", false),
+            ("2+3: b14+dnQ4 (exact)", moe_b14, ex_pol, true, 1.00, "K=3", false),
+            // Tier B1: Mild divergence (dt=1.00, #1 + #2 + #3)
+            ("1+2+3: tk6+dnQ4+a15t03", moe_tk6, p_a15_t03, true, 1.00, "K=3", false),
+            ("1+2+3: tk5+dnQ4+a15t03", moe_tk5, p_a15_t03, true, 1.00, "K=3", true),
+            ("1+2+3: b14+dnQ4+a15t03", moe_b14, p_a15_t03, true, 1.00, "K=3", false),
+            ("1+2+3: tk4+dnQ4+a15t03", moe_tk4, p_a15_t03, true, 1.00, "K=3", true),
+            // Tier B2: Sweet-Spot Turbo (dt=0.50 + typical/min_p, RefPPL ~2.0!)
+            ("TURBO: tk5+dnQ4+dt05+t05", moe_tk5, p_t05, true, 0.50, "K=3", true),
+            ("TURBO: tk5+dnQ4+dt05+t03", moe_tk5, p_t03, true, 0.50, "K=3", true),
+            ("TURBO: b14+dnQ4+dt05+t03", moe_b14, p_t03, true, 0.50, "K=3", false),
+            ("TURBO: tk5+dnQ4+dt05+t03", moe_tk5, p_t03, true, 0.50, "K=5", true),
+            ("TURBO: tk4+dnQ4+dt05+t03", moe_tk4, p_t03, true, 0.50, "K=3", true),
+            ("TURBO: tk4+dnQ4+dt05+t03", moe_tk4, p_t03, true, 0.50, "K=5", false),
+            // Tier C: Full-Send 100-140+ tok/s (dt=0.25..0.35 + min_p/typical + budget 12/10/8 + K=3/5/7!)
+            ("MAX: tk5+dnQ4+dt035+m10", moe_tk5, p_mp10, true, 0.35, "K=3", false),
+            ("MAX: tk5+dnQ4+dt035+m06", moe_tk5, p_mp06, true, 0.35, "K=3", true),
+            ("MAX: tk5+dnQ4+dt035+m06", moe_tk5, p_mp06, true, 0.35, "K=5", true),
+            ("MAX: tk4+dnQ4+dt035+m06", moe_tk4, p_mp06, true, 0.35, "K=3", true),
+            ("MAX: tk4+dnQ4+dt035+m06", moe_tk4, p_mp06, true, 0.35, "K=5", true),
+            ("MAX: tk4+dnQ4+dt035+m06", moe_tk4, p_mp06, true, 0.35, "K=7", true),
+            ("MAX: b12+dnQ4+dt035+m06", moe_b12, p_mp06, true, 0.35, "K=5", false),
+            ("MAX: b12+dnQ4+dt035+m06", moe_b12, p_mp06, true, 0.35, "K=7", true),
+            ("MAX: b10+dnQ4+dt035+m06", moe_b10, p_mp06, true, 0.35, "K=5", true),
+            ("MAX: b10+dnQ4+dt035+m06", moe_b10, p_mp06, true, 0.35, "K=7", true),
+            ("MAX: b10+dnQ4+dt025+t02", moe_b10, p_t02, true, 0.25, "K=5", true),
+            ("MAX: b10+dnQ4+dt025+m04", moe_b10, p_mp04, true, 0.25, "K=7", true),
+            ("MAX: b08+dnQ4+dt025+m06", moe_b08, p_mp06, true, 0.25, "K=5", true),
+            ("MAX: b08+dnQ4+dt025+m04", moe_b08, p_mp04, true, 0.25, "K=7", true),
+        ] {
+            ds.draft_temp_scale = dt;
+            run_case(&mut pool, &mut ds, lbl, topo, moe, pol, dn_q4, 3, prev);
+        }
+        ds.draft_temp_scale = 1.0;
+    }
+
+    // ---- STAGE 5: TARGETED 100+ TOK/S PUSH (b12/b10/b08 pin=2 @ K=3/4/5/tree4/spine6 + dt=0.15/0.25 + 3-SEED VALIDATION) ----
+    if sub == "stage5" {
+        eng.init_moe_down_q4();
+        ds.clear_shortlist();
+
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, mass_pct: 0 };
+        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 2, mass_pct: 0 };
+
+        let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
+        let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
+        let p_mp10 = spec::AcceptPolicy::min_p(0.10);
+        let p_mp08 = spec::AcceptPolicy::min_p(0.08);
+        let p_mp06 = spec::AcceptPolicy::min_p(0.06);
+
+        println!("  --- STAGE 5A: PURE #1E (dt=0.15) & PURE #2C (b10/b08 pin=2 @ K=3/K=4) ---");
+        for &(lbl, moe, pol, dn_q4, dt, topo, prev) in &[
+            ("1E(ind): dt=0.15+m10", ex_moe, p_mp10, false, 0.15f32, "K=3", false),
+            ("1E(ind): dt=0.15+m10", ex_moe, p_mp10, false, 0.15, "K=5", true),
+            ("1E(ind): dt=0.15+t03", ex_moe, p_t03, false, 0.15, "K=3", false),
+            ("2C(ind): b10(pin2) exact", moe_b10, ex_pol, false, 1.00, "K=3", false),
+            ("2C(ind): b08(pin2) exact", moe_b08, ex_pol, false, 1.00, "K=3", true),
+        ] {
+            ds.draft_temp_scale = dt;
+            run_case(&mut pool, &mut ds, lbl, topo, moe, pol, dn_q4, 3, prev);
+        }
+
+        println!("  --- STAGE 5B: FULL STACKED 100+ TOK/S PUSH (b12/b10/b08 pin=2 + dnQ4 + dt=0.15..0.35 + K=3/4/5/tree4/spine6) ---");
+        for &(lbl, moe, pol, dn_q4, dt, topo, prev) in &[
+            ("S5: b12+dnQ4+dt025+m10", moe_b12, p_mp10, true, 0.25f32, "K=3", false),
+            ("S5: b10+dnQ4+dt025+m10", moe_b10, p_mp10, true, 0.25, "K=3", true),
+            ("S5: b10+dnQ4+dt025+t03", moe_b10, p_t03, true, 0.25, "K=3", false),
+            ("S5: b10+dnQ4+dt015+m10", moe_b10, p_mp10, true, 0.15, "K=3", true),
+            ("S5: b10+dnQ4+dt015+m10", moe_b10, p_mp10, true, 0.15, "K=4", true),
+            ("S5: b10+dnQ4+dt015+m10", moe_b10, p_mp10, true, 0.15, "K=5", true),
+            ("S5: b10+dnQ4+dt015+m08", moe_b10, p_mp08, true, 0.15, "K=4", true),
+            ("S5: b10+dnQ4+dt015+m08", moe_b10, p_mp08, true, 0.15, "K=5", true),
+            ("S5: b10+dnQ4+dt015+m06", moe_b10, p_mp06, true, 0.15, "K=5", true),
+            ("S5: b08+dnQ4+dt015+m10", moe_b08, p_mp10, true, 0.15, "K=3", true),
+            ("S5: b08+dnQ4+dt015+m08", moe_b08, p_mp08, true, 0.15, "K=4", true),
+            ("S5: b08+dnQ4+dt015+m08", moe_b08, p_mp08, true, 0.15, "K=5", true),
+            ("S5: tk5+dnQ4+dt015+m10", moe_tk5, p_mp10, true, 0.15, "K=3", true),
+            ("S5: tk5+dnQ4+dt015+m10", moe_tk5, p_mp10, true, 0.15, "K=4", false),
+            ("S5: tk4+dnQ4+dt015+m10", moe_tk4, p_mp10, true, 0.15, "K=3", false),
+            ("S5: tk4+dnQ4+dt015+m08", moe_tk4, p_mp08, true, 0.15, "K=4", true),
+            ("S5: b10+dnQ4+dt025+m08", moe_b10, p_mp08, true, 0.25, "tree4", false),
+            ("S5: b10+dnQ4+dt025+m08", moe_b10, p_mp08, true, 0.25, "spine6", true),
+        ] {
+            ds.draft_temp_scale = dt;
+            run_case(&mut pool, &mut ds, lbl, topo, moe, pol, dn_q4, 3, prev);
+        }
+
+        // 3-seed validation on the key Pareto tiers (eliminates single-seed noise!)
+        println!("  --- STAGE 5C: 3-SEED VALIDATION (seeds 12345 / 67890 / 24680 x {n_gen} tok) ---");
+        let seeds = [12345u64, 67890, 24680];
+        let val_cases: &[(&str, &str, kv256k::VerifyMoeOpt, spec::AcceptPolicy, bool, f32)] = &[
+            ("3S: Lossless Baseline", "K=3", ex_moe, ex_pol, false, 1.00),
+            ("3S: Safe (tk5+dnQ4+dt05+t03)", "K=3", moe_tk5, p_t03, true, 0.50),
+            ("3S: Bal  (tk5+dnQ4+dt015+m10)", "K=3", moe_tk5, p_mp10, true, 0.15),
+            ("3S: Fast (b10+dnQ4+dt015+m10)", "K=4", moe_b10, p_mp10, true, 0.15),
+            ("3S: Max  (b10+dnQ4+dt015+m08)", "K=5", moe_b10, p_mp08, true, 0.15),
+            ("3S: Ultra(b08+dnQ4+dt015+m08)", "K=4", moe_b08, p_mp08, true, 0.15),
+            ("3S: Pure1E(Top8+Q8+dt015+m10)", "K=3", ex_moe, p_mp10, false, 0.15),
+        ];
+        for &(lbl, topo, moe, pol, dn_q4, dt) in val_cases {
+            pool.verify_moe = moe;
+            ds.accept_policy = pol;
+            ds.draft_temp_scale = dt;
+            pool.eng.set_moe_down_q4(dn_q4);
+            pool.eng.n_pass_override.set(3);
+            let (mut s_el, mut s_acc, mut s_ms, mut s_tps, mut s_ppl, mut s_t1, mut s_i64) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for &sd in &seeds {
+                let (mut sess, first) = setup_128k(&mut pool, &mut ds, true);
+                let mut rng = sd;
+                let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+                sam.add_static_tokens(&tail_toks);
+                sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+                let k_num: usize = match topo { "K=3" => 3, "K=4" => 4, _ => 5 };
+                let (out, st) = dspark::generate_spec_sparse(
+                    &mut pool, &mut sess, &mut ds, Some(&mut sam), first, n_gen, k_num, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+                ).expect("spec 3s");
+                pool.reset_session(&mut sess);
+                let (ppl, t1p, in64p) = score_true_model(&mut pool, &mut ds, &out);
+                let ns = st.steps.max(1) as f64;
+                s_el += st.mean_accept_len();
+                s_acc += st.accept_rate() * 100.0;
+                s_ms += st.total_wall_ms / ns;
+                s_tps += st.tok_per_sec();
+                s_ppl += ppl;
+                s_t1 += t1p;
+                s_i64 += in64p;
+            }
+            let m = seeds.len() as f64;
+            println!(
+                "  {:>30} | {:>6} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | {:>7.2} | {:>5.1}% | {:>5.1}%",
+                lbl, topo, s_el / m, s_acc / m, s_ms / m, s_tps / m, (s_tps / m) / b1_tps, s_ppl / m, s_t1 / m, s_i64 / m,
+            );
+        }
+        ds.draft_temp_scale = 1.0;
+        let _ = p_t05;
+    }
+
+    pool.verify_moe = ex_moe;
+    ds.accept_policy = ex_pol;
+    pool.eng.set_moe_down_q4(false);
+    pool.eng.n_pass_override.set(engine::N_PASS);
 }
