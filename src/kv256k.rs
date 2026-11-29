@@ -675,7 +675,9 @@ fn enc_ctrl_dec(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, jobs: &[CtrlJob]
     enc_mv(eng, e, skip, C_CTRLD, &segs);
     let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
     for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
+    let na = if eng.sep_norm { split_ctrl_norm(&mut a) } else { NormArgs::default() };
     enc_go(eng, e, skip, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+    if na.n > 0 { enc_go(eng, e, skip, C_CTRLA, "k_norm", &na, (na.n as usize, 1, 1), 256); }
 }
 
 fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer, t: usize, cfg: MoeRouteCfg) {

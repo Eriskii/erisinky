@@ -1,5 +1,7 @@
 pub mod batch;
 pub mod engine;
+#[cfg(test)]
+mod gpu_reduce_tests;
 pub mod gguf;
 pub mod kv256k;
 pub mod kv_probe;

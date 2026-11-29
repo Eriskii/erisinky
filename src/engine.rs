@@ -128,9 +128,9 @@ pub(crate) struct Seg {
 pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: u32, pub bias_off: u32, pub sel_off: u32, pub wscale: f32, pub pad: u32, pub seg: [Seg; 12] }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct NormJob { in_off: u32, out_off: u32, w_off: u32, ss_off: u32 }
+pub(crate) struct NormJob { pub in_off: u32, pub out_off: u32, pub w_off: u32, pub ss_off: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct NormArgs { n: u32, nparts: u32, eps: f32, tstride: u32, job: [NormJob; 4] }
+pub(crate) struct NormArgs { pub n: u32, pub nparts: u32, pub eps: f32, pub tstride: u32, pub job: [NormJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -393,6 +393,23 @@ impl VecAlloc {
     }
 }
 
+/// Whether the fused "last threadgroup done" reductions (router top-k, controller RMSNorm, attention combine) are safe.
+/// They read other threadgroups' device writes after a seq_cst device fence; on M1 Max (Apple7) those reads
+/// intermittently see stale values - wrong experts, then NaN - so outside Apple10, where the fused paths were
+/// validated, each reduction runs as a separate dispatch.
+pub(crate) fn fused_reductions_ok(gpu: &Gpu) -> bool { gpu.dev.supportsFamily(MTLGPUFamily::Apple10) }
+
+/// Moves each controller job's fused RMSNorm into a `k_norm` job; `k_ctrl_apply` then writes only the
+/// unnormalized output and its per-threadgroup partial sums of squares.
+pub(crate) fn split_ctrl_norm(a: &mut CtrlArgs) -> NormArgs {
+    let mut na = NormArgs { n: 0, nparts: (E / 32) as u32, eps: 1e-6, tstride: a.tstride, job: Default::default() };
+    for j in a.job.iter_mut().take(a.n_c as usize) {
+        if j.norm_w >= 0 { na.job[na.n as usize] = NormJob { in_off: j.res_out, out_off: j.res_out, w_off: j.norm_w as u32, ss_off: j.ss_off }; na.n += 1; }
+        j.norm_w = -1;
+    }
+    na
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -413,7 +430,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, sep_norm: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, pub(crate) sep_norm: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -518,11 +535,7 @@ impl Engine {
         let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
-        // The fused "last threadgroup done" reductions (router top-k, controller RMSNorm, attention combine) read other
-        // threadgroups' device writes after a seq_cst device fence. On M1 Max (Apple7) those reads intermittently see stale
-        // values - wrong experts, then NaN - so outside Apple10, where the fused paths were validated, the reduction runs
-        // as a separate dispatch.
-        let fused_ok = gpu.dev.supportsFamily(MTLGPUFamily::Apple10);
+        let fused_ok = fused_reductions_ok(&gpu);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
@@ -1841,12 +1854,7 @@ impl Engine {
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
         if self.sep_norm {
-            // RMSNorm as its own dispatch: its partial sums come from every k_ctrl_apply threadgroup
-            let mut na = NormArgs { n: 0, nparts: (E / 32) as u32, eps: 1e-6, tstride: 0, job: Default::default() };
-            for j in a.job.iter_mut().take(jobs.len()) {
-                if j.norm_w >= 0 { na.job[na.n as usize] = NormJob { in_off: j.res_out, out_off: j.res_out, w_off: j.norm_w as u32, ss_off: j.ss_off }; na.n += 1; }
-                j.norm_w = -1;
-            }
+            let na = split_ctrl_norm(&mut a);
             self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
             if na.n > 0 { self.go(e, C_CTRLA, "k_norm", &na, (na.n as usize, 1, 1), 256); }
             return;
