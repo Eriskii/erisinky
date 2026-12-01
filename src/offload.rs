@@ -1125,7 +1125,7 @@ fn encode_layer_pre_moe(
     }
     be.gemm_h(e, C_QKV, &hs, b_len);
 
-    // 3. Slot-major paged decode attention (with M5 neural-accelerator shared-prefix cascade when prefix visible)
+    // 3. Slot-major paged decode attention (with fp16 tensor shared-prefix cascade when prefix visible)
     let (is_swa, slot_idx) = eng.slot_kind[slot];
     let pool_cap = if is_swa { be.pool.swa_cap } else { be.pool.full_cap };
     if is_swa {
@@ -1204,7 +1204,8 @@ fn encode_layer_pre_moe(
             pad1: 0,
             pad2: 0,
         };
-        be.go(e, C_ATTN, "k_attn_prefix_h", &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
+        let pk = if eng.is_pair() { "k_attn_prefix_h_p" } else { "k_attn_prefix_h" };
+        be.go(e, C_ATTN, pk, &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
         be.go(e, C_COMB, "k_attn_suffix_paged_b", &pa_base, (NKV, b_len, 1), 128);
     } else {
         let nkeys_max = if is_swa { (max_pos + 1).min(EXT) } else { max_pos + 1 };
@@ -1241,10 +1242,11 @@ fn encode_layer_pre_moe(
         seq_cs_off: be.ml.seq_cs,
         seq_pos_off: be.ml.seq_pos,
     };
+    let (wo8, wo4) = if eng.is_pair() { ("k_wo_post_sg8_p", "k_wo_post_sg4_p") } else { ("k_wo_post_sg8", "k_wo_post_sg4") };
     if b_len > 64 {
-        be.go(e, C_WO, "k_wo_post_sg8", &wo, (b_len.div_ceil(128), E / 64, 1), 256);
+        be.go(e, C_WO, wo8, &wo, (b_len.div_ceil(128), E / 64, 1), 256);
     } else {
-        be.go(e, C_WO, "k_wo_post_sg4", &wo, (1, E / 64, 1), 128);
+        be.go(e, C_WO, wo4, &wo, (1, E / 64, 1), 128);
     }
     if block_start {
         blocks.push(cur);
@@ -1316,10 +1318,11 @@ fn encode_layer_post_moe(
         }
     };
 
+    let (sg8, sg4) = if eng.is_pair() { ("k_moe_sg8_p", "k_moe_sg4_p") } else { ("k_moe_sg8", "k_moe_sg4") };
     let gu_cls: [(&str, usize); NTC_B] =
-        [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+        [(sg8, 256), (sg4, 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
     let dn_cls: [(&str, usize); NTC_B] =
-        [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+        [(sg8, 256), (sg4, 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
 
     if be.skip.get() & (1 << C_GU) == 0 {
         for (c, &(name, tg)) in gu_cls.iter().enumerate() {
@@ -1493,10 +1496,11 @@ fn encode_lmhead_sample(
                 vstart: 0,
                 vcount: 0,
             };
+            let (am8, am4) = if eng.is_pair() { ("k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p") } else { ("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4") };
             if b_len > 64 {
-                be.go(e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256);
+                be.go(e, C_LMHEAD, am8, &la, (b_len.div_ceil(128), nvch, 1), 256);
             } else {
-                be.go(e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128);
+                be.go(e, C_LMHEAD, am4, &la, (1, nvch, 1), 128);
             }
             let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base, pad: 0 };
             be.go(e, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
@@ -2254,7 +2258,7 @@ impl MacroPackKernels {
 }
 
 /// Build a compact synthetic shared `PrefixCache` (without touching offloaded mmap weights!) for realistic
-/// M5 neural-accelerator FlashDecoding cascade attention in Mode C (`pre_len = 64` or `128`).
+/// fp16 tensor FlashDecoding cascade attention in Mode C (`pre_len = 64` or `128`).
 fn build_synthetic_prefix(eng: &Engine, pre_len: usize) -> PrefixCache {
     let pre_swa_n = pre_len.min(EXT);
     let pre_swa_p0 = pre_len - pre_swa_n;
@@ -2801,7 +2805,8 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 5. Mode C Layer-Pipelined Macro-Batching sweep (`B_macro = 512, 1024, 2048, 4096`, `B_micro = 256`).
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
-    assert!(eng.accum_layout == AccumLayout::Quad, "disk expert offloader requires the M5 Quad fp16 tensor path");
+    assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+        "disk expert offloader requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],

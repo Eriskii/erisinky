@@ -188,6 +188,9 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
+    "k_wo_post_sg8_p", "k_wo_post_sg4_p", "k_wo_post_sg8_hcs_p", "k_wo_post_sg4_hcs_p", "k_attn_prefix_h_p",
+    "k_packed_attn_h_p", "k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p", "k_moe_sg2_p", "k_moe_sg1_p",
+    "k_moe_sg8_lora_p", "k_moe_sg4_lora_p",
 ];
 
 /// the whole MSL translation unit, in the order the kernels expect
@@ -249,7 +252,7 @@ pub(crate) struct MoeArgs {
 
 // ---- prefill arg structs (mirror prefill.metal)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
+pub(crate) struct GSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub in_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub in2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub perm_off: u32, pub gather: u32, pub src_stride: u32, pub dst_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -270,12 +273,12 @@ pub(crate) struct CtrlGfArgs { pub t: u32, pub njobs: u32, pub pad: [u32; 2], pu
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+pub(crate) struct GemmArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub seg: [GSeg; 10] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct MoeGemmArgs {
-    w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
-    gather: u32, perm_off: u32, tiles_off: u32, ntiles_off: u32, out_off: u32, ldo: u32, situ: u32, pad: u32,
-    beta: f32, lbeta: f32, pad2: [f32; 2],
+pub(crate) struct MoeGemmArgs {
+    pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub x_off: u32,
+    pub gather: u32, pub perm_off: u32, pub tiles_off: u32, pub ntiles_off: u32, pub out_off: u32, pub ldo: u32, pub situ: u32, pub pad: u32,
+    pub beta: f32, pub lbeta: f32, pub pad2: [f32; 2],
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkBArgs { pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub t: u32, pub wscale: f32, pub pad: [u32; 3] }
@@ -2543,8 +2546,8 @@ impl Engine {
                     let p_ref = self.persona.borrow();
                     let p = p_ref.as_ref().unwrap();
                     p.encode_moe_a13_pf(self, e, ip, n, sh(b.fh, E / 2), b.sel, b.inv, b.plora_tmp);
-                    let lora_names = ["k_moe_sg8_lora", "k_moe_sg4_lora"];
-                    for (c, (_, _, tg)) in MOE_CLS.iter().enumerate() {
+                    let lora_names = if self.is_pair() { ["k_moe_sg8_lora_p", "k_moe_sg4_lora_p"] } else { ["k_moe_sg8_lora", "k_moe_sg4_lora"] };
+                    for (c, (_, _, tg)) in self.moe_cls().iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
@@ -2635,13 +2638,13 @@ pub(crate) mod accum_layout_tests {
 
     /// bf16 bit pattern of `v`, round-to-nearest-even like the loader's bf16 weight tables (`Engine::load`).
     #[inline]
-    fn make_bf16(v: f32) -> u16 {
+    pub(crate) fn make_bf16(v: f32) -> u16 {
         let b = v.to_bits();
         let r = if (b >> 16) & 1 == 1 { 0x7fffu32 } else { 0u32 };
         ((b + r) >> 16) as u16
     }
     #[inline]
-    fn bf16_to_f32(bits: u16) -> f32 { f32::from_bits((bits as u32) << 16) }
+    pub(crate) fn bf16_to_f32(bits: u16) -> f32 { f32::from_bits((bits as u32) << 16) }
 
     /// A M5-style (Quad) `k_layout_sg` map: 32 threads x 32 accumulators. Thread `l` owns four row groups of 4
     /// consecutive rows at `4 * (l / 4)` and four tokens at `4 * (l % 4)`; the same four quads repeat at `+ 16`

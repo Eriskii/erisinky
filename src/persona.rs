@@ -506,7 +506,8 @@ pub(crate) struct LinSpec {
 
 impl PersonaHook {
     pub fn new(eng: &Engine, ad0: PersonaAdapter, ad1: PersonaAdapter) -> Self {
-        assert!(eng.accum_layout == AccumLayout::Quad, "dual-persona LoRA currently requires the M5 Quad fp16 tensor path");
+        assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+            "dual-persona LoRA requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
         let pb_len = eng.pb.length();
         let pb_live = eng.gpu.buffer(pb_len);
         unsafe {
@@ -1569,6 +1570,127 @@ pub fn run_persona_serve(
             _ => {
                 send_http(&mut stream, "404 Not Found", "text/plain", b"not found");
             }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- GPU parity (Quad and Pair)
+
+#[cfg(test)]
+mod pair_lora_tests {
+    use crate::engine::accum_layout_tests::{f16_to_f32, f32_to_f16, make_bf16, probe_gpu_layout, zbuf};
+    use crate::engine::{AccumLayout, MoeGemmHArgs, FF};
+    use crate::metal::{Enc, Gpu};
+    use crate::persona::PLoraMoeBArgs;
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus};
+
+    #[inline]
+    fn h16(v: f32) -> u16 { unsafe { f32_to_f16(v) } }
+    #[inline]
+    fn unh(v: u16) -> f32 { unsafe { f16_to_f32(v) } }
+
+    // k_moe_sg{8,4}_lora(_p): grouped gate_up GEMM with dual per-expert LoRA applied in registers before
+    // SiTU * aw, vs a CPU reference. x, W, B and tmp are all dyadic, so CPU and kernel share the exact same
+    // input values and only the transcendentals (tanh/exp) differ, comfortably inside 1e-3 after half rounding.
+    #[test]
+    fn gpu_moe_lora_matches_reference() {
+        let gpu = Gpu::new(&crate::engine::metal_src(false), &[]);
+        let lay = probe_gpu_layout(&gpu);
+        assert_ne!(lay, AccumLayout::Unsupported, "this Metal 4 GPU should be Quad or Pair");
+        let pair = lay == AccumLayout::Pair;
+        let (k, r0, r1) = (256usize, 2usize, 3usize);
+        let exp_bytes = 2 * FF * k * 2;
+        let buf_w = zbuf(&gpu, exp_bytes);
+        let (b0_bytes, b1_bytes) = (2 * FF * r0 * 2, 2 * FF * r1 * 2);
+        let buf_b0 = zbuf(&gpu, b0_bytes);
+        let buf_b1 = zbuf(&gpu, b1_bytes);
+        let wpat = |i: usize| ((((i * 11) % 17) as i32 - 8) as f32) * 0.00390625;
+        unsafe {
+            let wp = buf_w.contents().as_ptr() as *mut u16;
+            for i in 0..(2 * FF * k) { *wp.add(i) = make_bf16(wpat(i)); }
+            let p0 = buf_b0.contents().as_ptr() as *mut u16;
+            for i in 0..(2 * FF * r0) { *p0.add(i) = h16((((i * 5) % 9) as i32 - 4) as f32 * 0.03125); }
+            let p1 = buf_b1.contents().as_ptr() as *mut u16;
+            for i in 0..(2 * FF * r1) { *p1.add(i) = h16((((i * 7) % 11) as i32 - 5) as f32 * 0.03125); }
+        }
+        let b0v: Vec<f32> = (0..(2 * FF * r0)).map(|i| (((i * 5) % 9) as i32 - 4) as f32 * 0.03125).collect();
+        let b1v: Vec<f32> = (0..(2 * FF * r1)).map(|i| (((i * 7) % 11) as i32 - 5) as f32 * 0.03125).collect();
+        let wpf: Vec<f32> = (0..(2 * FF * k)).map(wpat).collect();
+
+        for &(cnt, tg) in &[(17usize, 128usize), (73usize, 256usize)] {
+            let kern = match (tg, pair) {
+                (128, true) => "k_moe_sg4_lora_p",
+                (128, false) => "k_moe_sg4_lora",
+                (_, true) => "k_moe_sg8_lora_p",
+                (_, false) => "k_moe_sg8_lora",
+            };
+            let xh_off = 0u32;
+            let tmp_off = (cnt * k).div_ceil(2) as u32;
+            let aw_off = tmp_off + 16 * cnt as u32;
+            let out_off = aw_off + cnt as u32;
+            let th_off = out_off + (cnt * FF).div_ceil(2) as u32;
+            let buf_a = zbuf(&gpu, ((th_off + 8) * 4) as usize);
+            let xpat = |i: usize| (((i * 7) % 17) as i32 - 8) as f32 * 0.0625;
+            let tpat = |t: usize, j: usize| (((t * 3 + j) % 7) as i32 - 3) as f32 * 0.0625;
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *mut f32;
+                let ah = af as *mut u16;
+                for i in 0..cnt * k { *ah.add(i) = h16(xpat(i)); }
+                let tmp = af.add(tmp_off as usize);
+                for t in 0..cnt {
+                    for j in 0..16 { *tmp.add(t * 16 + j) = tpat(t, j); }
+                }
+                for t in 0..cnt { *af.add(aw_off as usize + t) = 0.25 + (t % 4) as f32 * 0.1; }
+                let th = af.add(th_off as usize) as *mut u32;
+                *th.add(0) = 0; *th.add(1) = 0; *th.add(2) = cnt as u32; *th.add(3) = 0;
+                *th.add(4) = 1;
+            }
+            let g = MoeGemmHArgs {
+                w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: (k * 2) as u32, wtype: 30,
+                nrows: (2 * FF) as u32, k: k as u32, xh_off, tiles_off: th_off, ntiles_off: th_off + 4,
+                out_off, ldo: FF as u32, situ: 1, aw_off, beta: 2.0, lbeta: 4.0,
+            };
+            let la = PLoraMoeBArgs {
+                b0_off: 0, b1_off: 0, b0_exp_bytes: b0_bytes as u32, b1_exp_bytes: b1_bytes as u32,
+                r0: r0 as u32, r1: r1 as u32, tmp_off, flags: 3,
+            };
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&buf_w, 0, 0); e.buf(&buf_a, 0, 2); e.buf(&buf_b0, 0, 10); e.buf(&buf_b1, 0, 11);
+            e.pso(&gpu.pso(kern)); e.bytes(&g, 5); e.bytes(&la, 8);
+            e.dispatch((1, FF / 32, 1), tg);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the {kern} parity dispatch did not run");
+            let mut max_diff = 0f32;
+            for t in 0..cnt {
+                let aw = 0.25 + (t % 4) as f32 * 0.1;
+                let tv0: Vec<f32> = (0..r0).map(|j| tpat(t, j)).collect();
+                let tv1: Vec<f32> = (0..r1).map(|j| tpat(t, 8 + j)).collect();
+                for rg in 0..FF {
+                    let (mut gt, mut up) = (0f32, 0f32);
+                    for kk in 0..k {
+                        let xv = xpat(t * k + kk);
+                        gt += xv * wpf[rg * k + kk];
+                        up += xv * wpf[(FF + rg) * k + kk];
+                    }
+                    for j in 0..r0 {
+                        gt += b0v[rg * r0 + j] * tv0[j];
+                        up += b0v[(FF + rg) * r0 + j] * tv0[j];
+                    }
+                    for j in 0..r1 {
+                        gt += b1v[rg * r1 + j] * tv1[j];
+                        up += b1v[(FF + rg) * r1 + j] * tv1[j];
+                    }
+                    let su = 4.0f32 * (up / 4.0).tanh();
+                    let o = (aw * 2.0) * (gt / 2.0).tanh() / (1.0 + (-gt).exp()) * su;
+                    let got = unsafe {
+                        let ah = buf_a.contents().as_ptr() as *const u16;
+                        unh(*ah.add(out_off as usize * 2 + t * FF + rg))
+                    };
+                    max_diff = max_diff.max((unh(h16(o)) - got).abs());
+                }
+            }
+            assert!(max_diff <= 1e-3, "{kern} (cnt={cnt}) LoRA SiTU max_diff={max_diff}");
         }
     }
 }

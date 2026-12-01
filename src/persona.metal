@@ -470,7 +470,7 @@ kernel void k_plora_moe_a13_pf(
 }
 
 // Prefill grouped MoE gate/up + fused dual per-expert LoRA in registers before SiTU * aw.
-template <int NSG>
+template <int NSG, int PAIR = 0>
 kernel void k_moe_sg_lora(
     device const uchar * W [[buffer(0)]],
     device float * A [[buffer(2)]],
@@ -515,50 +515,91 @@ kernel void k_moe_sg_lora(
     device half * act = (device half *) (A + a.out_off);
     device const half * b0e = ((la.flags & 1u) != 0u) ? (device const half *) (AD0 + la.b0_off + (ulong) e * la.b0_exp_bytes) : nullptr;
     device const half * b1e = ((la.flags & 2u) != 0u) ? (device const half *) (AD1 + la.b1_off + (ulong) e * la.b1_exp_bytes) : nullptr;
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        const uint r = ix[0], t = ts0 + ix[1];
-        if (t < cnt) {
-            float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const uint rg = cb * 32u + r;
-            const uint ru = FF + rg;
-            if (b0e != nullptr) {
-                device const float * t0 = A + la.tmp_off + (ulong) (as0 + t) * 16u;
-                for (uint j = 0; j < la.r0; j++) {
-                    const float tv = t0[j];
-                    gt.x += float(b0e[(ulong) (rg + 0u) * la.r0 + j]) * tv;
-                    gt.y += float(b0e[(ulong) (rg + 1u) * la.r0 + j]) * tv;
-                    gt.z += float(b0e[(ulong) (rg + 2u) * la.r0 + j]) * tv;
-                    gt.w += float(b0e[(ulong) (rg + 3u) * la.r0 + j]) * tv;
-                    up.x += float(b0e[(ulong) (ru + 0u) * la.r0 + j]) * tv;
-                    up.y += float(b0e[(ulong) (ru + 1u) * la.r0 + j]) * tv;
-                    up.z += float(b0e[(ulong) (ru + 2u) * la.r0 + j]) * tv;
-                    up.w += float(b0e[(ulong) (ru + 3u) * la.r0 + j]) * tv;
+    if (PAIR) {
+        for (short h = 0; h < 2; ++h) {
+            for (short p = 0; p < 4; ++p) {
+                const short i = h * 16 + 2 * p;
+                const auto ix = cT.get_multidimensional_index(i);      // gate rows r..r+1; i+8 holds the matching up rows
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) {
+                    float2 gt = float2(cT[i], cT[i + 1]);
+                    float2 up = float2(cT[i + 8], cT[i + 9]);
+                    const uint rg = cb * 32u + r;
+                    const uint ru = FF + rg;
+                    if (b0e != nullptr) {
+                        device const float * t0 = A + la.tmp_off + (ulong) (as0 + t) * 16u;
+                        for (uint j = 0; j < la.r0; j++) {
+                            const float tv = t0[j];
+                            gt.x += float(b0e[(ulong) (rg + 0u) * la.r0 + j]) * tv;
+                            gt.y += float(b0e[(ulong) (rg + 1u) * la.r0 + j]) * tv;
+                            up.x += float(b0e[(ulong) (ru + 0u) * la.r0 + j]) * tv;
+                            up.y += float(b0e[(ulong) (ru + 1u) * la.r0 + j]) * tv;
+                        }
+                    }
+                    if (b1e != nullptr) {
+                        device const float * t1 = A + la.tmp_off + (ulong) (as0 + t) * 16u + 8u;
+                        for (uint j = 0; j < la.r1; j++) {
+                            const float tv = t1[j];
+                            gt.x += float(b1e[(ulong) (rg + 0u) * la.r1 + j]) * tv;
+                            gt.y += float(b1e[(ulong) (rg + 1u) * la.r1 + j]) * tv;
+                            up.x += float(b1e[(ulong) (ru + 0u) * la.r1 + j]) * tv;
+                            up.y += float(b1e[(ulong) (ru + 1u) * la.r1 + j]) * tv;
+                        }
+                    }
+                    const float2 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+                    const float2 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                    *(device half2 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half2(o);
                 }
             }
-            if (b1e != nullptr) {
-                device const float * t1 = A + la.tmp_off + (ulong) (as0 + t) * 16u + 8u;
-                for (uint j = 0; j < la.r1; j++) {
-                    const float tv = t1[j];
-                    gt.x += float(b1e[(ulong) (rg + 0u) * la.r1 + j]) * tv;
-                    gt.y += float(b1e[(ulong) (rg + 1u) * la.r1 + j]) * tv;
-                    gt.z += float(b1e[(ulong) (rg + 2u) * la.r1 + j]) * tv;
-                    gt.w += float(b1e[(ulong) (rg + 3u) * la.r1 + j]) * tv;
-                    up.x += float(b1e[(ulong) (ru + 0u) * la.r1 + j]) * tv;
-                    up.y += float(b1e[(ulong) (ru + 1u) * la.r1 + j]) * tv;
-                    up.z += float(b1e[(ulong) (ru + 2u) * la.r1 + j]) * tv;
-                    up.w += float(b1e[(ulong) (ru + 3u) * la.r1 + j]) * tv;
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = ix[0], t = ts0 + ix[1];
+            if (t < cnt) {
+                float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const uint rg = cb * 32u + r;
+                const uint ru = FF + rg;
+                if (b0e != nullptr) {
+                    device const float * t0 = A + la.tmp_off + (ulong) (as0 + t) * 16u;
+                    for (uint j = 0; j < la.r0; j++) {
+                        const float tv = t0[j];
+                        gt.x += float(b0e[(ulong) (rg + 0u) * la.r0 + j]) * tv;
+                        gt.y += float(b0e[(ulong) (rg + 1u) * la.r0 + j]) * tv;
+                        gt.z += float(b0e[(ulong) (rg + 2u) * la.r0 + j]) * tv;
+                        gt.w += float(b0e[(ulong) (rg + 3u) * la.r0 + j]) * tv;
+                        up.x += float(b0e[(ulong) (ru + 0u) * la.r0 + j]) * tv;
+                        up.y += float(b0e[(ulong) (ru + 1u) * la.r0 + j]) * tv;
+                        up.z += float(b0e[(ulong) (ru + 2u) * la.r0 + j]) * tv;
+                        up.w += float(b0e[(ulong) (ru + 3u) * la.r0 + j]) * tv;
+                    }
                 }
+                if (b1e != nullptr) {
+                    device const float * t1 = A + la.tmp_off + (ulong) (as0 + t) * 16u + 8u;
+                    for (uint j = 0; j < la.r1; j++) {
+                        const float tv = t1[j];
+                        gt.x += float(b1e[(ulong) (rg + 0u) * la.r1 + j]) * tv;
+                        gt.y += float(b1e[(ulong) (rg + 1u) * la.r1 + j]) * tv;
+                        gt.z += float(b1e[(ulong) (rg + 2u) * la.r1 + j]) * tv;
+                        gt.w += float(b1e[(ulong) (rg + 3u) * la.r1 + j]) * tv;
+                        up.x += float(b1e[(ulong) (ru + 0u) * la.r1 + j]) * tv;
+                        up.y += float(b1e[(ulong) (ru + 1u) * la.r1 + j]) * tv;
+                        up.z += float(b1e[(ulong) (ru + 2u) * la.r1 + j]) * tv;
+                        up.w += float(b1e[(ulong) (ru + 3u) * la.r1 + j]) * tv;
+                    }
+                }
+                const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+                const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
             }
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
         }
     }
 }
 template [[host_name("k_moe_sg8_lora")]] kernel void k_moe_sg_lora<8>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
 template [[host_name("k_moe_sg4_lora")]] kernel void k_moe_sg_lora<4>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
+template [[host_name("k_moe_sg8_lora_p")]] kernel void k_moe_sg_lora<8, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
+template [[host_name("k_moe_sg4_lora_p")]] kernel void k_moe_sg_lora<4, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
 
 // Stage A2 for prefill: Grid (T, TOPK, 1), TG = 256 (8 simdgroups).
 // Reads acth[slot] (already multiplied by routing weight aw!) and writes t2[slot, 0..16].

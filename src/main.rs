@@ -657,7 +657,6 @@ fn main() {
         }
         "kmode" => {
             let eng = Engine::load(&o.model, 4096);
-            if eng.accum_layout == engine::AccumLayout::Pair { eprintln!("[inkling] the kernel-mode probe measures the Quad (M5) fp16 tensor path; this GPU reports the Pair layout, so its error columns are not meaningful"); }
             for n in ["kgmode_0_0", "kgmode_1_0", "kgmode_0_1", "kgmode_1_1"] {
                 let (tf, rel, mx) = eng.kbench_mode(n, 1024);
                 println!("{n}: {tf:5.1} TFLOPs   relative RMS error {rel:.2e}   max error / output RMS {mx:.2e}");

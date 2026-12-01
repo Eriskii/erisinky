@@ -446,7 +446,8 @@ impl<'a> BatchEngine<'a> {
         eng: &'a Engine, max_batch: usize, max_ctx: usize,
         init_swa_pages: usize, init_full_pages: usize, need_slice: bool, max_mem_bytes: usize,
     ) -> Result<BatchEngine<'a>, String> {
-        assert!(eng.accum_layout == AccumLayout::Quad, "batched engine requires the M5 Quad fp16 tensor path");
+        assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+            "batched engine requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
         let max_batch = max_batch.max(1);
         let max_full_blks = max_ctx.div_ceil(KV_BLK).max(1);
         let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);
@@ -687,8 +688,8 @@ impl<'a> BatchEngine<'a> {
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-        else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+        if t > 64 { self.go(e, cls, self.eng.gemm_sg(true), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+        else { self.go(e, cls, self.eng.gemm_sg(false), &a, (1, tiles as usize, 1), 128); }
     }
 
     pub(crate) fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32)], t: usize, hout: &[u32]) {
@@ -703,8 +704,9 @@ impl<'a> BatchEngine<'a> {
         for (i, &(c, u, m, _)) in jobs.iter().enumerate() {
             ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: d.gh[c], u_off: u, m_off: m, raw_off: d.gain_o[c], pad: [0; 2] };
         }
-        if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-        else { self.go(e, C_CTRLA, "k_ctrl_gf4", &ga, (1, jobs.len() * (E / 32), 1), 128); }
+        let (gf, gf4) = if self.eng.is_pair() { ("k_ctrl_gf_p", "k_ctrl_gf4_p") } else { ("k_ctrl_gf", "k_ctrl_gf4") };
+        if t > 64 { self.go(e, C_CTRLA, gf, &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+        else { self.go(e, C_CTRLA, gf4, &ga, (1, jobs.len() * (E / 32), 1), 128); }
         let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
         for (i, &(c, _, _, nw)) in jobs.iter().enumerate() {
             a.job[i] = CtrlBJob { u_off: d.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: 0, norm_w: nw, h_off: hout[i] as i32, nof32: 1 };
@@ -736,8 +738,9 @@ impl<'a> BatchEngine<'a> {
         self.go(e, C_TOPK, "k_moe_route4", &ra, (1, 1, 1), 1024);
         self.tohalf_gather(e, C_GATHER, d.fh, d.xgh, d.perm, t * TOPK);
 
-        let gu_cls: [(&str, usize); NTC_B] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
-        let dn_cls: [(&str, usize); NTC_B] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+        let (sg8, sg4) = if self.eng.is_pair() { ("k_moe_sg8_p", "k_moe_sg4_p") } else { ("k_moe_sg8", "k_moe_sg4") };
+        let gu_cls: [(&str, usize); NTC_B] = [(sg8, 256), (sg4, 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+        let dn_cls: [(&str, usize); NTC_B] = [(sg8, 256), (sg4, 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
 
         if self.skip.get() & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
@@ -870,8 +873,9 @@ impl<'a> BatchEngine<'a> {
                     n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                     b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                 };
-                if b_len > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-                else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+                let (am8, am4) = if self.eng.is_pair() { ("k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p") } else { ("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4") };
+                if b_len > 64 { self.go(&e, C_LMHEAD, am8, &la, (b_len.div_ceil(128), nvch, 1), 256); }
+                else { self.go(&e, C_LMHEAD, am4, &la, (1, nvch, 1), 128); }
                 let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
                 self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
             }
@@ -973,7 +977,7 @@ impl<'a> BatchEngine<'a> {
                 qp_off: d.qp, rp_off: d.rp, sink_off: d.sink, mlo_off: d.pre_mlo, relbias_w: l.rel_bias,
                 seq_pos_off: self.ml.seq_pos, pad0: 0, pad1: 0, pad2: 0,
             };
-            self.go(e, C_ATTN, "k_attn_prefix_h", &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
+            self.go(e, C_ATTN, if self.eng.is_pair() { "k_attn_prefix_h_p" } else { "k_attn_prefix_h" }, &pfa, ((b_len * 3).div_ceil(32), NKV, 1), 256);
             // Step 3: Private paged suffix attention + exact online softmax merge + sigmoid gate -> half agh
             self.go(e, C_COMB, "k_attn_suffix_paged_b", &pa_base, (NKV, b_len, 1), 128);
         } else {
@@ -1005,8 +1009,9 @@ impl<'a> BatchEngine<'a> {
             layer_slot: slot as u32, max_batch: self.max_batch as u32, convw_t_off: l.attn_post_conv_t,
             b: b_len as u32, seq_cs_off: self.ml.seq_cs, seq_pos_off: self.ml.seq_pos,
         };
-        if b_len > 64 { self.go(e, C_WO, "k_wo_post_sg8", &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
-        else { self.go(e, C_WO, "k_wo_post_sg4", &wo, (1, E / 64, 1), 128); }
+        let (wo8, wo4) = if self.eng.is_pair() { ("k_wo_post_sg8_p", "k_wo_post_sg4_p") } else { ("k_wo_post_sg8", "k_wo_post_sg4") };
+        if b_len > 64 { self.go(e, C_WO, wo8, &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
+        else { self.go(e, C_WO, wo4, &wo, (1, E / 64, 1), 128); }
         if block_start { blocks.push(cur); }
 
         // ---- 5. FFN input (depth mix + optional loop controller -> half fh)
@@ -1382,8 +1387,9 @@ impl<'a> BatchEngine<'a> {
                         n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
                         b: n_fin as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
                     };
-                    if n_fin > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (n_fin.div_ceil(128), nvch, 1), 256); }
-                    else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+                    let (am8, am4) = if self.eng.is_pair() { ("k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p") } else { ("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4") };
+                    if n_fin > 64 { self.go(&e, C_LMHEAD, am8, &la, (n_fin.div_ceil(128), nvch, 1), 256); }
+                    else { self.go(&e, C_LMHEAD, am4, &la, (1, nvch, 1), 128); }
                     let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
                     self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (n_fin, 1, 1), 128);
                 }
@@ -1485,7 +1491,7 @@ impl<'a> BatchEngine<'a> {
             qp_off: d.qp, rp_off: d.rp, sink_off: d.sink, gate_off: d.gate, out_off: d.agh, relbias_w: l.rel_bias,
             pad0: 0, pad1: 0, pad2: 0,
         };
-        self.go(e, C_ATTN, "k_packed_attn_h", &aa, (pm.n_qtiles, NH, 1), 256);
+        self.go(e, C_ATTN, if self.eng.is_pair() { "k_packed_attn_h_p" } else { "k_packed_attn_h" }, &aa, (pm.n_qtiles, NH, 1), 256);
 
         // 4. wo + packed postconv + ring state update
         self.gemm_h(e, C_WO, &[Engine::hseg(&l.wo, d.agh, d.wo_y)], t);
@@ -2045,4 +2051,445 @@ struct PackedMetaOffs {
     tok_pos: u32, tok_seq: u32, seq_start: u32, seq_len: u32, seq_p0: u32,
     seq_cs: u32, swa_pt: u32, full_pt: u32, qtiles: u32,
     nseq: usize, n_qtiles: usize,
+}
+
+#[cfg(test)]
+/// GPU parity tests for the batch-engine kernels that gained Pair instantiations: the fused wo post-conv GEMM,
+/// the shared-prefix and packed paged attentions, and the fused lm_head register argmax. The accumulator layout
+/// is a property of the GPU/OS, so every block picks the kernel instantiation matching the detected layout
+/// (Quad names on Apple10, `_p` names on Apple7-9) and compares it against a scalar mirror of the kernel's
+/// online-softmax / ring-conv arithmetic.
+mod pair_batch_tests {
+    use super::{LmHeadArgs, PackedAttnArgs, PrefixAttnArgs, WoPostArgs, LM_VCHUNK};
+    use crate::engine::accum_layout_tests::{bf16_to_f32, f16_to_f32, f32_to_f16, make_bf16, probe_gpu_layout, zbuf};
+    use crate::engine::{AccumLayout, GemmArgs, GSeg, E, HD, NH, NKV, NREL};
+    use crate::metal::{Enc, Gpu};
+    use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus};
+
+    const E8: f32 = 2980.9579870417283;
+    const INV_E8: f32 = 0.00033546262790251185;
+    const CS_NCH: usize = 2 * NKV * HD + 2 * E;
+
+    #[inline]
+    fn h16(v: f32) -> u16 { unsafe { f32_to_f16(v) } }
+    #[inline]
+    fn unh(v: u16) -> f32 { unsafe { f16_to_f32(v) } }
+    #[inline]
+    fn bf16(v: f32) -> u16 { make_bf16(v) }
+    #[inline]
+    fn unbf(v: u16) -> f32 { bf16_to_f32(v) }
+    #[inline]
+    fn f16r(v: f32) -> f32 { unh(h16(v)) }
+
+    /// One online-softmax row over keys `[0, n)` split into `AK`-column chunks exactly like the attention
+    /// kernels: M starts at the sink logit, S at exp(8), per-chunk probabilities are rounded to fp16 like the
+    /// `sp` staging tile, and O is rescaled before every P·V accumulation. `score(j) == None` masks a column.
+    fn online_row<const AK: usize>(sink: f32, n: usize, score: impl Fn(usize) -> Option<f32>, value: impl Fn(usize) -> [f32; HD]) -> ((f32, f32), Vec<f32>) {
+        let (mut m, mut s) = (sink, E8);
+        let mut co = vec![0f32; HD];
+        let mut acc = vec![0f32; HD];
+        let mut kc = 0usize;
+        while kc < n {
+            let hi = (kc + AK).min(n);
+            let mut mc = m;
+            for j in kc..hi { if let Some(v) = score(j) { mc = mc.max(v); } }
+            let ms = (m - mc).exp();
+            let mut psum = 0f32;
+            for a in acc.iter_mut() { *a = 0.0; }
+            for j in kc..hi {
+                if let Some(v) = score(j) {
+                    let p = f16r((v - mc + 8.0).exp());
+                    psum += p;
+                    let vv = value(j);
+                    for d in 0..HD { acc[d] += p * vv[d]; }
+                }
+            }
+            s = s * ms + psum;
+            m = mc;
+            for d in 0..HD { co[d] = co[d] * ms + acc[d]; }
+            kc += AK;
+        }
+        ((m, s), co)
+    }
+
+    #[test]
+    fn gpu_batch_pair_kernels_match_reference() {
+        let gpu = Gpu::new(&crate::engine::metal_src(false), &[]);
+        let lay = probe_gpu_layout(&gpu);
+        println!("detected fp16 tensor accumulator layout: {lay:?}");
+        assert_ne!(lay, AccumLayout::Unsupported, "this Metal 4 GPU should be Quad or Pair");
+        let pair = lay == AccumLayout::Pair;
+        let pick = |base: &str| -> String { if pair { format!("{base}_p") } else { base.to_string() } };
+
+        // ---- k_wo_post_sg: fused wo GEMM + SoA ring conv post + residual, NSG4/NSG8 vs k_gemm_t + CPU post
+        for &(b_len, big) in &[(19usize, false), (67usize, true)] {
+            let row_bytes = E * 2;
+            let buf_w = zbuf(&gpu, E * row_bytes);
+            unsafe {
+                let wp = buf_w.contents().as_ptr() as *mut u16;
+                for i in 0..E * E { *wp.add(i) = bf16((((i * 7) % 17) as i32 - 8) as f32 * 0.003); }
+            }
+            let mut pb = vec![0u8; 4 * E * 4];
+            unsafe {
+                let cw = std::slice::from_raw_parts_mut(pb.as_mut_ptr() as *mut f32, 4 * E);
+                for tap in 0..4 { for r in 0..E { cw[tap * E + r] = (((tap * 5 + r * 11) % 13) as i32 - 6) as f32 * 0.04; } }
+            }
+            let buf_pb = gpu.buffer_with(&pb);
+            let xh_off = 0u32;
+            let x32_off = (b_len * E / 2) as u32;
+            let ref_off = x32_off + (b_len * E) as u32;
+            let res_off = ref_off + (b_len * E) as u32;
+            let out_off = res_off + (b_len * E) as u32;
+            let buf_a = zbuf(&gpu, (out_off as usize + b_len * E) * 4);
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *mut f32;
+                let ah = af as *mut u16;
+                for i in 0..b_len * E {
+                    let h = h16((((i * 3) % 17) as i32 - 8) as f32 * 0.01);
+                    *ah.add(i) = h;
+                    *af.add(x32_off as usize + i) = unh(h);
+                    *af.add(res_off as usize + i) = (((i * 13) % 19) as i32 - 9) as f32 * 0.02;
+                }
+            }
+            let cs_base = b_len * 3 * (2 * NKV * HD);
+            let mut cs = vec![0u8; (b_len * 3 * CS_NCH) * 4];
+            unsafe {
+                let csp = std::slice::from_raw_parts_mut(cs.as_mut_ptr() as *mut f32, b_len * 3 * CS_NCH);
+                for u in 0..b_len {
+                    for tap in 0..3 {
+                        for r in 0..E { csp[cs_base + u * 3 * E + tap * E + r] = (((u * 7 + tap * 3 + r) % 23) as i32 - 11) as f32 * 0.02; }
+                    }
+                }
+            }
+            let buf_cs = gpu.buffer_with(&cs);
+            let mut meta = vec![0u8; 2 * b_len * 4];
+            unsafe {
+                let mp = std::slice::from_raw_parts_mut(meta.as_mut_ptr() as *mut u32, 2 * b_len);
+                for t in 0..b_len { mp[t] = t as u32; mp[b_len + t] = (t % 3) as u32; } // seq_cs = t, seq_pos rotates all three tap0 classes
+            }
+            let buf_meta = gpu.buffer_with(&meta);
+            let ga = GemmArgs { nseg: 1, t: b_len as u32, pad: [0; 2], seg: [GSeg { w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: E as u32, k: E as u32,
+                            tile_start: 0, in_off: x32_off, out_off: ref_off, ldo: E as u32, wsrc: 0, in2: 0 }; 10] };
+            let wo = WoPostArgs { w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: E as u32, k: E as u32, xh_off, out_off, res_off,
+                            has_res: 1, layer_slot: 0, max_batch: b_len as u32, convw_t_off: 0, b: b_len as u32, seq_cs_off: 0, seq_pos_off: b_len as u32 };
+            let name = pick(if big { "k_wo_post_sg8" } else { "k_wo_post_sg4" });
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&buf_w, 0, 0); e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2);
+            e.pso(&gpu.pso("k_gemm_t")); e.bytes(&ga, 5);
+            e.dispatch((E / 64, b_len.div_ceil(32), 1), 128);
+            e.barrier();
+            e.buf(&buf_cs, 0, 4); e.buf(&buf_meta, 0, 7);
+            e.pso(&gpu.pso(&name)); e.bytes(&wo, 5);
+            if big { e.dispatch((b_len.div_ceil(128), E / 64, 1), 256); } else { e.dispatch((1, E / 64, 1), 128); }
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the k_wo_post_sg parity dispatch did not run");
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *const f32;
+                let csp = buf_cs.contents().as_ptr() as *const f32;
+                let cwp = buf_pb.contents().as_ptr() as *const f32;
+                let (mut max_out, mut max_ring) = (0f32, 0f32);
+                for t in 0..b_len {
+                    let tap0 = t % 3;
+                    let (tap1, tap2) = if tap0 == 2 { (0, 1) } else { (tap0 + 1, (tap0 + 2) % 3) };
+                    for r in 0..E {
+                        let y = *af.add(ref_off as usize + t * E + r);
+                        let (h0, h1, h2) = (
+                            (((t * 7 + tap0 * 3 + r) % 23) as i32 - 11) as f32 * 0.02, // seeded ring rows, before the tap0 overwrite
+                            (((t * 7 + tap1 * 3 + r) % 23) as i32 - 11) as f32 * 0.02,
+                            (((t * 7 + tap2 * 3 + r) % 23) as i32 - 11) as f32 * 0.02,
+                        );
+                        let (w0, w1, w2, w3) = (*cwp.add(r), *cwp.add(E + r), *cwp.add(2 * E + r), *cwp.add(3 * E + r));
+                        let exp_o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579 + *af.add(res_off as usize + t * E + r);
+                        max_out = max_out.max((exp_o - *af.add(out_off as usize + t * E + r)).abs());
+                        max_ring = max_ring.max((y - *csp.add(cs_base + t * 3 * E + tap0 * E + r)).abs());
+                    }
+                }
+                assert!(max_out <= 1e-3, "k_wo_post_sg ({name}, B={b_len}) max_out={max_out}");
+                assert!(max_ring <= 1e-3, "k_wo_post_sg ({name}, B={b_len}) ring writeback max={max_ring}");
+            }
+        }
+
+        // ---- k_lmhead_argmax_sg: fused lm_head + register argmax partials vs CPU. Rows 500/700 of chunk 0 are
+        // byte-identical (constant 0.3, boosted to beat every patterned row), so the kernel must pin the exact
+        // tie on the lower index for every token. Chunk 1 (the ragged 67 rows) uses sparse rows
+        // w[1024+r] = 0.5*e_r - 0.25*e_(r+67): winners vary per token and equal scores are exact, so the
+        // min-index tie-break decides identically on both sides.
+        for &(b_len, big) in &[(19usize, false), (67usize, true)] {
+            let (k, n_vocab) = (256usize, LM_VCHUNK + 67);
+            let nvch = n_vocab.div_ceil(LM_VCHUNK);
+            let xh: Vec<u16> = (0..b_len * k).map(|i| h16(((i * 7) % 13) as f32 * 0.01)).collect();
+            let xv: Vec<f32> = xh.iter().map(|&h| unh(h)).collect();
+            let mut w: Vec<u16> = (0..LM_VCHUNK * k).map(|i| bf16((((i * 13 + 7) % 31) as i32 - 15) as f32 * 0.004)).collect();
+            w.resize(n_vocab * k, 0);
+            for r in 0..(n_vocab - LM_VCHUNK) { w[(LM_VCHUNK + r) * k + r] = bf16(0.5); w[(LM_VCHUNK + r) * k + r + 67] = bf16(-0.25); }
+            for kk in 0..k { w[500 * k + kk] = bf16(0.3); w[700 * k + kk] = bf16(0.3); }
+            let wv: Vec<f32> = w.iter().map(|&b| unbf(b)).collect();
+            let mut scores = vec![0f32; b_len * n_vocab];
+            for t in 0..b_len {
+                for v in 0..n_vocab {
+                    let mut acc = 0f32;
+                    for kk in 0..k { acc += xv[t * k + kk] * wv[v * k + kk]; }
+                    scores[t * n_vocab + v] = acc;
+                }
+            }
+            for t in 0..b_len {
+                let pair = scores[t * n_vocab + 500];
+                assert_eq!(pair, scores[t * n_vocab + 700]);
+                let best_other = (0..LM_VCHUNK).filter(|&v| v != 500 && v != 700).map(|v| scores[t * n_vocab + v]).fold(f32::MIN, f32::max);
+                assert!(pair - best_other > 1e-3, "fixture: the tied pair must win chunk 0 (t={t})");
+            }
+            let buf_w = gpu.buffer_with(bytes_of(&w));
+            let xh_off = 0u32;
+            let part_off = (b_len * k / 2) as u32;
+            let buf_a = zbuf(&gpu, (part_off as usize + b_len * nvch * 2) * 4);
+            unsafe { std::ptr::copy_nonoverlapping(xh.as_ptr() as *const u8, buf_a.contents().as_ptr() as *mut u8, b_len * k * 2); }
+            let args = LmHeadArgs { w_lo: 0, w_hi: 0, row_bytes: (k * 2) as u32, wtype: 30, n_vocab: n_vocab as u32, k: k as u32, xh_off, part_off,
+                            b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: n_vocab as u32 };
+            let name = pick(if big { "k_lmhead_argmax_sg8" } else { "k_lmhead_argmax_sg4" });
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&buf_w, 0, 0); e.buf(&buf_a, 0, 2);
+            e.pso(&gpu.pso(&name)); e.bytes(&args, 5);
+            if big { e.dispatch((b_len.div_ceil(128), nvch, 1), 256); } else { e.dispatch((1, nvch, 1), 128); }
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the k_lmhead_argmax_sg parity dispatch did not run");
+            unsafe {
+                let part = buf_a.contents().as_ptr() as *const f32;
+                let mut max_val = 0f32;
+                for t in 0..b_len {
+                    for c in 0..nvch {
+                        let (lo, hi) = (c * LM_VCHUNK, ((c + 1) * LM_VCHUNK).min(n_vocab));
+                        let (mut bv, mut bi) = (f32::MIN, 0usize);
+                        for v in lo..hi {
+                            let s = scores[t * n_vocab + v];
+                            if s > bv || (s == bv && v < bi) { bv = s; bi = v; }
+                        }
+                        let got = *part.add(part_off as usize + (t * nvch + c) * 2);
+                        let gi = f32::to_bits(*part.add(part_off as usize + (t * nvch + c) * 2 + 1)) as usize;
+                        max_val = max_val.max((bv - got).abs());
+                        assert_eq!(gi, bi, "argmax index mismatch ({name}) token {t} chunk {c}");
+                    }
+                }
+                assert!(max_val <= 1e-2, "k_lmhead_argmax_sg ({name}, B={b_len}) max value diff={max_val}");
+            }
+        }
+
+        // ---- k_attn_prefix_h: shared-prefix attention partials (M|L|O) vs the online-softmax mirror; same-position
+        // fast path, small-spread and general relative-distance paths (window 0 so only the d >= 0 mask moves),
+        // plus an int8 KV8 prefix run on a separate kernel instantiation.
+        let b_len = 11usize;
+        let (ntot, pre_n, pre_cap, pre_p0, window) = (b_len * 3, 65usize, 128usize, 0usize, 0u32);
+        let qp_off = 0u32;
+        let rp_off = (ntot * NH * HD / 2) as u32;
+        let sink_off = rp_off + (ntot * NKV * NREL) as u32;
+        let mlo_off = sink_off + (b_len * NH) as u32;
+        let buf_a = zbuf(&gpu, (mlo_off as usize + b_len * NH * (HD + 2)) * 4);
+        let qsink: Vec<f32> = (0..b_len * NH).map(|i| (((i * 3) % 9) as i32 - 4) as f32 * 0.03).collect();
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *mut f32;
+            let ah = af.add(qp_off as usize) as *mut u16;
+            for g in 0..NKV {
+                for row in 0..ntot {
+                    for d in 0..HD { *ah.add((g * ntot + row) * HD + d) = h16((((g * 7 + row * 5 + d * 3) % 17) as i32 - 8) as f32 * 0.02); }
+                }
+            }
+            for i in 0..b_len * NH { *af.add(sink_off as usize + i) = qsink[i]; }
+        }
+        let qrow = |g: usize, row: usize| -> [f32; HD] {
+            let mut q = [0f32; HD];
+            for d in 0..HD { q[d] = (((g * 7 + row * 5 + d * 3) % 17) as i32 - 8) as f32 * 0.02; }
+            q
+        };
+        let kval = |g: usize, j: usize, d: usize| (((g * 11 + j * 3 + d * 7) % 19) as i32 - 9) as f32 * 0.015;
+        let vval = |g: usize, j: usize, d: usize| (((g * 5 + j * 13 + d * 3) % 23) as i32 - 11) as f32 * 0.012;
+        let mut pre16 = vec![0u16; 2 * NKV * pre_cap * HD];
+        for g in 0..NKV {
+            for j in 0..pre_n {
+                for d in 0..HD {
+                    pre16[(g * pre_cap + j) * HD + d] = h16(kval(g, j, d));
+                    pre16[NKV * pre_cap * HD + (g * pre_cap + j) * HD + d] = h16(vval(g, j, d));
+                }
+            }
+        }
+        let buf_pre = gpu.buffer_with(bytes_of(&pre16));
+        let buf_pb = zbuf(&gpu, 1024); // relbias_w = 0: kernels take the pure dot-product path everywhere
+        let pfa = PrefixAttnArgs { b: b_len as u32, pre_n: pre_n as u32, pre_p0: pre_p0 as u32, pre_cap: pre_cap as u32, k_base: 0, v_base: (NKV * pre_cap * HD) as u32, window,
+                        qp_off, rp_off, sink_off, mlo_off, relbias_w: 0, seq_pos_off: 0, pad0: 0, pad1: 0, pad2: 0 };
+        let runs: [(&str, fn(usize) -> usize); 3] = [("same-pos", |_| 64), ("small-spread", |t| 64 + t % 8), ("general", |t| 64 + t * 6)];
+        for (tag, posfn) in runs {
+            let pos: Vec<usize> = (0..b_len).map(posfn).collect();
+            let metav: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
+            let buf_meta = gpu.buffer_with(bytes_of(&metav));
+            let name = pick("k_attn_prefix_h");
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2); e.buf(&buf_pre, 0, 8); e.buf(&buf_meta, 0, 7);
+            e.pso(&gpu.pso(&name)); e.bytes(&pfa, 5);
+            e.dispatch(((b_len * 3).div_ceil(32), NKV, 1), 256);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the k_attn_prefix_h parity dispatch did not run ({tag})");
+            let mut worst = (0f32, 0f32, 0f32);
+            for b in 0..b_len {
+                for h in 0..NH {
+                    let (g, gr) = (h / 3, 3 * b + h % 3);
+                    let q = qrow(g, gr);
+                    let kb = |j: usize| -> [f32; HD] { let mut r = [0f32; HD]; for d in 0..HD { r[d] = f16r(kval(g, j, d)); } r };
+                    let vb = |j: usize| -> [f32; HD] { let mut r = [0f32; HD]; for d in 0..HD { r[d] = f16r(vval(g, j, d)); } r };
+                    let ((m, s), co) = online_row::<64>(qsink[b * NH + h], pre_n, |j| if pos[b] >= j + pre_p0 { Some(q.iter().zip(kb(j)).map(|(a, x)| a * x).sum()) } else { None }, vb);
+                    unsafe {
+                        let dst = (buf_a.contents().as_ptr() as *const f32).add(mlo_off as usize + (b * NH + h) * (HD + 2));
+                        worst.0 = worst.0.max((m - qsink[b * NH + h] - *dst.add(0)).abs());
+                        worst.1 = worst.1.max(((s * INV_E8) - *dst.add(1)).abs() / (1.0 + s.abs() * INV_E8));
+                        for d in 0..HD { worst.2 = worst.2.max((co[d] * INV_E8 - *dst.add(2 + d)).abs()); }
+                    }
+                }
+            }
+            assert!(worst.0 <= 2e-3 && worst.1 <= 2e-3 && worst.2 <= 5e-3, "k_attn_prefix_h ({name}, {tag}) worst M={:?} L={:?} O={:?}", worst.0, worst.1, worst.2);
+            println!("k_attn_prefix_h {tag}: worst M={:.2e} L={:.2e} O={:.2e}", worst.0, worst.1, worst.2);
+        }
+        // KV8 prefix: int8 rows with the scale carried in the low bits of the first 8 codes (c = 15 * 2^-12 span).
+        let gpu_kv8 = Gpu::new(&crate::engine::metal_src(true), &[]);
+        let cscale = 15.0f32 * 2f32.powi(-12);
+        let cbits = 0x47u8;
+        let quant = |v: f32, i: usize| -> i8 {
+            let y = v / cscale;
+            let raw = if i < 8 { let bb = ((cbits >> (7 - i)) & 1) as f32; 2.0 * ((y - bb) * 0.5).round() + bb } else { y.round() };
+            raw.clamp(-127.0, 127.0) as i8
+        };
+        let mut pre8 = vec![0i8; 2 * NKV * pre_cap * HD];
+        for g in 0..NKV {
+            for j in 0..pre_n {
+                for d in 0..HD {
+                    pre8[(g * pre_cap + j) * HD + d] = quant(kval(g, j, d), d);
+                    pre8[NKV * pre_cap * HD + (g * pre_cap + j) * HD + d] = quant(vval(g, j, d), d);
+                }
+            }
+        }
+        let buf_pre8 = gpu_kv8.buffer_with(unsafe { std::slice::from_raw_parts(pre8.as_ptr() as *const u8, pre8.len()) });
+        let pos: Vec<usize> = (0..b_len).map(|t| 64 + t * 6).collect();
+        let metav: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
+        let buf_meta = gpu_kv8.buffer_with(bytes_of(&metav));
+        let name = pick("k_attn_prefix_h");
+        let cb = gpu_kv8.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2); e.buf(&buf_pre8, 0, 8); e.buf(&buf_meta, 0, 7);
+        e.pso(&gpu_kv8.pso(&name)); e.bytes(&pfa, 5);
+        e.dispatch(((b_len * 3).div_ceil(32), NKV, 1), 256);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the KV8 k_attn_prefix_h parity dispatch did not run");
+        let mut worst = (0f32, 0f32, 0f32);
+        for b in 0..b_len {
+            for h in 0..NH {
+                let (g, gr) = (h / 3, 3 * b + h % 3);
+                let q = qrow(g, gr);
+                let kb = |j: usize| -> [f32; HD] { let mut r = [0f32; HD]; for d in 0..HD { r[d] = pre8[(g * pre_cap + j) * HD + d] as f32 * cscale; } r };
+                let vb = |j: usize| -> [f32; HD] { let mut r = [0f32; HD]; for d in 0..HD { r[d] = pre8[NKV * pre_cap * HD + (g * pre_cap + j) * HD + d] as f32 * cscale; } r };
+                let ((m, s), co) = online_row::<64>(qsink[b * NH + h], pre_n, |j| if pos[b] >= j + pre_p0 { Some(q.iter().zip(kb(j)).map(|(a, x)| a * x).sum()) } else { None }, vb);
+                unsafe {
+                    let dst = (buf_a.contents().as_ptr() as *const f32).add(mlo_off as usize + (b * NH + h) * (HD + 2));
+                    worst.0 = worst.0.max((m - qsink[b * NH + h] - *dst.add(0)).abs());
+                    worst.1 = worst.1.max(((s * INV_E8) - *dst.add(1)).abs() / (1.0 + s.abs() * INV_E8));
+                    for d in 0..HD { worst.2 = worst.2.max((co[d] * INV_E8 - *dst.add(2 + d)).abs()); }
+                }
+            }
+        }
+        assert!(worst.0 <= 2e-3 && worst.1 <= 2e-3 && worst.2 <= 5e-3, "KV8 k_attn_prefix_h worst M={:?} L={:?} O={:?}", worst.0, worst.1, worst.2);
+        println!("k_attn_prefix_h kv8: worst M={:.2e} L={:.2e} O={:.2e}", worst.0, worst.1, worst.2);
+
+        // ---- k_packed_attn_h: packed paged prefill attention with sigmoid gate -> half aoh vs CPU (two qtiles,
+        // ragged second tile, pages looked up through the slot page table).
+        let ntok = 37usize;
+        let (pool_cap, slot_idx) = (8usize, 0usize);
+        let (qp_off, rp_off) = (0u32, (ntok * NH * HD / 2) as u32);
+        let rp_end = rp_off + (ntok * NH * NREL) as u32;
+        let (sink_off, gate_off) = (rp_end, rp_end + (ntok * NH) as u32);
+        let out_off = gate_off + (ntok * NH * HD / 2) as u32;
+        let buf_a = zbuf(&gpu, (out_off as usize + ntok * NH * HD / 2) * 4);
+        let gate = |t: usize, h: usize, d: usize| (((t * 7 + h * 5 + d * 11) % 21) as i32 - 10) as f32 * 0.05;
+        let sinkf = |t: usize, h: usize| (((t * 5 + h * 3) % 9) as i32 - 4) as f32 * 0.03;
+        unsafe {
+            let af = buf_a.contents().as_ptr() as *mut f32;
+            let ah = af.add(qp_off as usize) as *mut u16;
+            let gh = af.add(gate_off as usize) as *mut u16;
+            for t in 0..ntok {
+                for h in 0..NH {
+                    *af.add(sink_off as usize + t * NH + h) = sinkf(t, h);
+                    for d in 0..HD {
+                        *ah.add((t * NH + h) * HD + d) = h16((((t * 5 + h * 3 + d * 7) % 17) as i32 - 8) as f32 * 0.02);
+                        *gh.add((t * NH + h) * HD + d) = h16(gate(t, h, d));
+                    }
+                }
+            }
+        }
+        let slot_elems = 2 * NKV * 32 * HD; // KV_BLK rows per page side
+        let mut pool = vec![0u16; pool_cap * slot_elems];
+        let kvpat = |pid: usize, isv: usize, g: usize, boff: usize, d: usize| -> f32 {
+            if isv == 0 { (((pid * 13 + boff * 7 + g * 3 + d) % 17) as i32 - 8) as f32 * 0.012 }
+            else { (((pid * 5 + boff * 11 + g * 7 + d * 3) % 19) as i32 - 9) as f32 * 0.012 }
+        };
+        for pid in [5usize, 2] {
+            for isv in 0..2 {
+                for g in 0..NKV {
+                    for boff in 0..32 {
+                        for d in 0..HD { pool[(pid * slot_elems + (isv * NKV + g) * 4096 + boff * 128) + d] = h16(kvpat(pid, isv, g, boff, d)); }
+                    }
+                }
+            }
+        }
+        let buf_pool = gpu.buffer_with(bytes_of(&pool));
+        // meta: pt = [5, 2] then qtiles quads {s, t0, pfirst, nq}
+        let mut meta = vec![0u32; 16];
+        meta[0] = 5; meta[1] = 2;
+        meta[4..8].copy_from_slice(&[0, 0, 0, 32]);
+        meta[8..12].copy_from_slice(&[0, 32, 32, 5]);
+        let buf_meta = gpu.buffer_with(bytes_of(&meta));
+        let paa = PackedAttnArgs { pool_cap: pool_cap as u32, slot_idx: slot_idx as u32, is_swa: 0, pt_stride: 2, pt_mod: 1,
+                        pt_off: 0, qtiles_off: 4, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w: 0, pad0: 0, pad1: 0, pad2: 0 };
+        let name = pick("k_packed_attn_h");
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2); e.buf(&buf_pool, 0, 3); e.buf(&buf_meta, 0, 7);
+        e.pso(&gpu.pso(&name)); e.bytes(&paa, 5);
+        e.dispatch((2, NH, 1), 256);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the k_packed_attn_h parity dispatch did not run");
+        let mut worst = 0f32;
+        for t in 0..ntok {
+            for h in 0..NH {
+                let g = h / 3;
+                let q = { let mut r = [0f32; HD]; for d in 0..HD { r[d] = (((t * 5 + h * 3 + d * 7) % 17) as i32 - 8) as f32 * 0.02; } r };
+                let pid_for = |posj: usize| -> usize { if posj < 32 { 5 } else { 2 } };
+                let score = |posj: usize| -> Option<f32> {
+                    if posj > t { return None; }
+                    let pid = pid_for(posj);
+                    let (boff, dcol) = (posj % 32, if posj >= 32 { posj - 32 } else { posj }); // column within its chunk; validity already positional
+                    let _ = dcol;
+                    let mut acc = 0f32;
+                    for d in 0..HD { acc += q[d] * f16r(kvpat(pid, 0, g, boff, d)); }
+                    Some(acc)
+                };
+                let value = |posj: usize| -> [f32; HD] {
+                    let pid = pid_for(posj);
+                    let mut r = [0f32; HD];
+                    for d in 0..HD { r[d] = f16r(kvpat(pid, 1, g, posj % 32, d)); }
+                    r
+                };
+                let ((_, s), co) = online_row::<32>(sinkf(t, h), t + 1, score, value);
+                for d in 0..HD {
+                    let exp_o = co[d] / s / (1.0 + (-gate(t, h, d)).exp());
+                    unsafe {
+                        let got = unh(*(buf_a.contents().as_ptr() as *const u16).add((out_off as usize) * 2 + (t * NH + h) * HD + d));
+                        worst = worst.max((f16r(exp_o) - got).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst <= 2e-3, "k_packed_attn_h ({name}) worst |aoh|={worst}");
+        println!("k_packed_attn_h: worst half-domain |aoh|={worst:.2e}");
+    }
+    #[inline]
+    fn bytes_of<T>(v: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * std::mem::size_of::<T>()) }
+    }
 }
