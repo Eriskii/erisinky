@@ -285,7 +285,8 @@ impl SeatRun {
 pub struct SeatBackend<E: SeatEngine> {
     engine: E,
     seats: std::collections::BTreeMap<usize, SeatRun>,
-    capacity: usize,
+    /// Read-only to the crate: the driver needs the arena's ceiling to report refusals truthfully.
+    pub(crate) capacity: usize,
     seed: u64,
 }
 

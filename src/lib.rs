@@ -9,6 +9,7 @@ pub mod multistream;
 pub mod offload;
 pub mod persona;
 pub mod sampler;
+pub mod seat_driver;
 pub mod seats;
 pub mod session;
 pub mod tokenizer;
