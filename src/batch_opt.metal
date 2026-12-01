@@ -246,6 +246,7 @@ template [[host_name("k_moe_dir_dn_dyn8")]] kernel void k_moe_dir_dn_dyn<8>(devi
 // ---- 2-simdgroup (64-thread) grouped MoE tensor GEMM for 17..32 tokens (cuts idle SGs in half vs k_moe_sg4!).
 // Grid: (tiles, FF/32 for situ=1 or E/64 for situ=0), TG = 64.
 // Each of the 64 threads stages 2 chunks of 16 halfs (double-buffered sa[2][64*32]).
+template <int PAIR = 0>
 kernel void k_moe_sg2(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                       constant MoeGemmHArgs & a [[buffer(5)]],
                       uint2 tgq [[threadgroup_position_in_grid]],
@@ -309,31 +310,59 @@ kernel void k_moe_sg2(device const uchar * W [[buffer(0)]], device float * A [[b
     if (!on) return;
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
-            const uint r = ix[0], t = ts0 + ix[1];
-            if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) =
-                half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+        if (PAIR) {
+            for (short p = 0; p < 16; ++p) {
+                const auto ix = cT.get_multidimensional_index((short) (2 * p));
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) *(device half2 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half2(float2(cT[2 * p], cT[2 * p + 1]));
+            }
+        } else {
+            for (short q = 0; q < 8; ++q) {
+                const auto ix = cT.get_multidimensional_index(4 * q);
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) =
+                    half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            }
         }
         return;
     }
     device half * act = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        const uint r = ix[0], t = ts0 + ix[1];
-        if (t < cnt) {
-            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half4(o);
+    if (PAIR) {
+        for (short h = 0; h < 2; ++h) {
+            for (short p = 0; p < 4; ++p) {
+                const short i = h * 16 + 2 * p;
+                const auto ix = cT.get_multidimensional_index(i);      // gate rows r..r+1; i+8 holds the matching up rows
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) {
+                    const float2 gt = float2(cT[i], cT[i + 1]);
+                    const float2 up = float2(cT[i + 8], cT[i + 9]);
+                    const float2 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
+                    const float2 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                    *(device half2 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half2(o);
+                }
+            }
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = ix[0], t = ts0 + ix[1];
+            if (t < cnt) {
+                const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const float4 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
+                const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half4(o);
+            }
         }
     }
 }
+template [[host_name("k_moe_sg2")]] kernel void k_moe_sg2<0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg2_p")]] kernel void k_moe_sg2<1>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 // ---- 1-simdgroup (32-thread) grouped MoE tensor GEMM for 1..16 tokens!
 // Grid: (tiles, FF/32 for situ=1 or E/64 for situ=0), TG = 32.
 // Single-buffered 4 KiB sa[64*32] (2x TG occupancy) + ZERO idle simdgroups + fast simdgroup_barrier!
+template <int PAIR = 0>
 kernel void k_moe_sg1(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                       constant MoeGemmHArgs & a [[buffer(5)]],
                       uint2 tgq [[threadgroup_position_in_grid]],
@@ -380,33 +409,60 @@ kernel void k_moe_sg1(device const uchar * W [[buffer(0)]], device float * A [[b
 
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
-            const uint r = ix[0], t = ix[1];
-            if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) =
-                half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+        if (PAIR) {
+            for (short p = 0; p < 16; ++p) {
+                const auto ix = cT.get_multidimensional_index((short) (2 * p));
+                const uint r = ix[0], t = ix[1];
+                if (t < cnt) *(device half2 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half2(float2(cT[2 * p], cT[2 * p + 1]));
+            }
+        } else {
+            for (short q = 0; q < 8; ++q) {
+                const auto ix = cT.get_multidimensional_index(4 * q);
+                const uint r = ix[0], t = ix[1];
+                if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) =
+                    half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            }
         }
         return;
     }
     device half * act = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        const uint r = ix[0], t = ix[1];
-        if (t < cnt) {
-            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half4(o);
+    if (PAIR) {
+        for (short h = 0; h < 2; ++h) {
+            for (short p = 0; p < 4; ++p) {
+                const short i = h * 16 + 2 * p;
+                const auto ix = cT.get_multidimensional_index(i);      // gate rows r..r+1; i+8 holds the matching up rows
+                const uint r = ix[0], t = ix[1];
+                if (t < cnt) {
+                    const float2 gt = float2(cT[i], cT[i + 1]);
+                    const float2 up = float2(cT[i + 8], cT[i + 9]);
+                    const float2 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
+                    const float2 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                    *(device half2 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half2(o);
+                }
+            }
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = ix[0], t = ix[1];
+            if (t < cnt) {
+                const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const float4 su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
+                const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32u + r) = half4(o);
+            }
         }
     }
 }
+template [[host_name("k_moe_sg1")]] kernel void k_moe_sg1<0>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort);
+template [[host_name("k_moe_sg1_p")]] kernel void k_moe_sg1<1>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort);
 
 // ============================================================================================================
 // PART 2: FP16 CS_POOL Kernels (half conv state — 2x smaller CS & 2x less CS bandwidth!)
 // ============================================================================================================
 
-template <int NSG>
+template <int NSG, int PAIR = 0>
 kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
                              device float * A [[buffer(2)]], device half * CS [[buffer(4)]],
                              constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
@@ -442,31 +498,58 @@ kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const 
     device const uint * seq_cs = META + a.seq_cs_off;
     device const uint * seq_pos = META + a.seq_pos_off;
     device const float * cw = (device const float *) (PB + a.convw_t_off);
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        const uint r = r0 + ix[0], t = t0 + ix[1];
-        if (r < a.nrows && t < B) {
-            const uint tap0 = seq_pos[t] % 3u;
-            const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
-            const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
-            device half * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
-            const float4 h0 = float4(*(device const half4 *) (hb + (ulong) tap0 * E + r));
-            const float4 h1 = float4(*(device const half4 *) (hb + (ulong) tap1 * E + r));
-            const float4 h2 = float4(*(device const half4 *) (hb + (ulong) tap2 * E + r));
-            const float4 w0 = *(device const float4 *) (cw + 0 * E + r);
-            const float4 w1 = *(device const float4 *) (cw + 1 * E + r);
-            const float4 w2 = *(device const float4 *) (cw + 2 * E + r);
-            const float4 w3 = *(device const float4 *) (cw + 3 * E + r);
-            const float4 y = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            *(device half4 *) (hb + (ulong) tap0 * E + r) = half4(y);
-            float4 o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579f;
-            if (a.has_res) o += *(device const float4 *) (A + a.res_off + (ulong) t * E + r);
-            *(device float4 *) (A + a.out_off + (ulong) t * E + r) = o;
+    if (PAIR) {
+        for (short p = 0; p < 16; ++p) {
+            const auto ix = cT.get_multidimensional_index((short) (2 * p));
+            const uint r = r0 + ix[0], t = t0 + ix[1];
+            if (r < a.nrows && t < B) {
+                const uint tap0 = seq_pos[t] % 3u;
+                const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
+                const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+                device half * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
+                const float2 h0 = float2(*(device const half2 *) (hb + (ulong) tap0 * E + r));
+                const float2 h1 = float2(*(device const half2 *) (hb + (ulong) tap1 * E + r));
+                const float2 h2 = float2(*(device const half2 *) (hb + (ulong) tap2 * E + r));
+                const float2 w0 = *(device const float2 *) (cw + 0 * E + r);
+                const float2 w1 = *(device const float2 *) (cw + 1 * E + r);
+                const float2 w2 = *(device const float2 *) (cw + 2 * E + r);
+                const float2 w3 = *(device const float2 *) (cw + 3 * E + r);
+                const float2 y = float2(cT[2 * p], cT[2 * p + 1]);
+                *(device half2 *) (hb + (ulong) tap0 * E + r) = half2(y);
+                float2 o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579f;
+                if (a.has_res) o += *(device const float2 *) (A + a.res_off + (ulong) t * E + r);
+                *(device float2 *) (A + a.out_off + (ulong) t * E + r) = o;
+            }
+        }
+    } else {
+        for (short q = 0; q < 8; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = r0 + ix[0], t = t0 + ix[1];
+            if (r < a.nrows && t < B) {
+                const uint tap0 = seq_pos[t] % 3u;
+                const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
+                const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+                device half * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
+                const float4 h0 = float4(*(device const half4 *) (hb + (ulong) tap0 * E + r));
+                const float4 h1 = float4(*(device const half4 *) (hb + (ulong) tap1 * E + r));
+                const float4 h2 = float4(*(device const half4 *) (hb + (ulong) tap2 * E + r));
+                const float4 w0 = *(device const float4 *) (cw + 0 * E + r);
+                const float4 w1 = *(device const float4 *) (cw + 1 * E + r);
+                const float4 w2 = *(device const float4 *) (cw + 2 * E + r);
+                const float4 w3 = *(device const float4 *) (cw + 3 * E + r);
+                const float4 y = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                *(device half4 *) (hb + (ulong) tap0 * E + r) = half4(y);
+                float4 o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579f;
+                if (a.has_res) o += *(device const float4 *) (A + a.res_off + (ulong) t * E + r);
+                *(device float4 *) (A + a.out_off + (ulong) t * E + r) = o;
+            }
         }
     }
 }
 template [[host_name("k_wo_post_sg8_hcs")]] kernel void k_wo_post_sg_hcs<8>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 template [[host_name("k_wo_post_sg4_hcs")]] kernel void k_wo_post_sg_hcs<4>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg8_hcs_p")]] kernel void k_wo_post_sg_hcs<8, 1>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg4_hcs_p")]] kernel void k_wo_post_sg_hcs<4, 1>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 
 kernel void k_moe_comb_post_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                 device half * CS [[buffer(4)]], constant MoeCombPostArgs & a [[buffer(5)]],

@@ -604,9 +604,12 @@ kernel void kg_mode(device const uchar * W [[buffer(0)]], device float * A [[buf
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        *(device float4 *) (A + S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]) = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+    // layout-agnostic epilogue: iterate every element the cooperative tensor actually owns (Quad: 8 quads of 4,
+    // Pair: 16 pairs of 2) and scatter each value through its own index
+    for (short i = 0; i < 32; ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        const auto ix = cT.get_multidimensional_index(i);
+        *(device float *) (A + S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]) = float(cT[i]);
     }
 }
 template [[host_name("kgmode_0_0")]] kernel void kg_mode<0, 0>(device const uchar *, device float *, constant GSeg &, constant uint &, uint2, ushort, ushort);

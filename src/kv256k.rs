@@ -619,8 +619,8 @@ fn enc_gemm_h(eng: &Engine, e: &Enc, skip: u32, cls: u32, segs: &[HSeg], t: usiz
         a.seg[i].tile_start = tiles;
         tiles += sg.nrows.div_ceil(64);
     }
-    if t > 64 { enc_go(eng, e, skip, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-    else { enc_go(eng, e, skip, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+    if t > 64 { enc_go(eng, e, skip, cls, eng.gemm_sg(true), &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+    else { enc_go(eng, e, skip, cls, eng.gemm_sg(false), &a, (1, tiles as usize, 1), 128); }
 }
 
 fn enc_ctrl_b(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, lw: &LoopW, jobs: &[(usize, u32, u32, u32)], t: usize, hout: &[u32]) {
@@ -634,8 +634,9 @@ fn enc_ctrl_b(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, lw: &LoopW, jobs: 
     for (i, &(c, u, m, _)) in jobs.iter().enumerate() {
         ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: d.gh[c], u_off: u, m_off: m, raw_off: d.gain_o[c], pad: [0; 2] };
     }
-    if t > 64 { enc_go(eng, e, skip, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-    else { enc_go(eng, e, skip, C_CTRLA, "k_ctrl_gf4", &ga, (1, jobs.len() * (E / 32), 1), 128); }
+    let (gf, gf4) = if eng.is_pair() { ("k_ctrl_gf_p", "k_ctrl_gf4_p") } else { ("k_ctrl_gf", "k_ctrl_gf4") };
+    if t > 64 { enc_go(eng, e, skip, C_CTRLA, gf, &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+    else { enc_go(eng, e, skip, C_CTRLA, gf4, &ga, (1, jobs.len() * (E / 32), 1), 128); }
     let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
     for (i, &(c, _, _, nw)) in jobs.iter().enumerate() {
         a.job[i] = CtrlBJob { u_off: d.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: 0, norm_w: nw, h_off: hout[i] as i32, nof32: 1 };
@@ -720,11 +721,14 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
     if cfg.use_6class {
         let dir_gu = if cfg.use_dyn8 { "k_moe_dir_gu_dyn8" } else { "k_moe_dir_gu_dyn4" };
         let dir_dn = if cfg.use_dyn8 { "k_moe_dir_dn_dyn8" } else { "k_moe_dir_dn_dyn4" };
+        let (sg8, sg4, sg2, sg1) = if eng.is_pair()
+            { ("k_moe_sg8_p", "k_moe_sg4_p", "k_moe_sg2_p", "k_moe_sg1_p") }
+            else { ("k_moe_sg8", "k_moe_sg4", "k_moe_sg2", "k_moe_sg1") };
         let gu_cls: [(&str, usize); NTC_OPT] = [
-            ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32), (dir_gu, 128), ("k_moe_dir_gu1", 128),
+            (sg8, 256), (sg4, 128), (sg2, 64), (sg1, 32), (dir_gu, 128), ("k_moe_dir_gu1", 128),
         ];
         let dn_cls: [(&str, usize); NTC_OPT] = [
-            ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32), (dir_dn, 128), ("k_moe_dir_dn1", 128),
+            (sg8, 256), (sg4, 128), (sg2, 64), (sg1, 32), (dir_dn, 128), ("k_moe_dir_dn1", 128),
         ];
         if skip & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
@@ -753,8 +757,9 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
             e.barrier();
         }
     } else {
-        let gu_cls: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
-        let dn_cls: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+        let (sg8, sg4) = if eng.is_pair() { ("k_moe_sg8_p", "k_moe_sg4_p") } else { ("k_moe_sg8", "k_moe_sg4") };
+        let gu_cls: [(&str, usize); 4] = [(sg8, 256), (sg4, 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+        let dn_cls: [(&str, usize); 4] = [(sg8, 256), (sg4, 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
         if skip & (1 << C_GU) == 0 {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
@@ -936,10 +941,10 @@ impl MoEOptBench {
                 b: b_len as u32, seq_cs_off, seq_pos_off,
             };
             if b_len > 64 {
-                let wk = if cfg.use_hcs { "k_wo_post_sg8_hcs" } else { "k_wo_post_sg8" };
+                let wk = match (cfg.use_hcs, eng.is_pair()) { (true, true) => "k_wo_post_sg8_hcs_p", (true, false) => "k_wo_post_sg8_hcs", (false, true) => "k_wo_post_sg8_p", (false, false) => "k_wo_post_sg8" };
                 enc_go(eng, &e, skip, C_WO, wk, &wo, (b_len.div_ceil(128), E / 64, 1), 256);
             } else {
-                let wk = if cfg.use_hcs { "k_wo_post_sg4_hcs" } else { "k_wo_post_sg4" };
+                let wk = match (cfg.use_hcs, eng.is_pair()) { (true, true) => "k_wo_post_sg4_hcs_p", (true, false) => "k_wo_post_sg4_hcs", (false, true) => "k_wo_post_sg4_p", (false, false) => "k_wo_post_sg4" };
                 enc_go(eng, &e, skip, C_WO, wk, &wo, (1, E / 64, 1), 128);
             }
             if block_start { blks.push(cur_v); }
@@ -1006,8 +1011,9 @@ impl MoEOptBench {
             n_vocab: eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
             b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
         };
-        if b_len > 64 { enc_go(eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-        else { enc_go(eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+        let (am8, am4) = if eng.is_pair() { ("k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p") } else { ("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4") };
+        if b_len > 64 { enc_go(eng, &e, skip, C_LMHEAD, am8, &la, (b_len.div_ceil(128), nvch, 1), 256); }
+        else { enc_go(eng, &e, skip, C_LMHEAD, am4, &la, (1, nvch, 1), 128); }
         let aa = ArgmaxBatchArgs { part_off: da.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
         enc_go(eng, &e, skip, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
         e.end();
@@ -1031,7 +1037,8 @@ impl MoEOptBench {
 /// Directly benchmark 6-class MoE router (`k_moe_route6` + `k_moe_dir_gu/dn_dyn4/8` + `k_moe_sg1/2/4/8`)
 /// + FP16 `CS_POOL` vs baseline 4-class MoE (`k_moe_route4` + FP32 `CS_POOL`) across `batches`.
 pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
+    assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+        "bench-moe-opt requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
     let max_mem = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     let ctx_pos = 63usize; // 2 pages/seq (keeps focus sharply on MoE + FP16 CS, tiny KV RAM!)
     let full_pt_stride = 4usize;
@@ -2329,7 +2336,8 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+            "Kv256kPool requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -4298,8 +4306,10 @@ impl<'a> Kv256kPool<'a> {
                 layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32, convw_t_off: l.attn_post_conv_t,
                 b: b_len as u32, seq_cs_off: ml.seq_cs, seq_pos_off: ml.seq_pos,
             };
-            if b_len > 64 { enc_go(self.eng, &e, skip, C_WO, "k_wo_post_sg8_hcs", &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
-            else { enc_go(self.eng, &e, skip, C_WO, "k_wo_post_sg4_hcs", &wo, (1, E / 64, 1), 128); }
+            let wk = if self.eng.is_pair() { "k_wo_post_sg8_hcs_p" } else { "k_wo_post_sg8_hcs" };
+            let wk4 = if self.eng.is_pair() { "k_wo_post_sg4_hcs_p" } else { "k_wo_post_sg4_hcs" };
+            if b_len > 64 { enc_go(self.eng, &e, skip, C_WO, wk, &wo, (b_len.div_ceil(128), E / 64, 1), 256); }
+            else { enc_go(self.eng, &e, skip, C_WO, wk4, &wo, (1, E / 64, 1), 128); }
             if block_start { blks.push(cur_v); }
 
             // 5. FFN input + 6-class MoE + FP16 CS combine
@@ -4355,8 +4365,9 @@ impl<'a> Kv256kPool<'a> {
                 n_vocab: self.eng.n_vocab as u32, k: w.k, xh_off: da.fh, part_off: da.am_part,
                 b: b_len as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
             };
-            if b_len > 64 { enc_go(self.eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (b_len.div_ceil(128), nvch, 1), 256); }
-            else { enc_go(self.eng, &e, skip, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+            let (am8, am4) = if self.eng.is_pair() { ("k_lmhead_argmax_sg8_p", "k_lmhead_argmax_sg4_p") } else { ("k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4") };
+            if b_len > 64 { enc_go(self.eng, &e, skip, C_LMHEAD, am8, &la, (b_len.div_ceil(128), nvch, 1), 256); }
+            else { enc_go(self.eng, &e, skip, C_LMHEAD, am4, &la, (1, nvch, 1), 128); }
             let aa = ArgmaxBatchArgs { part_off: da.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
             enc_go(self.eng, &e, skip, C_ARGMAX, "k_argmax_batch", &aa, (b_len, 1, 1), 128);
         }
@@ -4879,7 +4890,8 @@ pub fn run_bench_256k(
     eng: &Engine, tk: &Tokenizer, n_instances: usize, ctx_len: usize,
     top_k_pages: usize, kv_bits: u32, max_mem_gb: Option<f64>,
 ) {
-    assert!(eng.hgemm, "run_bench_256k requires M5 fp16 tensor path");
+    assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+        "bench-256k requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
     let kv_bits = match kv_bits {
         4 | 3 | 33 | 2 => kv_bits,
         _ => 3, // default to winning WHT-K3V2 recipe
@@ -6462,6 +6474,219 @@ mod tests {
                         "SparseAuxLayout overlap between {na} [{oa}..{ea}) and {nb} [{ob}..{eb})"
                     );
                 }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- GPU parity (Quad and Pair)
+
+    #[inline]
+    fn h16(v: f32) -> u16 { unsafe { crate::engine::accum_layout_tests::f32_to_f16(v) } }
+    #[inline]
+    fn unh(v: u16) -> f32 { unsafe { crate::engine::accum_layout_tests::f16_to_f32(v) } }
+    #[inline]
+    fn mbf(v: f32) -> u16 { crate::engine::accum_layout_tests::make_bf16(v) }
+
+    #[test]
+    fn gpu_small_moe_classes_and_hcs_wo_match_reference() {
+        use crate::engine::accum_layout_tests::{probe_gpu_layout, zbuf};
+        use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus};
+        let gpu = Gpu::new(&metal_src(false), &[]);
+        let lay = probe_gpu_layout(&gpu);
+        assert_ne!(lay, AccumLayout::Unsupported, "this Metal 4 GPU should be Quad or Pair");
+        let pair = lay == AccumLayout::Pair;
+
+        // 1. k_moe_sg1 / k_moe_sg2 — the 6-class buckets for ≤16 and ≤32 grouped tokens (situ=1 gate_up
+        //    and situ=0 down) — vs k_moe_gemm_t, the layout-neutral kernel with 32-token row tiles.
+        for &(cnt, tg) in &[(1usize, 32usize), (16, 32), (17, 64), (32, 64)] {
+            let k = 256usize;
+            let row_bytes = k * 2;
+            let exp_bytes = 2 * FF * row_bytes;
+            let buf_w = zbuf(&gpu, exp_bytes);
+            unsafe {
+                let wp = buf_w.contents().as_ptr() as *mut u16;
+                for i in 0..(2 * FF * k) { *wp.add(i) = mbf((((i * 11) % 19) as i32 - 9) as f32 * 0.02); }
+            }
+            let xf_off = 0u32;
+            let xh_off = (cnt * k) as u32;
+            let perm_off = xh_off + (cnt * k).div_ceil(2) as u32;
+            let aw_off = perm_off + cnt as u32;
+            let t32_off = aw_off + cnt as u32;
+            let nt32_off = t32_off + 16;
+            let th_off = nt32_off + 4;
+            let nth_off = th_off + 4;
+            let oref_off = nth_off + 4;
+            let ogot_off = oref_off + (cnt * 2 * FF) as u32;
+            let buf_a = zbuf(&gpu, (ogot_off as usize + (cnt * 2 * FF).div_ceil(2)) * 4);
+            let ntiles32 = cnt.div_ceil(32);
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *mut f32;
+                let ah = af.add(xh_off as usize) as *mut u16;
+                for i in 0..cnt * k {
+                    let v = (((i * 3) % 15) as i32 - 7) as f32 * 0.08;
+                    *af.add(xf_off as usize + i) = v;
+                    *ah.add(i) = h16(v);
+                }
+                let perm = af.add(perm_off as usize) as *mut u32;
+                for i in 0..cnt {
+                    *perm.add(i) = i as u32;
+                    *af.add(aw_off as usize + i) = 0.25 + (i % 4) as f32 * 0.1;
+                }
+                let t32 = af.add(t32_off as usize) as *mut u32;
+                for j in 0..ntiles32 {
+                    *t32.add(j * 4) = 0; *t32.add(j * 4 + 1) = (j * 32) as u32;
+                    *t32.add(j * 4 + 2) = 32.min(cnt - j * 32) as u32; *t32.add(j * 4 + 3) = 0;
+                }
+                *(af.add(nt32_off as usize) as *mut u32) = ntiles32 as u32;
+                let th = af.add(th_off as usize) as *mut u32;
+                *th.add(0) = 0; *th.add(1) = 0; *th.add(2) = cnt as u32; *th.add(3) = 0;
+                *(af.add(nth_off as usize) as *mut u32) = 1;
+            }
+            let sg_name = match (tg, pair) {
+                (32, true) => "k_moe_sg1_p", (32, false) => "k_moe_sg1",
+                (64, true) => "k_moe_sg2_p", _ => "k_moe_sg2",
+            };
+            for &situ in &[1u32, 0u32] {
+                let ldo = if situ == 1 { FF as u32 } else { (2 * FF) as u32 };
+                let y_tiles = if situ == 1 { FF / 32 } else { (2 * FF) / 64 };
+                let ma = MoeGemmArgs {
+                    w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
+                    wtype: 30, nrows: (2 * FF) as u32, k: k as u32, x_off: xf_off,
+                    gather: 1, perm_off, tiles_off: t32_off, ntiles_off: nt32_off,
+                    out_off: oref_off, ldo, situ, pad: 0, beta: 2.0, lbeta: 4.0, pad2: [0.0; 2],
+                };
+                let mha = MoeGemmHArgs {
+                    w_lo: 0, w_hi: 0, expert_bytes: exp_bytes as u32, row_bytes: row_bytes as u32,
+                    wtype: 30, nrows: (2 * FF) as u32, k: k as u32, xh_off,
+                    tiles_off: th_off, ntiles_off: nth_off, out_off: ogot_off, ldo,
+                    situ, aw_off, beta: 2.0, lbeta: 4.0,
+                };
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                e.buf(&buf_w, 0, 0); e.buf(&buf_a, 0, 2);
+                e.pso(&gpu.pso("k_moe_gemm_t")); e.bytes(&ma, 5);
+                e.dispatch((y_tiles, ntiles32, 1), 128);
+                e.barrier();
+                e.pso(&gpu.pso(sg_name)); e.bytes(&mha, 5);
+                e.dispatch((1, y_tiles, 1), tg);
+                e.end(); cb.commit(); cb.waitUntilCompleted();
+                assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the {sg_name} parity dispatch did not run");
+                unsafe {
+                    let af = buf_a.contents().as_ptr() as *const f32;
+                    let got = af.add(ogot_off as usize) as *const u16;
+                    let mut max_diff = 0f32;
+                    for tok in 0..cnt {
+                        let scale = if situ == 1 { *af.add(aw_off as usize + tok) } else { 1.0 };
+                        for col in 0..ldo as usize {
+                            let idx = tok * ldo as usize + col;
+                            let exp_h = unh(h16(*af.add(oref_off as usize + idx) * scale));
+                            max_diff = max_diff.max((exp_h - unh(*got.add(idx))).abs());
+                        }
+                    }
+                    assert!(max_diff <= 1e-3, "{sg_name} (cnt={cnt}, situ={situ}) max_diff={max_diff}");
+                }
+            }
+        }
+
+        // 2. k_wo_post_sg4/sg8_hcs(_p): fused wo GEMM + FP16 conv-state post-conv epilogue vs CPU. Each
+        //    token owns its CS row (seq_cs[t] = t), so tap rotation (seq_pos % 3) never races across tokens;
+        //    history rows read back as HALF, the write-back must store y rounded to half.
+        for &(b, big) in &[(5usize, false), (70usize, true)] {
+            let (k, nrows) = (192usize, 128usize);
+            let row_bytes = k * 2;
+            let buf_w = zbuf(&gpu, nrows * row_bytes);
+            unsafe {
+                let wp = buf_w.contents().as_ptr() as *mut u16;
+                for i in 0..(nrows * k) { *wp.add(i) = mbf((((i * 7) % 17) as i32 - 8) as f32 * 0.03); }
+            }
+            let in_off = 0u32;
+            let xh_off = (b * k) as u32;
+            let res_off = xh_off + (b * k).div_ceil(2) as u32;
+            let refy_off = res_off + (b * E) as u32;
+            let out_off = refy_off + (b * nrows) as u32;
+            let buf_a = zbuf(&gpu, (out_off as usize + b * E) * 4);
+            let buf_pb = zbuf(&gpu, 4 * E * 4);
+            let mut cw = vec![0f32; 4 * E];
+            unsafe {
+                let p = buf_pb.contents().as_ptr() as *mut f32;
+                for i in 0..4 * E { let v = (((i * 13) % 17) as i32 - 8) as f32 * 0.02; *p.add(i) = v; cw[i] = v; }
+            }
+            let branch_base = b * 3 * 2 * NKV * HD; // cs_branch_base(layer_slot = 0, branch = 2, max_batch = b)
+            let buf_cs = zbuf(&gpu, (branch_base + b * 3 * E) * 2);
+            let mut cs0 = vec![0f32; b * 3 * nrows];
+            unsafe {
+                let cs = buf_cs.contents().as_ptr() as *mut u16;
+                for t in 0..b {
+                    for tap in 0..3 {
+                        for r in 0..nrows {
+                            let hv = h16((((t * 3 + tap) * 31 + r * 7) % 19) as f32 * 0.08 - 0.64);
+                            *cs.add(branch_base + t * 3 * E + tap * E + r) = hv;
+                            cs0[(t * 3 + tap) * nrows + r] = unh(hv);
+                        }
+                    }
+                }
+            }
+            let buf_mt = zbuf(&gpu, 2 * b * 4);
+            unsafe {
+                let mt = buf_mt.contents().as_ptr() as *mut u32;
+                for t in 0..b { *mt.add(t) = t as u32; *mt.add(b + t) = (t % 3) as u32; }
+            }
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *mut f32;
+                let ah = af.add(xh_off as usize) as *mut u16;
+                for i in 0..b * k {
+                    let v = (((i * 5) % 13) as i32 - 6) as f32 * 0.1;
+                    *af.add(in_off as usize + i) = v;
+                    *ah.add(i) = h16(v);
+                }
+                for i in 0..b * E { *af.add(res_off as usize + i) = (((i * 9) % 11) as i32 - 5) as f32 * 0.05; }
+            }
+            let mut ga = GemmArgs { nseg: 1, t: b as u32, ..Default::default() };
+            ga.seg[0] = GSeg { w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: nrows as u32, k: k as u32,
+                               tile_start: 0, in_off, out_off: refy_off, ldo: nrows as u32, wsrc: 0, in2: 0 };
+            let wo = WoPostArgs {
+                w_lo: 0, w_hi: 0, row_bytes: row_bytes as u32, wtype: 30, nrows: nrows as u32, k: k as u32,
+                xh_off, out_off, res_off, has_res: 1, layer_slot: 0, max_batch: b as u32, convw_t_off: 0,
+                b: b as u32, seq_cs_off: 0, seq_pos_off: b as u32,
+            };
+            let wk = match (big, pair) {
+                (true, true) => "k_wo_post_sg8_hcs_p", (true, false) => "k_wo_post_sg8_hcs",
+                (false, true) => "k_wo_post_sg4_hcs_p", _ => "k_wo_post_sg4_hcs",
+            };
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&buf_w, 0, 0); e.buf(&buf_pb, 0, 1); e.buf(&buf_a, 0, 2); e.buf(&buf_cs, 0, 4); e.buf(&buf_mt, 0, 7);
+            e.pso(&gpu.pso("k_gemm_t")); e.bytes(&ga, 5);
+            e.dispatch((nrows / 64, b.div_ceil(32), 1), 128);
+            e.barrier();
+            e.pso(&gpu.pso(wk)); e.bytes(&wo, 5);
+            if big { e.dispatch((b.div_ceil(128), nrows / 64, 1), 256); }
+            else { e.dispatch((1, nrows / 64, 1), 128); }
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "the {wk} parity dispatch did not run");
+            unsafe {
+                let af = buf_a.contents().as_ptr() as *const f32;
+                let cs = buf_cs.contents().as_ptr() as *const u16;
+                let mut max_diff = 0f32;
+                for t in 0..b {
+                    let tap0 = (t % 3) as u32;
+                    let tap1 = if tap0 == 2 { 0 } else { tap0 + 1 };
+                    let tap2 = if tap1 == 2 { 0 } else { tap1 + 1 };
+                    let hb = branch_base + t * 3 * E;
+                    for r in 0..nrows {
+                        let y = *af.add(refy_off as usize + t * nrows + r);
+                        let h0 = cs0[(t * 3 + tap0 as usize) * nrows + r];
+                        let h1 = cs0[(t * 3 + tap1 as usize) * nrows + r];
+                        let h2 = cs0[(t * 3 + tap2 as usize) * nrows + r];
+                        let o = (y + cw[r] * h0 + cw[E + r] * h1 + cw[2 * E + r] * h2 + cw[3 * E + r] * y) * 0.4472135954999579
+                            + *af.add(res_off as usize + t * E + r);
+                        max_diff = max_diff.max((o - *af.add(out_off as usize + t * E + r)).abs());
+                        max_diff = max_diff.max((unh(*cs.add(hb + tap0 as usize * E + r)) - y).abs());
+                        assert_eq!(unh(*cs.add(hb + tap1 as usize * E + r)), h1, "hcs tap1 must be untouched (t={t})");
+                        assert_eq!(unh(*cs.add(hb + tap2 as usize * E + r)), h2, "hcs tap2 must be untouched (t={t})");
+                    }
+                }
+                assert!(max_diff <= 2e-3, "{wk} (b={b}) epilogue max_diff={max_diff}");
             }
         }
     }
