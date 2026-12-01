@@ -1,7 +1,11 @@
 //! Seats admission layer (skeleton).
 //!
-//! A seat is one request that may occupy the batch engine for a step. The engine is not wired in yet: `Backend` is
-//! the step-boundary abstraction the real batch engine will implement, and `Seats` owns the admission bookkeeping.
+//! A seat is one request that may occupy the batch engine for a step. `Backend` is the step-boundary abstraction and
+//! `Seats` owns the admission bookkeeping; `RealSeatEngine` wires the same contract to the batched Metal engine.
+
+use std::collections::BTreeMap;
+
+use crate::batch::{BatchEngine, PagedKvPool, SeqSlot, KV_BLK, SWA_RING_BLKS};
 
 /// Handle for one admitted seat. Plain data: the backing engine decides what it means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +117,118 @@ pub trait SeatEngine {
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>>;
     /// Return a seat's CS slot and KV pages.
     fn retire(&mut self, id: SeatId);
+}
+
+/// Real seat engine over the batched Metal engine.
+///
+/// `BatchEngine` is stateless with respect to admission: the caller owns the `SeqSlot`s and hands them back for every
+/// step. This wrapper keeps them keyed by `SeatId`, moves the live ones into one contiguous slice for
+/// `BatchEngine::step_logits`, and moves them back afterwards. The engine is `!Sync`/`!Send`, so the map and every
+/// call to the batch engine stay on the driver thread.
+pub struct RealSeatEngine<'a> {
+    batch: BatchEngine<'a>,
+    slots: BTreeMap<u32, SeqSlot>,
+    /// Last token each seat fed into a decode step (the prefill prediction for a freshly admitted seat).
+    last: BTreeMap<u32, u32>,
+}
+
+impl<'a> RealSeatEngine<'a> {
+    pub fn new(batch: BatchEngine<'a>) -> Self {
+        Self { batch, slots: BTreeMap::new(), last: BTreeMap::new() }
+    }
+
+    pub fn batch(&self) -> &BatchEngine<'a> {
+        &self.batch
+    }
+
+    /// Last token this seat fed into the batch engine, if it is admitted.
+    pub fn last_token(&self, id: SeatId) -> Option<u32> {
+        self.last.get(&id.0).copied()
+    }
+
+    /// Bytes a page of each kind costs in this engine's KV pool.
+    fn page_bytes(&self) -> (usize, usize) {
+        let kvb = self.batch.eng.kvb;
+        (PagedKvPool::swa_page_bytes(kvb), PagedKvPool::full_page_bytes(kvb))
+    }
+}
+
+impl<'a> SeatEngine for RealSeatEngine<'a> {
+    fn free_pages(&self) -> (usize, usize, usize) {
+        (
+            self.batch.pool.free_swa_pages(),
+            self.batch.pool.free_full_pages(),
+            self.batch.kv_budget(),
+        )
+    }
+
+    fn seat_page_cost(&self, max_new: usize) -> (usize, usize) {
+        let full = max_new.div_ceil(KV_BLK);
+        (full.min(SWA_RING_BLKS), full)
+    }
+
+    /// Returns the CS slot handed to this seat.
+    ///
+    /// `BatchEngine::prefill_packed` panics when its pages do not fit, so the seat layer must have gated it first.
+    /// This is a second, defensive check for the prompt's own pages + the pool growth they may need: a seat that
+    /// cannot be paged in here is refused instead of panicking.
+    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, _seed: u64) -> Option<u32> {
+        if self.slots.contains_key(&id.0) || prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
+            return None;
+        }
+        // One CS slot per live sequence, and the pool cannot hold more sequences than max_batch.
+        if self.slots.len() >= self.batch.max_batch {
+            return None;
+        }
+        let need_full = prompt.len().div_ceil(KV_BLK);
+        let need_swa = need_full.min(SWA_RING_BLKS);
+        let (free_swa, free_full, budget) = self.free_pages();
+        let (swa_page, full_page) = self.page_bytes();
+        let grow_bytes = need_swa.saturating_sub(free_swa) * swa_page
+            + need_full.saturating_sub(free_full) * full_page;
+        if grow_bytes > budget.saturating_sub(self.batch.pool.bytes()) {
+            return None;
+        }
+        let (mut slots, _, _) = self.batch.prefill_packed(&[(id.0 as usize, prompt, max_new)], None);
+        let slot = slots.pop()?;
+        let cs_slot = slot.cs_slot;
+        self.last.insert(id.0, slot.next_tok);
+        self.slots.insert(id.0, slot);
+        Some(cs_slot)
+    }
+
+    fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
+        let mut positions = Vec::with_capacity(live.len());
+        let mut seqs = Vec::with_capacity(live.len());
+        for (i, id) in live.iter().enumerate() {
+            if let Some(slot) = self.slots.remove(&id.0) {
+                positions.push(i);
+                seqs.push(slot);
+            }
+        }
+        let mut rows = vec![Vec::new(); live.len()];
+        if seqs.is_empty() {
+            return rows;
+        }
+        for slot in seqs.iter() {
+            self.last.insert(slot.id as u32, slot.next_tok);
+        }
+        let logits = self.batch.step_logits(&mut seqs);
+        for ((&pos, slot), row) in positions.iter().zip(seqs).zip(logits) {
+            self.slots.insert(slot.id as u32, slot);
+            rows[pos] = row;
+        }
+        rows
+    }
+
+    /// Frees the seat's KV pages and CS slot exactly once; a second retire is a no-op.
+    fn retire(&mut self, id: SeatId) {
+        if let Some(mut slot) = self.slots.remove(&id.0) {
+            slot.free_pages(&mut self.batch.pool);
+            self.batch.free_cs(slot.cs_slot);
+        }
+        self.last.remove(&id.0);
+    }
 }
 
 /// Sampling parameters owned by the seat layer, one `Sampler` per seat.
