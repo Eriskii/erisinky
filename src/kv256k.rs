@@ -3661,8 +3661,26 @@ impl<'a> Kv256kPool<'a> {
             for ip in 0..LOOP_START { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             let prelude = cur;
             let prelude_blocks = blocks.clone();
+            let skip_p0 = self.eng.skip_pass0.get();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            let start_pass = if skip_p0 {
+                if self.eng.ws_p0_bridge_active() {
+                    let mut live = prelude_blocks.clone();
+                    live.push(prelude);
+                    let p0_b0 = va.alloc(&live);
+                    live.push(p0_b0);
+                    let p0_b1 = va.alloc(&live);
+                    self.eng.encode_p0_bridge(&e, t, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
+                    e.buf(&self.kv_comp, 0, 3);
+                    bank = (p0_b0, p0_b1);
+                } else {
+                    bank = (prelude, prelude);
+                }
+                1usize
+            } else {
+                0usize
+            };
+            for pass in start_pass..N_PASS {
                 if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
                 let msg = if pass > 0 { Some(bank) } else { None };
                 let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -4164,8 +4182,26 @@ impl<'a> Kv256kPool<'a> {
             }
             let prelude = cur;
             let prelude_blocks = blocks.clone();
+            let skip_p0 = self.eng.skip_pass0.get();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            let start_pass = if skip_p0 {
+                if self.eng.ws_p0_bridge_active() {
+                    let mut live = prelude_blocks.clone();
+                    live.push(prelude);
+                    let p0_b0 = va.alloc(&live);
+                    live.push(p0_b0);
+                    let p0_b1 = va.alloc(&live);
+                    self.eng.encode_p0_bridge(&e, t, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
+                    e.buf(&self.kv_comp, 0, 3);
+                    bank = (p0_b0, p0_b1);
+                } else {
+                    bank = (prelude, prelude);
+                }
+                1usize
+            } else {
+                0usize
+            };
+            for pass in start_pass..N_PASS {
                 if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
                 let msg = if pass > 0 { Some(bank) } else { None };
                 let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -4450,8 +4486,12 @@ impl<'a> Kv256kPool<'a> {
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
 
-        let run_ver_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
+        let run_ver_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], moe_ovr: Option<crate::engine::VerifyMoeOpt>| -> usize {
             let l = &self.eng.layers[ip];
+            if (self.eng.skip_visit_mask.get() & (1u64 << slot)) != 0 {
+                if ip % BLOCK == 0 { blks.push(cur_v); }
+                return cur_v;
+            }
             let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
             let es = E as u32;
 
@@ -4637,6 +4677,10 @@ impl<'a> Kv256kPool<'a> {
             enc_go(self.eng, e, skip, C_WOPOST, "k_postconv_stash_verify_hcs", &wop, (E / 64, 1, 1), 64);
             if block_start { blks.push(cur_v); }
 
+            if (self.eng.skip_moe_mask.get() & (1u64 << slot)) != 0 {
+                return mid;
+            }
+
             // 5. FFN input + fused router/top-k/route + 2-SG software-pipelined register-direct MoE + fused postconv/stash!
             let mut st: Vec<u32> = blks.iter().map(|&v| da.vec(v)).collect(); st.push(da.vec(mid));
             if let Some(lw) = ctl {
@@ -4657,12 +4701,13 @@ impl<'a> Kv256kPool<'a> {
                 dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
                 wscale: f32, pad2: u32, pad3: u32, pad4: u32,
             }
+            let moe_eff = moe_ovr.unwrap_or_else(|| self.eng.per_stage_moe.get().map_or(self.verify_moe, |arr| arr[crate::engine::stage_of_slot(slot)]));
             let ra = RouterTopkRouteArgs {
                 w_off: l.router, xh_off: da.fh, logits_off: da.rlog, bias_off: l.exp_bias,
                 sel_off: da.sel, t: t as u32, perm_off: da.perm, inv_off: da.inv,
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
                 gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
-                ctr: 12, pad0: self.verify_moe.pack(), pad1: 0,
+                ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
                 wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
@@ -4684,11 +4729,22 @@ impl<'a> Kv256kPool<'a> {
 
             if skip & (1 << C_DOWN) == 0 {
                 let dn_q4_ref = self.eng.dn_q4.borrow();
-                let use_q4_dn = dn_q4_ref.as_ref().is_some_and(|v| v.2);
-                let (w_off, exp_b, row_b, w_ty) = if let Some((ref q4_buf, ref offs, true)) = *dn_q4_ref {
-                    e.buf(q4_buf, 0, 0);
+                let use_q4_dn = dn_q4_ref.as_ref().is_some_and(|v| v.active && ((v.layer_mask & (1u32 << ip)) != 0));
+                let use_wht32 = dn_q4_ref.as_ref().is_some_and(|v| v.active && v.wht32 && ((v.layer_mask & (1u32 << ip)) != 0));
+                if use_wht32 {
+                    #[repr(C)] #[derive(Clone, Copy)]
+                    struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
+                    let wa = Wht32ActArgs { xh_off: da.acth, nrows: (t * TOPK) as u32, k: FF as u32, pad0: 0 };
+                    e.pso(&self.eng.gpu.pso("k_wht32_act"));
+                    e.bytes(&wa, 5);
+                    e.dispatch((FF / 32, t * TOPK, 1), 32);
+                    e.barrier();
+                }
+                let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
+                    let st = dn_q4_ref.as_ref().unwrap();
+                    e.buf(&st.buf, 0, 0);
                     let rb = ((FF / 32) * 18) as u32;
-                    (offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
+                    (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
                 } else {
                     (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
                 };
@@ -4722,25 +4778,106 @@ impl<'a> Kv256kPool<'a> {
 
         for ip in 0..LOOP_START {
             if ip == 5 { cap_tap(da.vec(cur), 0); } // visit 5
-            cur = run_ver_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = run_ver_layer(ip, ip, cur, &mut blocks, None, &mut va, &[], None);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = self.eng.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = self.eng.n_pass_override.get().clamp(1, N_PASS);
-        for pass in 0..n_pass {
+        let n_pass = if skip_p0 { N_PASS } else { self.eng.n_pass_override.get().clamp(1, N_PASS) };
+        let use_bridge = !skip_p0 && n_pass == 2 && self.eng.ws_bridge_active();
+        let loopcd = self.eng.loopcd.get();
+        let loopcd_ref_pass = if skip_p0 {
+            if loopcd.is_enabled() { Some(1) } else { None }
+        } else {
+            loopcd.active_ref_pass(n_pass)
+        };
+        let need_p0_ref = loopcd_ref_pass.or(if use_bridge { Some(0) } else { None });
+        let mut ref_bank: Option<(usize, usize)> = None;
+        let start_pass = if skip_p0 {
+            if self.eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.eng.encode_p0_bridge(e, t, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 { p.push(bank.0); p.push(bank.1); }
+                if let Some((rb0, rb1)) = ref_bank {
+                    if !p.contains(&rb0) { p.push(rb0); }
+                    if !p.contains(&rb1) { p.push(rb1); }
+                }
+                p
+            };
             for ip in LOOP_START..LOOP_END {
                 if pass == 1 && ip == 11 { cap_tap(da.vec(cur), 1); } // visit 23
-                if pass == n_pass - 1 && ip == 17 { cap_tap(da.vec(cur), 2); } // visit 41 (or last pass)
-                cur = run_ver_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(da.vec(cur), 2); } // visit 41 (or last pass)
+                let slot_pass = if n_pass == 2 && pass == 1 && self.eng.use_pass2_slot_for_2p.get() { 2 } else { pass };
+                cur = run_ver_layer(slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, None);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
+            if need_p0_ref == Some(pass) {
+                ref_bank = Some(bank);
+            }
+        }
+        let mut loopcd_logits_ready = false;
+        if let Some((rb0, rb1)) = ref_bank {
+            let final_b0 = blocks[prelude_blocks.len() + 1];
+            let final_b1 = cur;
+            if use_bridge {
+                self.eng.encode_replaceme_bridge_pair(e, t, da.vec(final_b0), da.vec(rb0), da.vec(final_b1), da.vec(rb1));
+                cap_tap(da.vec(final_b1), 2);
+            } else if loopcd.is_hidden() {
+                self.eng.encode_loopcd_hidden_pair(
+                    e, da.vec(final_b0), da.vec(rb0), da.vec(final_b1), da.vec(rb1), t * E, loopcd.omega,
+                );
+            } else if loopcd.is_logits() {
+                self.eng.ensure_loopcd_buf();
+                let mut ref_blocks = prelude_blocks.clone();
+                ref_blocks.push(prelude);
+                ref_blocks.push(rb0);
+                let mut ref_cur = rb1;
+                if loopcd.use_coda {
+                    let ref_pin = [prelude, final_b0, final_b1];
+                    let am_moe = self.eng.amateur_coda_moe.get();
+                    for ip in LOOP_END..N_PHYS {
+                        ref_cur = run_ver_layer(ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin, am_moe);
+                    }
+                }
+                let mut ref_st: Vec<u32> = ref_blocks.iter().map(|&v| da.vec(v)).collect();
+                ref_st.push(da.vec(ref_cur));
+                let mut jref = self.eng.mix_job_off(
+                    &ref_st, self.eng.output_res_query as i32, 1, &[da.ver_fout], &[self.eng.output_norm as i32], E as u32,
+                );
+                jref.hout[0] = da.ver_fout_h as i32;
+                jref.nof32 = 1;
+                enc_mix_b(self.eng, e, skip, C_OMIX, &[jref], t);
+                {
+                    let lc_ref = self.eng.loopcd_buf.borrow();
+                    let lc = lc_ref.as_ref().unwrap();
+                    e.buf(&lc.fout_ref, 0, 8);
+                    let n_u32 = t * E / 2;
+                    let bc = BufCopyArgs { a_off: da.ver_fout_h, ext_off: 0, n: n_u32 as u32, to_a: 0 };
+                    enc_go(self.eng, e, skip, C_OMIX, "k_buf_copy_f32", &bc, (n_u32.div_ceil(256), 1, 1), 256);
+                }
+                loopcd_logits_ready = true;
+            }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = run_ver_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = run_ver_layer(ip, ip, cur, &mut blocks, None, &mut va, &[], None);
         }
 
         // Final AttnRes output mix -> ver_fout (f32, tap 48) + ver_fout_h (half, lm_head)
@@ -4750,10 +4887,15 @@ impl<'a> Kv256kPool<'a> {
         jo.hout[0] = da.ver_fout_h as i32;
         jo.nof32 = 0;
         enc_mix_b(self.eng, e, skip, C_OMIX, &[jo], t);
+        if use_bridge {
+            self.eng.encode_replaceme_out_bridge(e, t, da.ver_fout, da.ver_fout_h, true);
+        }
         cap_tap(da.ver_fout, 3); // visit 48
 
         // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
-        if self.eng.output.ty == crate::gguf::T_Q6_K {
+        if loopcd_logits_ready && self.eng.output.ty == crate::gguf::T_Q6_K {
+            self.eng.encode_loopcd_ver_lmhead_and_topk(e, t, da.ver_fout_h, da.ver_topk_cand, da.ver_topk, loopcd);
+        } else if self.eng.output.ty == crate::gguf::T_Q6_K {
             let la = crate::engine::VerLmTopkArgs {
                 w_lo: self.eng.output.off as u32,
                 w_hi: (self.eng.output.off >> 32) as u32,
@@ -5286,7 +5428,7 @@ impl<'a> Kv256kPool<'a> {
         enc_go(self.eng, &e, skip, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
 
         let max_pos = sessions.iter().map(|s| s.pos).max().unwrap_or(0);
-        if b_len == 1 && Self::use_b1_mv() {
+        if b_len == 1 && (Self::use_b1_mv() || self.eng.loopcd.get().is_logits()) {
             self.encode_decode_step_b1_mv(&e, meta_idx, tok_out_idx, max_pos, skip, run_argmax);
             e.end();
             return Ok((cb, pinned_pids));
@@ -5493,15 +5635,60 @@ impl<'a> Kv256kPool<'a> {
         for ip in 0..LOOP_START { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = self.eng.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let n_pass = if skip_p0 { N_PASS } else { self.eng.n_pass_override.get().clamp(1, N_PASS) };
+        let want_logits = (skip & (1 << C_LMHEAD)) == 0;
+        let loopcd = self.eng.loopcd.get();
+        let loopcd_ref_pass = if want_logits && loopcd.is_hidden() {
+            if skip_p0 { Some(1) } else { loopcd.active_ref_pass(n_pass) }
+        } else {
+            None
+        };
+        let mut ref_bank: Option<(usize, usize)> = None;
+        let start_pass = if skip_p0 {
+            if self.eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.eng.encode_p0_bridge(&e, b_len, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
+                e.buf(&self.kv_comp, 0, 3);
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 { p.push(bank.0); p.push(bank.1); }
+                if let Some((rb0, rb1)) = ref_bank {
+                    if !p.contains(&rb0) { p.push(rb0); }
+                    if !p.contains(&rb1) { p.push(rb1); }
+                }
+                p
+            };
             for ip in LOOP_START..LOOP_END {
                 cur = run_dec_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
+            if loopcd_ref_pass == Some(pass) {
+                ref_bank = Some(bank);
+            }
+        }
+        if let Some((rb0, rb1)) = ref_bank {
+            let final_b0 = blocks[prelude_blocks.len() + 1];
+            let final_b1 = cur;
+            self.eng.encode_loopcd_hidden_pair(
+                &e, da.vec(final_b0), da.vec(rb0), da.vec(final_b1), da.vec(rb1), b_len * E, loopcd.omega,
+            );
         }
         for ip in LOOP_END..N_PHYS { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
@@ -5798,15 +5985,117 @@ impl<'a> Kv256kPool<'a> {
         for ip in 0..LOOP_START { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = self.eng.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let n_pass = if skip_p0 { N_PASS } else { self.eng.n_pass_override.get().clamp(1, N_PASS) };
+        let use_bridge = !skip_p0 && n_pass == 2 && self.eng.ws_bridge_active();
+        let want_logits = (skip & (1 << C_LMHEAD)) == 0;
+        let loopcd = self.eng.loopcd.get();
+        let loopcd_ref_pass = if want_logits {
+            if skip_p0 {
+                if loopcd.is_enabled() { Some(1) } else { None }
+            } else {
+                loopcd.active_ref_pass(n_pass)
+            }
+        } else {
+            None
+        };
+        let need_p0_ref = loopcd_ref_pass.or(if use_bridge { Some(0) } else { None });
+        let mut ref_bank: Option<(usize, usize)> = None;
+        let start_pass = if skip_p0 {
+            if self.eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.eng.encode_p0_bridge(e, 1, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
+                e.buf(&self.kv_comp, 0, 3);
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 { p.push(bank.0); p.push(bank.1); }
+                if let Some((rb0, rb1)) = ref_bank {
+                    if !p.contains(&rb0) { p.push(rb0); }
+                    if !p.contains(&rb1) { p.push(rb1); }
+                }
+                p
+            };
             for ip in LOOP_START..LOOP_END {
                 cur = run_layer_mv(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
+            if need_p0_ref == Some(pass) {
+                ref_bank = Some(bank);
+            }
+        }
+        let mut loopcd_logits_ready = false;
+        if let Some((rb0, rb1)) = ref_bank {
+            let final_b0 = blocks[prelude_blocks.len() + 1];
+            let final_b1 = cur;
+            if use_bridge {
+                self.eng.encode_replaceme_bridge_pair(e, 1, da.vec(final_b0), da.vec(rb0), da.vec(final_b1), da.vec(rb1));
+            } else if loopcd.is_hidden() {
+                self.eng.encode_loopcd_hidden_pair(
+                    e, da.vec(final_b0), da.vec(rb0), da.vec(final_b1), da.vec(rb1), E, loopcd.omega,
+                );
+            } else if loopcd.is_logits() {
+                self.eng.ensure_loopcd_buf();
+                let mut ref_blocks = prelude_blocks.clone();
+                ref_blocks.push(prelude);
+                ref_blocks.push(rb0);
+                let mut ref_cur = rb1;
+                if loopcd.use_coda {
+                    let coda_cs_args = CodaCsHcsArgs {
+                        seq_cs_off: ml.seq_cs,
+                        max_batch: self.cfg.max_active_batch as u32,
+                        restore: 0,
+                        pad0: 0,
+                    };
+                    {
+                        let lc_ref = self.eng.loopcd_buf.borrow();
+                        let lc = lc_ref.as_ref().unwrap();
+                        e.buf(&lc.coda_cs_hcs, 0, 8);
+                        enc_go(self.eng, e, skip, C_OMIX, "k_coda_cs_copy_hcs", &coda_cs_args, (NCH.div_ceil(256), N_PHYS - LOOP_END, 1), 256);
+                    }
+                    let ref_pin = [prelude, final_b0, final_b1];
+                    for ip in LOOP_END..N_PHYS {
+                        ref_cur = run_layer_mv(ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin);
+                    }
+                    {
+                        let lc_ref = self.eng.loopcd_buf.borrow();
+                        let lc = lc_ref.as_ref().unwrap();
+                        let mut restore_args = coda_cs_args;
+                        restore_args.restore = 1;
+                        e.buf(&lc.coda_cs_hcs, 0, 8);
+                        enc_go(self.eng, e, skip, C_OMIX, "k_coda_cs_copy_hcs", &restore_args, (NCH.div_ceil(256), N_PHYS - LOOP_END, 1), 256);
+                    }
+                }
+                let mut ref_st: Vec<u32> = ref_blocks.iter().map(|&v| da.vec(v)).collect();
+                ref_st.push(da.vec(ref_cur));
+                let jref = self.eng.mix_job_off(
+                    &ref_st, self.eng.output_res_query as i32, 1, &[da.b1_fout], &[self.eng.output_norm as i32], 0,
+                );
+                enc_mix_mv(self.eng, e, skip, C_OMIX, &[jref]);
+                {
+                    let lc_ref = self.eng.loopcd_buf.borrow();
+                    let lc = lc_ref.as_ref().unwrap();
+                    e.buf(&lc.fout_ref, 0, 8);
+                    let bc = BufCopyArgs { a_off: da.b1_fout, ext_off: 0, n: E as u32, to_a: 0 };
+                    enc_go(self.eng, e, skip, C_OMIX, "k_buf_copy_f32", &bc, (E.div_ceil(256), 1, 1), 256);
+                }
+                loopcd_logits_ready = true;
+            }
         }
         for ip in LOOP_END..N_PHYS { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
@@ -5816,7 +6105,14 @@ impl<'a> Kv256kPool<'a> {
             &st, self.eng.output_res_query as i32, 1, &[da.b1_fout], &[self.eng.output_norm as i32], 0,
         );
         enc_mix_mv(self.eng, e, skip, C_OMIX, &[jo]);
-        enc_mv(self.eng, e, skip, C_LMHEAD, &[Engine::seg(&self.eng.output, da.b1_fout, da.b1_logits)]);
+        if use_bridge {
+            self.eng.encode_replaceme_out_bridge(e, 1, da.b1_fout, 0, false);
+        }
+        if loopcd_logits_ready {
+            self.eng.encode_loopcd_b1_lmhead_and_apply(e, &self.act, da.b1_fout, da.b1_logits, loopcd);
+        } else {
+            enc_mv(self.eng, e, skip, C_LMHEAD, &[Engine::seg(&self.eng.output, da.b1_fout, da.b1_logits)]);
+        }
 
         if run_argmax {
             e.buf(&self.toks[tok_out_idx], 0, 6);
@@ -5846,7 +6142,7 @@ impl<'a> Kv256kPool<'a> {
     /// extract full-vocab un-softcapped logits via `k_lmhead_slice_sg4`, advance `sess.pos += 1`,
     /// and summarize any newly completed full page!
     pub fn step_single_logits(&mut self, sess: &mut Kv256kSession) -> Result<Vec<f32>, String> {
-        let use_mv = Self::use_b1_mv();
+        let use_mv = Self::use_b1_mv() || self.eng.loopcd.get().is_logits();
         assert!(use_mv || self.da.cap == 1, "step_single_logits requires arena cap == 1");
         let (cb, pinned) = self.encode_decode_step_impl(std::slice::from_mut(sess), 0, 0, 1, 0, false)?;
         cb.commit();

@@ -801,6 +801,36 @@ kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device ha
     dst[(ulong) tap2 * dim + lc] = h2;
 }
 
+// Save/restore the 6 coda slots (18..23) of FP16 CS_POOL for a single session (LoopCD-Logits read-only coda pass).
+// Grid: (ceil(CS_NCH/256), 6, 1), TG = 256.
+struct CodaCsHcsArgs { uint seq_cs_off, max_batch, restore, pad0; };
+kernel void k_coda_cs_copy_hcs(device half * POOL [[buffer(4)]], constant CodaCsHcsArgs & a [[buffer(5)]],
+                               device const uint * META [[buffer(7)]], device half * BAK [[buffer(8)]],
+                               uint3 tgp [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ch = tgp.x * 256u + tid;
+    if (ch >= CS_NCH) return;
+    const uint seq_cs = META[a.seq_cs_off];
+    const uint c_idx = tgp.y;
+    const uint slot = 18u + c_idx;
+    uint branch, lc, dim;
+    if (ch < NKV * HD) { branch = 0u; lc = ch; dim = NKV * HD; }
+    else if (ch < 2u * NKV * HD) { branch = 1u; lc = ch - NKV * HD; dim = NKV * HD; }
+    else if (ch < 2u * NKV * HD + E) { branch = 2u; lc = ch - 2u * NKV * HD; dim = E; }
+    else { branch = 3u; lc = ch - (2u * NKV * HD + E); dim = E; }
+    device half * p = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+    device half * b = BAK + ((ulong) c_idx * CS_NCH + ch) * 3ul;
+    if (a.restore == 0u) {
+        b[0] = p[0ul * dim + lc];
+        b[1] = p[1ul * dim + lc];
+        b[2] = p[2ul * dim + lc];
+    } else {
+        p[0ul * dim + lc] = b[0];
+        p[1ul * dim + lc] = b[1];
+        p[2ul * dim + lc] = b[2];
+    }
+}
+
 // Single-pass fused paged decode attention (exact mirror of k_attn_paged_b, using FP16 CS_POOL).
 kernel void k_attn_paged_b_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                device kv_t * KV [[buffer(3)]], device half * CS [[buffer(4)]],

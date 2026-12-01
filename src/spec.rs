@@ -206,8 +206,12 @@ impl TreeVerifyOutcome {
 ///
 /// - `AcceptPolicy::exact()` (default): 100% mathematically lossless Leviathan / Sequoia rejection sampling.
 /// - `alpha_mul > 1.0`: bounded-KL multiplier (`accept_prob = min(1, alpha_mul * q_d / p_d)` whenever `q_d > 0`).
+/// - `ears_lambda > 0.0`: uncertainty-scaled stochastic EARS (`alpha_eff = alpha_mul + ears_lambda * (1 - q_max)`).
+///   Smoothly boosts acceptance when target is uncertain without ever hard-locking like deterministic `min_p`.
 /// - `typical_eps > 0.0`: Medusa/EAGLE-2 typical acceptance (`q_d >= min(eps, delta * exp(-H(q)))`).
 /// - `min_p_ratio > 0.0`: relative target-peak margin (`q_d >= min_p_ratio * q_max`).
+/// - `sam_anti_loop`: when `true`, any drafted position continuing a `>= 3`-token verbatim repeat in `dynamic_sam`
+///   forces exact acceptance (`alpha_eff = 1.0`, no `typical`/`min_p` bypass), making absorbing loop lock-in impossible!
 ///
 /// All relaxed modes ALWAYS reject tokens outside the target's filtered `(top_k, top_p)` support (`q_d <= 0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,6 +220,8 @@ pub struct AcceptPolicy {
     pub typical_eps: f32,
     pub typical_delta: f32,
     pub min_p_ratio: f32,
+    pub ears_lambda: f32,
+    pub sam_anti_loop: bool,
 }
 
 impl Default for AcceptPolicy {
@@ -226,24 +232,37 @@ impl Default for AcceptPolicy {
 
 impl AcceptPolicy {
     pub const fn exact() -> Self {
-        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0 }
+        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0, ears_lambda: 0.0, sam_anti_loop: false }
     }
 
     pub const fn bounded_kl(alpha_mul: f32) -> Self {
-        Self { alpha_mul, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0 }
+        Self { alpha_mul, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0, ears_lambda: 0.0, sam_anti_loop: true }
+    }
+
+    pub const fn ears(lambda: f32) -> Self {
+        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0, ears_lambda: lambda, sam_anti_loop: true }
+    }
+
+    pub const fn ears_with_alpha(alpha_mul: f32, lambda: f32) -> Self {
+        Self { alpha_mul, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: 0.0, ears_lambda: lambda, sam_anti_loop: true }
     }
 
     pub const fn typical(eps: f32, delta: f32) -> Self {
-        Self { alpha_mul: 1.0, typical_eps: eps, typical_delta: delta, min_p_ratio: 0.0 }
+        Self { alpha_mul: 1.0, typical_eps: eps, typical_delta: delta, min_p_ratio: 0.0, ears_lambda: 0.0, sam_anti_loop: true }
     }
 
     pub const fn min_p(ratio: f32) -> Self {
-        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: ratio }
+        Self { alpha_mul: 1.0, typical_eps: 0.0, typical_delta: 0.0, min_p_ratio: ratio, ears_lambda: 0.0, sam_anti_loop: true }
+    }
+
+    pub const fn with_sam_anti_loop(mut self, on: bool) -> Self {
+        self.sam_anti_loop = on;
+        self
     }
 
     #[inline]
     pub fn is_exact(&self) -> bool {
-        self.alpha_mul <= 1.0 && self.typical_eps <= 0.0 && self.min_p_ratio <= 0.0
+        self.alpha_mul <= 1.0 && self.ears_lambda <= 0.0 && self.typical_eps <= 0.0 && self.min_p_ratio <= 0.0
     }
 }
 
@@ -260,7 +279,12 @@ fn should_accept_relaxed(
         let _ = next_u01(rng_state);
         return false;
     }
-    let mul = policy.alpha_mul.max(1.0);
+    let q_max = if policy.ears_lambda > 0.0 || policy.min_p_ratio > 0.0 {
+        q.iter().map(|&(_, qx)| qx).fold(0.0f32, f32::max)
+    } else {
+        0.0f32
+    };
+    let mul = policy.alpha_mul.max(1.0) + policy.ears_lambda.max(0.0) * (1.0 - q_max).clamp(0.0, 1.0);
     let accept_prob = if p_d <= 0.0 {
         1.0f32
     } else {
@@ -282,11 +306,8 @@ fn should_accept_relaxed(
             return true;
         }
     }
-    if policy.min_p_ratio > 0.0 {
-        let q_max = q.iter().map(|&(_, qx)| qx).fold(0.0f32, f32::max);
-        if q_d >= policy.min_p_ratio * q_max {
-            return true;
-        }
+    if policy.min_p_ratio > 0.0 && q_d >= policy.min_p_ratio * q_max {
+        return true;
     }
     false
 }
@@ -408,7 +429,9 @@ pub fn verify_tree_topk_with_policy(
                 None => 1.0f32,
             };
 
-            let accepted = if policy.is_exact() {
+            // Deterministic drafters (e.g. SAM suffix-match repeats, `p_base.is_none()`) MUST always use exact
+            // acceptance so relaxed policies (`min_p`/`typical`) never lock repeated phrases into a 100% loop!
+            let accepted = if policy.is_exact() || p_base.is_none() {
                 let accept_prob = if p_d <= 0.0 {
                     0.0f32
                 } else {
@@ -569,6 +592,25 @@ pub fn verify_draft_topk_with_policy(
     policy: AcceptPolicy,
     rng_state: &mut u64,
 ) -> VerifyOutcome {
+    verify_draft_topk_with_policy_masked(
+        target_top64, draft, temp, top_p, top_k, softcap_val, policy, 0, rng_state,
+    )
+}
+
+/// Linear-chain verification with per-position `sam_repeat_mask`: when `policy.sam_anti_loop` is enabled
+/// and bit `i` is set, position `i` forces 100% exact rejection sampling (`alpha=1.0`, no `min_p`/`typical` bypass).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_draft_topk_with_policy_masked(
+    target_top64: &[TopKLogits],
+    draft: &DraftProposal,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    softcap_val: f32,
+    policy: AcceptPolicy,
+    sam_repeat_mask: u32,
+    rng_state: &mut u64,
+) -> VerifyOutcome {
     let k = draft.tokens.len();
     assert_eq!(target_top64.len(), k + 1, "expected K+1 target logit rows");
 
@@ -601,7 +643,13 @@ pub fn verify_draft_topk_with_policy(
             None => 1.0f32, // deterministic drafter (e.g., SAM lookup): p(d_tok) = 1
         };
 
-        let accepted = if policy.is_exact() {
+        // Deterministic drafters (e.g. SAM suffix-match repeats, `p_dist.is_none()`) AND any drafted token continuing
+        // a >= 3-token verbatim repeat (`sam_anti_loop` gate) MUST always use exact acceptance so relaxed policies
+        // (`ears`/`min_p`/`typical`) can never lock repeated phrases into a 100% absorbing loop!
+        let force_exact = policy.is_exact()
+            || p_dist.is_none()
+            || (policy.sam_anti_loop && i < 32 && ((sam_repeat_mask >> i) & 1 != 0));
+        let accepted = if force_exact {
             let accept_prob = if p_d <= 0.0 {
                 if q_d > 0.0 { 1.0 } else { 0.0 }
             } else {
@@ -802,6 +850,40 @@ impl TokenSam {
         }
     }
 
+    /// Zero-allocation lookahead: returns a bitmask where bit `i` is set iff `draft_toks[i]` extends a
+    /// `>= min_len`-token verbatim suffix match already present earlier in this automaton.
+    pub fn repeat_mask_for_draft(&self, draft_toks: &[u32], min_len: usize) -> u32 {
+        if self.tokens.is_empty() || draft_toks.is_empty() {
+            return 0;
+        }
+        let mut st = self.cur_state;
+        let mut ml = self.cur_match_len;
+        let mut mask = 0u32;
+        for (i, &tok) in draft_toks.iter().take(32).enumerate() {
+            while st != 0 && !self.states[st].next.contains_key(&tok) {
+                let link = self.states[st].link;
+                if link < 0 {
+                    st = 0;
+                    ml = 0;
+                    break;
+                }
+                st = link as usize;
+                ml = self.states[st].len;
+            }
+            if let Some(&nxt) = self.states[st].next.get(&tok) {
+                if ml >= min_len {
+                    mask |= 1u32 << i;
+                }
+                st = nxt;
+                ml += 1;
+            } else {
+                st = 0;
+                ml = 0;
+            }
+        }
+        mask
+    }
+
     /// Query up to `max_k` continuation tokens after the current matched suffix.
     /// Returns `(match_len, continuation_tokens)` if `match_len >= min_match`.
     pub fn propose(&self, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
@@ -873,6 +955,11 @@ impl DualSamDrafter {
         self.static_sam.step_cursor(tok);
         self.dynamic_sam.step_cursor(tok);
         self.dynamic_sam.push_corpus_token(tok);
+    }
+
+    /// Anti-loop repeat bitmask over `draft_toks` using `dynamic_sam` (`min_len = 3` generated-token repeats).
+    pub fn repeat_mask_for_draft(&self, draft_toks: &[u32]) -> u32 {
+        self.dynamic_sam.repeat_mask_for_draft(draft_toks, 3)
     }
 
     /// Query the best draft proposal (prefers longest match, breaking ties in favor of dynamic SAM).
@@ -1091,5 +1178,64 @@ mod tests {
         }
         assert!(acc_ex > 900 && acc_ex < 1100, "exact should be ~50%, got {acc_ex}");
         assert_eq!(acc_rl, 2000, "alpha=2.0 with q/p=0.5 should accept 100%");
+
+        // Deterministic SAM proposal (`dists: None`, token 1 has q=0.30) must stay at exact ~30% even under min_p=0.10!
+        let sam_prop = DraftProposal { tokens: vec![1], dists: None };
+        let mut rng_sam = 456u64;
+        let mut acc_sam = 0usize;
+        for _ in 0..2000 {
+            if verify_draft_topk_with_policy(&[tk.clone(), tk.clone()], &sam_prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::min_p(0.10), &mut rng_sam).n_acc == 2 {
+                acc_sam += 1;
+            }
+        }
+        assert!(acc_sam > 500 && acc_sam < 700, "deterministic SAM must use exact q=0.30 (~600/2000), got {acc_sam}");
+    }
+
+    #[test]
+    fn test_ears_and_sam_anti_loop_gate() {
+        let mut sam = DualSamDrafter::new(6, 5);
+        // Generate text: [10, 20, 30, 40, 50, 10, 20, 30]
+        for &tok in &[10u32, 20, 30, 40, 50, 10, 20, 30] {
+            sam.observe_committed(tok);
+        }
+        // Drafting [40, 50, 999]: pos 0 (40) & pos 1 (50) extend the >=3-tok repeat [10,20,30]; pos 2 (999) is novel!
+        let mask = sam.repeat_mask_for_draft(&[40, 50, 999]);
+        assert_eq!(mask, 0b011, "expected bits 0 and 1 flagged as repeats, got {mask:#b}");
+        assert_eq!(sam.repeat_mask_for_draft(&[777, 888, 999]), 0, "novel tokens must not be flagged");
+
+        // Target q = [0.40, 0.30, 0.20, 0.10] (q_max = 0.40 -> 1 - q_max = 0.60).
+        // Draft puts p(1) = 0.90, q(1) = 0.30 -> exact ratio = 1/3 (~33%).
+        // Under EARS(lambda=2.0): mul = 1 + 2.0*0.6 = 2.2 -> accept_prob = 2.2/3 = 73.3%.
+        // Under min_p(0.10): without SAM gate accepts 100%, WITH SAM gate (mask=1) drops back to exact 33%!
+        let mut tk = TopKLogits::default();
+        tk.k = 4;
+        for (i, &q) in [0.40f32, 0.30, 0.20, 0.10].iter().enumerate() {
+            tk.ids[i] = i as u32;
+            tk.vals[i] = q.ln();
+        }
+        let prop = DraftProposal {
+            tokens: vec![1],
+            dists: Some(vec![vec![(1, 0.90), (0, 0.10)]]),
+        };
+        let mut rng_ears = 111u64;
+        let mut rng_gated = 111u64;
+        let mut rng_minp_gated = 111u64;
+        let mut acc_ears = 0usize;
+        let mut acc_gated = 0usize;
+        let mut acc_minp_gated = 0usize;
+        for _ in 0..3000 {
+            if verify_draft_topk_with_policy_masked(&[tk.clone(), tk.clone()], &prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::ears(2.0), 0, &mut rng_ears).n_acc == 2 {
+                acc_ears += 1;
+            }
+            if verify_draft_topk_with_policy_masked(&[tk.clone(), tk.clone()], &prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::ears(2.0), 1, &mut rng_gated).n_acc == 2 {
+                acc_gated += 1;
+            }
+            if verify_draft_topk_with_policy_masked(&[tk.clone(), tk.clone()], &prop, 1.0, 1.0, 64, 0.0, AcceptPolicy::min_p(0.10), 1, &mut rng_minp_gated).n_acc == 2 {
+                acc_minp_gated += 1;
+            }
+        }
+        assert!(acc_ears > 2050 && acc_ears < 2350, "EARS(2.0) unmasked should be ~73.3% (~2200/3000), got {acc_ears}");
+        assert!(acc_gated > 900 && acc_gated < 1100, "EARS(2.0) SAM-gated must drop to exact 33.3% (~1000/3000), got {acc_gated}");
+        assert!(acc_minp_gated > 900 && acc_minp_gated < 1100, "min_p(0.10) SAM-gated must drop to exact 33.3% (~1000/3000), got {acc_minp_gated}");
     }
 }

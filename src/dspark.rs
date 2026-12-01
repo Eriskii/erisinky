@@ -14,7 +14,7 @@ use crate::engine::{Engine, E, HD, NH, NKV};
 use crate::kv256k::{Kv256kPool, Kv256kSession};
 use crate::metal::{Buf, Enc, Pso};
 use crate::spec::{
-    filtered_target_dist, next_u01, pack_node_path, verify_draft_topk_with_policy,
+    filtered_target_dist, next_u01, pack_node_path, verify_draft_topk_with_policy_masked,
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
@@ -386,11 +386,15 @@ pub struct DSpark {
     pub fold_q8: bool,
     /// Lossless stochastic draft temperature multiplier (`1.0` = target temp; `< 1.0` sharpens draft distribution).
     pub draft_temp_scale: f32,
+    /// Optional per-draft-step lossless temperature multipliers (`[1.0; 7]` default; Tier 3B LoopCD calibration).
+    pub step_temp: [f32; DS_MAX_SPEC],
     /// Optional lossless draft nucleus override (`0.0` = match target `top_p`).
     pub draft_top_p: f32,
     /// Acceptance policy for stochastic verification (`AcceptPolicy::exact()` by default = 100% lossless).
     pub accept_policy: AcceptPolicy,
     pub fuse_alpha: [[f32; 4]; 4],
+    orig_fuse_alpha: [[f32; 4]; 4],
+    orig_fold_bias: Option<Vec<f32>>,
     mask_embed: Buf,
     final_norm: Buf,
     layers: Vec<DsLayerWeights>,
@@ -445,8 +449,9 @@ pub struct DSpark {
 impl DSpark {
     /// Load `dspark-intuit-mtp.safetensors`, compile `dspark.metal`, quantize linear layers (if `use_q8`),
     /// and GPU-fold `lm_head @ hidden_out` in `~80 ms`!
+    /// Defaults to `fold_q8 = true` (+25 MiB VRAM, eliminates Markov-head Q4_32 drift for higher lossless `E[L]`).
     pub fn load(eng: &Engine, path: &str, max_ctx: usize, use_q8: bool) -> Result<Self, String> {
-        Self::load_with_opts(eng, path, max_ctx, use_q8, false)
+        Self::load_with_opts(eng, path, max_ctx, use_q8, true)
     }
 
     /// Extended loader allowing `fold_q8 = true` (keeps folded Markov projection at Q8_32 while backbone uses Q4_32).
@@ -738,9 +743,9 @@ impl DSpark {
         );
 
         Ok(Self {
-            psos, use_q8, use_q4, fold_q8: !use_fold_q4, draft_temp_scale: 1.0, draft_top_p: 0.0,
+            psos, use_q8, use_q4, fold_q8: !use_fold_q4, draft_temp_scale: 1.0, step_temp: [1.0; DS_MAX_SPEC], draft_top_p: 0.0,
             accept_policy: AcceptPolicy::exact(),
-            fuse_alpha, mask_embed, final_norm, layers,
+            fuse_alpha, orig_fuse_alpha: fuse_alpha, orig_fold_bias: None, mask_embed, final_norm, layers,
             markov_dflare_norm, markov_w1, rnn_proj_w, rnn_step_w, rnn_proj_b,
             fold_qs, fold_sc, fold_bias, lm_q4, shortlist: None,
             act_h, res_f, attn_part, base_logits, ctx_rnn, m_state, m_state_bank, m_latent,
@@ -834,6 +839,79 @@ impl DSpark {
     #[inline]
     pub fn eff_draft_temp(&self, target_temp: f32) -> f32 {
         if target_temp <= 0.0 { 0.0 } else { (target_temp * self.draft_temp_scale).max(1e-4) }
+    }
+
+    #[inline]
+    pub fn eff_draft_temp_step(&self, target_temp: f32, step: usize) -> f32 {
+        if target_temp <= 0.0 {
+            0.0
+        } else {
+            let st = self.step_temp[step.min(DS_MAX_SPEC - 1)].clamp(0.1, 4.0);
+            (target_temp * self.draft_temp_scale * st).max(1e-4)
+        }
+    }
+
+    /// Apply Tier 3B LoopCD weight-space calibration to `DSpark` (`fuse_alpha`, `step_temp`, and
+    /// `fold_bias += lm_head @ delta_h_bias` in ~1 ms, `0.00 ms` runtime overhead!).
+    pub fn apply_loopcd_calib(&mut self, eng: &Engine, calib: &crate::ws_edit::DsLoopCdCalib) {
+        let nv = eng.n_vocab;
+        if self.orig_fold_bias.is_none() {
+            let ptr = self.fold_bias.contents().as_ptr() as *const f32;
+            self.orig_fold_bias = Some(unsafe { std::slice::from_raw_parts(ptr, nv).to_vec() });
+        }
+        self.fuse_alpha = calib.fuse_alpha;
+        self.step_temp = calib.step_temp;
+        if let Some(ref base_b) = self.orig_fold_bias {
+            let dst = self.fold_bias.contents().as_ptr() as *mut f32;
+            unsafe { std::ptr::copy_nonoverlapping(base_b.as_ptr(), dst, nv); }
+        }
+        if calib.delta_h_bias.len() == E {
+            let mut h16 = vec![0u16; E];
+            for i in 0..E {
+                h16[i] = f32_to_f16(calib.delta_h_bias[i]);
+            }
+            let x_buf = eng.gpu.buffer_with(unsafe {
+                std::slice::from_raw_parts(h16.as_ptr() as *const u8, h16.len() * 2)
+            });
+            let delta_buf = eng.gpu.buffer(nv * 4);
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            let lb = DsBaseLogitsArgs {
+                w_lo: eng.output.off as u32,
+                w_hi: (eng.output.off >> 32) as u32,
+                row_bytes: eng.output.row_bytes,
+                n_vocab: nv as u32,
+                k: eng.output.k,
+                t: 1,
+                x_off: 0,
+                out_f32: 1,
+            };
+            e.pso(&self.psos["k_ds_base_logits_q6k"]);
+            e.buf(&eng.w, 0, 0);
+            e.buf(&x_buf, 0, 1);
+            e.buf(&delta_buf, 0, 2);
+            e.bytes(&lb, 5);
+            e.dispatch((nv.div_ceil(4), 1, 1), 128);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            unsafe {
+                let d_ptr = delta_buf.contents().as_ptr() as *const f32;
+                let dst = self.fold_bias.contents().as_ptr() as *mut f32;
+                for i in 0..nv {
+                    *dst.add(i) += *d_ptr.add(i);
+                }
+            }
+        }
+    }
+
+    pub fn restore_loopcd_calib(&mut self) {
+        self.fuse_alpha = self.orig_fuse_alpha;
+        self.step_temp = [1.0; DS_MAX_SPEC];
+        if let Some(ref base_b) = self.orig_fold_bias {
+            let dst = self.fold_bias.contents().as_ptr() as *mut f32;
+            unsafe { std::ptr::copy_nonoverlapping(base_b.as_ptr(), dst, base_b.len()); }
+        }
     }
 
     #[inline]
@@ -1313,7 +1391,6 @@ impl DSpark {
         let n_spec = n_spec.clamp(1, DS_MAX_SPEC);
         let nv = eng.n_vocab;
         let greedy = temp <= 0.0;
-        let d_temp = self.eff_draft_temp(temp);
         let d_top_p = self.eff_draft_top_p(top_p);
         let fold_q4 = self.fold_is_q4();
 
@@ -1393,7 +1470,7 @@ impl DSpark {
                 let u_draw = next_u01(rng);
                 let sa = DsTopkSampleArgs {
                     n_vocab: nv as u32, nparts: 128, top_k: eff_k as u32, step: step as u32,
-                    temp: d_temp, top_p: d_top_p, u_draw, softcap: eng.softcap,
+                    temp: self.eff_draft_temp_step(temp, step), top_p: d_top_p, u_draw, softcap: eng.softcap,
                 };
                 e.pso(&self.psos["k_ds_topk_merge_sample"]);
                 e.buf(&self.amax_v, 0, 1);
@@ -1544,7 +1621,6 @@ impl DSpark {
         if temp <= 0.0 {
             return DraftProposal { tokens: toks, dists: None };
         }
-        let d_temp = self.eff_draft_temp(temp);
         let d_top_p = self.eff_draft_top_p(top_p);
         let eff_k = top_k.clamp(1, 64);
         let mut dists = Vec::with_capacity(n_spec);
@@ -1560,7 +1636,7 @@ impl DSpark {
                     tk.ids[j] = *pi.add(base + j);
                 }
                 // GPU k_ds_topk_merge_sample already applied softcap(eng.softcap), so pass cap = 0.0 here!
-                dists.push(filtered_target_dist(&tk, d_temp, d_top_p, eff_k, 0.0));
+                dists.push(filtered_target_dist(&tk, self.eff_draft_temp_step(temp, step), d_top_p, eff_k, 0.0));
             }
         }
         DraftProposal { tokens: toks, dists: Some(dists) }
@@ -1924,7 +2000,8 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 
     while out.len() < max_new_toks {
         let k_act = cur_prop.tokens.len();
-        let outcome = verify_draft_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
+        let rep_mask = sam.as_deref().map_or(0u32, |s| s.repeat_mask_for_draft(&cur_prop.tokens));
+        let outcome = verify_draft_topk_with_policy_masked(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rep_mask, rng);
         let n_commit_full = outcome.n_acc;
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
@@ -2073,7 +2150,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                     stats.verify_ms += (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
                     let mut tk = eng.read_ver_topk0();
                     tk.k = eff_k;
-                    let dist = filtered_target_dist(&tk, temp, top_p, eff_k, eng.softcap);
+                    let dist = filtered_target_dist(&tk, temp, top_p, eff_k, eng.effective_decode_softcap());
                     let next_tok = sample_dist(&dist, rng);
                     k0_len += 1;
                     p0 += 1;
@@ -2237,7 +2314,8 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
         let p0 = sess.pos;
         let k_act = cur_prop.tokens.len();
 
-        let outcome = verify_draft_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
+        let rep_mask = sam.as_deref().map_or(0u32, |s| s.repeat_mask_for_draft(&cur_prop.tokens));
+        let outcome = verify_draft_topk_with_policy_masked(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rep_mask, rng);
         let n_commit_full = outcome.n_acc;
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
@@ -2411,7 +2489,7 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
     while out.len() < max_new_toks {
         let p0 = sess.pos;
         let cur_depth = cur_prop.tree.max_depth;
-        let outcome = verify_tree_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.softcap, dspark.accept_policy, rng);
+        let outcome = verify_tree_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rng);
 
         let mut emit_count = 0usize;
         let mut last_emitted = outcome.next_token;

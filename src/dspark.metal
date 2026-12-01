@@ -1227,6 +1227,36 @@ kernel void k_ds_topk_merge_sample(device const float * CAND_V [[buffer(1)]],
 //     Packing per 32-weight block: 16 bytes (4 x uint32), each uint32 holds 8 weights:
 //       lo nibbles = weights 0..3 (+8 bias), hi nibbles = weights 4..7 (+8 bias), 1 half scale per 32 weights!
 // ============================================================================================================
+// 12-step MSE-optimal Q4_32 quantization across full signed [-8, +7] + closed-form L2 scale refit (1 simdgroup/block).
+static inline uint ds_quant_q4_mse(float v, thread float & out_sc) {
+    const float amax = simd_max(fabs(v));
+    if (amax <= 1e-20f) {
+        out_sc = 0.0f;
+        return 8u;
+    }
+    const float d_base = amax / 7.5f;
+    float best_err = INFINITY;
+    float best_d = amax / 7.0f;
+    int best_q = clamp(int(rint(v / best_d)), -8, 7);
+    for (int s = 0; s < 12; s++) {
+        const float dc = d_base * (0.74f + 0.03f * float(s));
+        const int qi = clamp(int(rint(v / dc)), -8, 7);
+        const float qf = float(qi);
+        const float num = simd_sum(v * qf);
+        const float den = simd_sum(qf * qf);
+        const float d_opt = (den > 1e-20f) ? max(num / den, 0.0f) : dc;
+        const float diff = v - d_opt * qf;
+        const float err = simd_sum(diff * diff);
+        if (err < best_err) {
+            best_err = err;
+            best_d = d_opt;
+            best_q = qi;
+        }
+    }
+    out_sc = best_d;
+    return (uint) (best_q + 8);
+}
+
 kernel void k_ds_quant_bf16_q4(device const ushort * SRC [[buffer(0)]],
                                device uchar * DST_QS [[buffer(1)]],
                                device half * DST_SC [[buffer(2)]],
@@ -1237,10 +1267,8 @@ kernel void k_ds_quant_bf16_q4(device const ushort * SRC [[buffer(0)]],
     if (row >= a.rows) return;
     const ulong off = (ulong) row * a.K + (ulong) blk * 32ul + lane;
     const float v = ds_bf16f(SRC[off]);
-    const float amax = simd_max(fabs(v));
-    const float sc = (amax > 0.0f) ? (amax / 7.0f) : 0.0f;
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const uint q = (uint) (clamp(int(rint(v * inv)), -7, 7) + 8);
+    float sc = 0.0f;
+    const uint q = ds_quant_q4_mse(v, sc);
     const uint q_hi = simd_shuffle_xor(q, 4);
     if ((lane & 4u) == 0u) {
         const uint g = lane >> 3, sub = lane & 3u;
@@ -1257,10 +1285,8 @@ kernel void k_ds_quant_fold_blk32_q4(device const float * SRC_T [[buffer(0)]],
                                      ushort lane [[thread_index_in_simdgroup]]) {
     if (row >= a.n_vocab) return;
     const float v = SRC_T[(ulong) lane * a.n_vocab + row];
-    const float amax = simd_max(fabs(v));
-    const float sc = (amax > 0.0f) ? (amax / 7.0f) : 0.0f;
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const uint q = (uint) (clamp(int(rint(v * inv)), -7, 7) + 8);
+    float sc = 0.0f;
+    const uint q = ds_quant_q4_mse(v, sc);
     const uint q_hi = simd_shuffle_xor(q, 4);
     if ((lane & 4u) == 0u) {
         const uint g = lane >> 3, sub = lane & 3u;
@@ -1269,7 +1295,7 @@ kernel void k_ds_quant_fold_blk32_q4(device const float * SRC_T [[buffer(0)]],
     if (lane == 0) FOLD_SC[(ulong) row * (DS_RANK / 32u) + a.blk] = half(sc);
 }
 
-// Quantize target Q6_K lm_head [n_vocab, K] -> draft-only Q4_32 [n_vocab, K/2] + [n_vocab, K/32] (~4 ms at load!)
+// Quantize target Q6_K lm_head [n_vocab, K] -> draft-only Q4_32 [n_vocab, K/2] + [n_vocab, K/32] (~8 ms at load!)
 // 100% lossless via target verification; cuts DSpark base_logits DRAM traffic from 381 MB -> 249 MB (-1.9 ms/step incl. SLC!).
 // Grid: (K / 32, n_vocab, 1), TG = 32.
 kernel void k_ds_quant_q6k_q4(device const uchar * W [[buffer(0)]],
@@ -1291,10 +1317,8 @@ kernel void k_ds_quant_q6k_q4(device const uchar * W [[buffer(0)]],
     const int q6 = int(((ql >> sh4) & 0xFu) | (((qh >> sh2) & 3u) << 4)) - 32;
     const float v = float(b->d) * float(b->scales[sc_idx]) * float(q6);
 
-    const float amax = simd_max(fabs(v));
-    const float sc = (amax > 0.0f) ? (amax / 7.0f) : 0.0f;
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const uint q = (uint) (clamp(int(rint(v * inv)), -7, 7) + 8);
+    float sc = 0.0f;
+    const uint q = ds_quant_q4_mse(v, sc);
     const uint q_hi = simd_shuffle_xor(q, 4);
     if ((lane & 4u) == 0u) {
         const uint g4 = lane >> 3, sub = lane & 3u;

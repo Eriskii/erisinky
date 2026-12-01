@@ -1,6 +1,6 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{dspark, kv256k, kv_probe, kv_share, metal, offload, persona, spec, webui};
+use inkling::{dspark, kv256k, kv_probe, kv_share, loopcd, mechinterp, metal, offload, persona, spec, webui, ws_calib, ws_edit};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -32,6 +32,7 @@ commands:
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
   bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
+  check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
@@ -43,6 +44,7 @@ options:
   --dspark-bf16     keep DSpark draft linear weights in BF16 instead of Q8_32
   --turbo MODE      opt-in Turbo speculative preset (implies --spec): safe | balanced | fast | max
   --spec-relax F    bounded-KL acceptance multiplier alpha >= 1.0 (default 1.0 = lossless)
+  --spec-ears F     SAM-gated uncertainty-scaled stochastic EARS lambda (e.g. 2.0, default off)
   --spec-typical E,D  typical acceptance (eps,delta), e.g. 0.03,0.15 (default off = lossless)
   --spec-min-p F    min-p relative acceptance threshold, e.g. 0.10 (default off = lossless)
   --draft-temp F    draft temperature scale <= 1.0, e.g. 0.15 or 0.50 (default 1.0 = lossless)
@@ -50,7 +52,17 @@ options:
   --moe-budget B    verify-time SpecMoE batch-shared unique expert budget, e.g. 10 (default 0 = off)
   --moe-pin-k P     pinned top-P experts per token for --moe-budget / --moe-mass (default 2)
   --moe-mass PCT    dynamic cumulative routing mass % threshold, e.g. 85 (default 0 = off)
-  --dn-q4           on-load GPU repack moe_down (Q8_0/Q5_0 -> Q4_0, ~140ms, saves 2.37 GiB)
+  --moe-renorm-k2 N decoupled MoE renorm reference Top-k2 (8..16, Chen & Yao 2026)
+  --moe-renorm-damp PCT  decoupled MoE renorm blend % (0=local, 100=pure Top-k2 ref)
+  --dn-q4           on-load GPU repack moe_down (Q8_0/Q5_0 -> MSE Q4_0, ~180ms, saves 2.37 GiB)
+  --dn-q4-wht       enable QuaRot block-32 Walsh-Hadamard rotation on moe_down Q4_0 + online act WHT32
+  --ws-patch FILE   opt-in LoopCD-calibrated weight-space .ipatch sidecar (default off = lossless)
+  --n-pass N        override recurrent loop passes 1..3 (default 3; use 2 with ws_2pass_loopcd.ipatch)
+  --loop-cd MODE    opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
+  --loop-cd-omega F LoopCD contrast strength omega / omega_max (default 0.5)
+  --loop-cd-alpha F LoopCD Adaptive Plausibility Constraint threshold alpha in [0,1) (default 0.0; 0.1 = APC)
+  --loop-cd-pass N  LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
+  --loop-cd-no-coda skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
   -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
   --port N          HTTP port for WebUI (serve, default 8765)
   --ticks N         max ticks for multistream CLI (default 96)
@@ -87,9 +99,11 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, spec_k: usize, dspark_bf16: bool,
-    turbo: String, spec_relax: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
+    turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
-    moe_mass: Option<u8>, dn_q4: bool,
+    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
+    ws_patch: String, n_pass: usize,
+    loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -108,9 +122,11 @@ fn parse() -> (String, Opts) {
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        dspark: DEFAULT_DSPARK.into(), dspark_on: false, spec_k: 0, dspark_bf16: false,
-                       turbo: String::new(), spec_relax: None, spec_typical: None, spec_min_p: None,
+                       turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
-                       moe_mass: None, dn_q4: false };
+                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
+                       ws_patch: String::new(), n_pass: engine::N_PASS,
+                       loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -130,6 +146,7 @@ fn parse() -> (String, Opts) {
             "--dspark-bf16" => o.dspark_bf16 = true,
             "--turbo" => { o.turbo = v(); o.dspark_on = true; }
             "--spec-relax" => o.spec_relax = Some(v().parse().expect("spec-relax")),
+            "--spec-ears" => o.spec_ears = Some(v().parse().expect("spec-ears")),
             "--spec-typical" => {
                 let s = v();
                 let (e, d) = s.split_once(',').expect("--spec-typical expects EPS,DELTA (e.g. 0.03,0.15)");
@@ -141,7 +158,17 @@ fn parse() -> (String, Opts) {
             "--moe-budget" => o.moe_budget = Some(v().parse().expect("moe-budget")),
             "--moe-pin-k" => o.moe_pin_k = Some(v().parse().expect("moe-pin-k")),
             "--moe-mass" => o.moe_mass = Some(v().parse().expect("moe-mass")),
+            "--moe-renorm-k2" => o.moe_renorm_k2 = Some(v().parse().expect("moe-renorm-k2")),
+            "--moe-renorm-damp" => o.moe_renorm_damp = Some(v().parse().expect("moe-renorm-damp")),
             "--dn-q4" => o.dn_q4 = true,
+            "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
+            "--ws-patch" => o.ws_patch = v(),
+            "--n-pass" => o.n_pass = v().parse().expect("n-pass"),
+            "--loop-cd" | "--loopcd" => o.loop_cd = v(),
+            "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
+            "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
+            "--loop-cd-pass" | "--loopcd-pass" => o.loop_cd_pass = v().parse().expect("loop-cd-pass"),
+            "--loop-cd-no-coda" | "--loopcd-no-coda" => o.loop_cd_no_coda = true,
             "--port" => o.port = v().parse().expect("port"),
             "--ticks" => o.ticks = v().parse().expect("ticks"),
             "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
@@ -211,10 +238,75 @@ fn apply_turbo_opts(
     let mut dt = 1.0f32;
     let mut moe = engine::VerifyMoeOpt::exact();
     let mut dn_q4 = false;
+    let mut dn_q4_wht = o.dn_q4_wht;
     let mut preset_k = 0usize;
+    let mut default_ws_patch: Option<&'static str> = None;
+    let mut use_3p_row_gain = false;
 
     match o.turbo.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "lossless" => {}
+        "ws2p" => {
+            // Flagship Warm-Start 2-Pass (`WS2P-P0 v3`): Skip Pass 0 -> Plato's Key Procrustes+Ridge P0-Bridge
+            // -> 100% Batch-Invariant mass=75%(min2, damp=50%) + QuaRot WHT32 + AlphaEdit + In-Dist Coda pb + exact dt=1.00!
+            pol = spec::AcceptPolicy::exact();
+            dt = 1.00;
+            moe = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+            preset_k = 3;
+        }
+        "ws2p-clean" | "ws2p-exact" => {
+            // Ultra-high-fidelity WS2P-P0 v3: Prelude & Coda 100% exact Top-8, Pass 1/2 batch-invariant mass=75%/80% + exact dt=1.00!
+            let ex = engine::VerifyMoeOpt::exact();
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m80 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            pol = spec::AcceptPolicy::exact();
+            dt = 1.00;
+            moe = ex;
+            eng.per_stage_moe.set(Some([ex, ex, m75, m80, ex]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+            preset_k = 3;
+        }
+        "ws2p-top8" => {
+            pol = spec::AcceptPolicy::exact();
+            dt = 1.00;
+            moe = engine::VerifyMoeOpt::exact();
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+            preset_k = 3;
+        }
+        "ws2p-stage" => {
+            let ex = engine::VerifyMoeOpt::exact();
+            let m85 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            pol = spec::AcceptPolicy::exact();
+            dt = 1.00;
+            moe = m85;
+            eng.per_stage_moe.set(Some([m85, ex, m70, m75, m85]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+            preset_k = 3;
+        }
+        "ws3p" => {
+            pol = spec::AcceptPolicy::exact();
+            dt = 0.55;
+            moe.topk = 8;
+            moe.budget = 10;
+            moe.pin_k = 2;
+            moe.renorm_k2 = 8;
+            moe.renorm_damp_pct = 100;
+            dn_q4 = true;
+            dn_q4_wht = true;
+            use_3p_row_gain = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_3pass_loopcd.ipatch");
+            preset_k = 3;
+        }
         "safe" => {
             // Exact Top-8 Q8/Q5 weights, sharpened draft + min_p=0.10 (3-seed @ 128K: 70.0 tok/s / 2.14x, RefPPL=1.88!)
             pol = spec::AcceptPolicy::min_p(0.10);
@@ -255,33 +347,68 @@ fn apply_turbo_opts(
         }
     }
 
-    if let Some(a) = o.spec_relax { pol.alpha_mul = a; }
-    if let Some((e, d)) = o.spec_typical { pol.typical_eps = e; pol.typical_delta = d; }
-    if let Some(m) = o.spec_min_p { pol.min_p_ratio = m; }
+    if let Some(a) = o.spec_relax { pol.alpha_mul = a; pol.sam_anti_loop = true; }
+    if let Some(l) = o.spec_ears { pol.ears_lambda = l; pol.sam_anti_loop = true; }
+    if let Some((e, d)) = o.spec_typical { pol.typical_eps = e; pol.typical_delta = d; pol.sam_anti_loop = true; }
+    if let Some(m) = o.spec_min_p { pol.min_p_ratio = m; pol.sam_anti_loop = true; }
     if let Some(t) = o.draft_temp { dt = t; }
     if let Some(k) = o.moe_topk { moe.topk = k; }
     if let Some(b) = o.moe_budget { moe.budget = b; if moe.topk == 0 { moe.topk = 8; } if moe.pin_k == 0 { moe.pin_k = 2; } }
     if let Some(p) = o.moe_pin_k { moe.pin_k = p; }
     if let Some(mp) = o.moe_mass { moe.mass_pct = mp; if moe.topk == 0 { moe.topk = 8; } }
+    if let Some(k2) = o.moe_renorm_k2 { moe.renorm_k2 = k2; if moe.renorm_damp_pct == 0 { moe.renorm_damp_pct = 100; } }
+    if let Some(dp) = o.moe_renorm_damp { moe.renorm_damp_pct = dp; }
     if o.dn_q4 { dn_q4 = true; }
 
     ds.accept_policy = pol;
     ds.draft_temp_scale = dt;
     eng.verify_moe.set(moe);
     if let Some(p) = pool { p.verify_moe = moe; }
-    if dn_q4 { eng.init_moe_down_q4(); }
+    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    let ws_patch_path = if !o.ws_patch.is_empty() {
+        Some(o.ws_patch.as_str())
+    } else {
+        default_ws_patch
+    };
+    if let Some(pp) = ws_patch_path {
+        let patch = ws_edit::WsPatch::load(std::path::Path::new(pp)).expect("load --ws-patch");
+        let mut is_p0 = false;
+        if let Some(ref br) = patch.bridge {
+            if br.b0_w_f16.len() == engine::E * engine::E {
+                eng.skip_pass0.set(true);
+                is_p0 = true;
+            } else if o.n_pass == engine::N_PASS {
+                eng.n_pass_override.set(2);
+            }
+        }
+        eng.apply_ws_patch(&patch, false, dn_q4_wht);
+        if dn_q4 {
+            let imat = if dn_q4_wht { None } else { patch.imatrix.as_deref() };
+            let rg = if !is_p0 && use_3p_row_gain { patch.row_gain.as_deref() } else { None };
+            eng.init_moe_down_q4_full(true, dn_q4_wht, imat, rg, patch.alphaedit_dn.as_ref());
+        }
+        if !is_p0 && eng.loopcd_cfg().is_enabled() {
+            if let Some(ref dc) = patch.dspark_calib {
+                ds.apply_loopcd_calib(eng, dc);
+            }
+        }
+    } else if dn_q4 {
+        eng.init_moe_down_q4_opts(true, dn_q4_wht, None, None);
+    }
 
     let eff_k = if o.spec_k > 0 { o.spec_k } else { preset_k };
     let mut parts = Vec::new();
     if !o.turbo.is_empty() && o.turbo != "off" && o.turbo != "lossless" {
         parts.push(format!("turbo={}", o.turbo));
     }
-    if dn_q4 { parts.push("dnQ4".into()); }
+    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if moe.budget > 0 { parts.push(format!("b{}(p{})", moe.budget, moe.pin_k)); }
     else if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
     if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
+    if moe.renorm_damp_pct > 0 { parts.push(format!("rk{}({}%)", moe.renorm_k2.max(8), moe.renorm_damp_pct)); }
     if (dt - 1.0).abs() > 1e-3 { parts.push(format!("dt={dt:.2}")); }
     if !pol.is_exact() {
+        if pol.ears_lambda > 0.0 { parts.push(format!("ears={:.1}", pol.ears_lambda)); }
         if pol.min_p_ratio > 0.0 { parts.push(format!("minp={:.2}", pol.min_p_ratio)); }
         if pol.typical_eps > 0.0 { parts.push(format!("typ=({:.2},{:.2})", pol.typical_eps, pol.typical_delta)); }
         if pol.alpha_mul > 1.0 { parts.push(format!("a={:.2}", pol.alpha_mul)); }
@@ -290,8 +417,29 @@ fn apply_turbo_opts(
     (eff_k, tag)
 }
 
+fn apply_loopcd_opts(o: &Opts, eng: &Engine) -> String {
+    let mode = match loopcd::LoopCdMode::parse(&o.loop_cd) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let cfg = loopcd::LoopCdCfg {
+        mode,
+        omega: o.loop_cd_omega,
+        alpha: o.loop_cd_alpha,
+        ref_pass: o.loop_cd_pass,
+        use_coda: !o.loop_cd_no_coda,
+    }
+    .sanitized();
+    eng.set_loopcd(cfg);
+    cfg.tag()
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
@@ -300,7 +448,8 @@ fn run(o: &Opts) {
     let toks = tk.encode(&text, true);
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
-        let (eff_k, tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
         let mut rng = o.seed;
         let t_pf = std::time::Instant::now();
         let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, o.temp, o.top_p, o.top_k, &mut rng);
@@ -331,13 +480,15 @@ fn run(o: &Opts) {
     sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
     let s = sess.stats;
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+    let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
+    eprintln!("\n[inkling{lcd_suffix}] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
               s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
               if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
 }
 
 fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
@@ -358,8 +509,13 @@ fn chat(o: &Opts) {
     let mut ds_rng = o.seed;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    eprintln!("[inkling{}] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
-              if ds_opt.is_some() { format!("+dspark:{chat_tag}") } else { String::new() },
+    let mode_tag = match (ds_opt.is_some(), !lcd_tag.is_empty()) {
+        (true, true) => format!("+dspark:{chat_tag}+{lcd_tag}"),
+        (true, false) => format!("+dspark:{chat_tag}"),
+        (false, true) => format!("+{lcd_tag}"),
+        (false, false) => String::new(),
+    };
+    eprintln!("[inkling{mode_tag}] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.",
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     let mut turn = 0;
     loop {
@@ -429,6 +585,7 @@ fn chat(o: &Opts) {
 
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let lcd_tag = apply_loopcd_opts(o, &eng);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 128 };
@@ -436,7 +593,8 @@ fn bench(o: &Opts) {
     let toks = tk.encode(&text, true);
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
-        let (eff_k, tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
         let temp = if o.temp_set { o.temp } else { 0.0 };
         let mut rng = o.seed;
         // warm-up pass
@@ -474,7 +632,8 @@ fn bench(o: &Opts) {
     let first = sess.prefill(&toks);
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
-    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
+    let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
+    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
@@ -979,6 +1138,36 @@ fn main() {
         "check-spec" => run_check_spec(&o),
         "bench-spec" => run_bench_spec(&o),
         "bench-turbo" => run_bench_turbo(&o),
+        "check-loopcd" => run_check_loopcd(&o),
+        "calibrate-loopcd" => {
+            let eng = Engine::load(&o.model, o.ctx.max(2048));
+            let tk = Tokenizer::load(&eng.g);
+            let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
+            let out_dir = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models");
+            ws_calib::run_calibrate_loopcd(&eng, &tk, &mut ds, out_dir).expect("calibrate-loopcd");
+        }
+        "probe-fast" => {
+            let eng = Engine::load(&o.model, o.ctx.max(2048));
+            let tk = Tokenizer::load(&eng.g);
+            ws_calib::run_probe_fast(&eng, &tk).expect("probe-fast");
+        }
+        "calibrate-p0" => {
+            let eng = Engine::load(&o.model, o.ctx.max(2048));
+            let tk = Tokenizer::load(&eng.g);
+            let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
+            let out_dir = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models");
+            ws_calib::run_calibrate_ws2p_p0(&eng, &tk, &mut ds, out_dir).expect("calibrate-p0");
+        }
+        "diag-mechinterp" => {
+            let eng = Engine::load(&o.model, o.ctx.max(2048));
+            let tk = Tokenizer::load(&eng.g);
+            if o.subtest == "think-compress" {
+                mechinterp::run_diag_think_compress(&eng, &tk).expect("diag-think-compress");
+            } else {
+                let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
+                mechinterp::run_diag_mechinterp(&eng, &tk, &mut ds, o.subtest == "plato-ds").expect("diag-mechinterp");
+            }
+        }
         _ => println!("{USAGE}"),
     }
 }
@@ -2937,9 +3126,15 @@ fn run_bench_turbo(o: &Opts) {
         // Always prefill with 100% unmodified lossless 3-pass Top-8 Q8/Q5 target so initial KV is identical across all tests!
         let saved_moe = pool.verify_moe;
         let saved_np = pool.eng.n_pass_override.get();
+        let saved_sp0 = pool.eng.skip_pass0.get();
+        let saved_smoe = pool.eng.per_stage_moe.get();
+        let saved_smm = pool.eng.skip_moe_mask.get();
         let saved_q4 = pool.eng.moe_down_q4_active();
         pool.verify_moe = kv256k::VerifyMoeOpt::exact();
         pool.eng.n_pass_override.set(engine::N_PASS);
+        pool.eng.skip_pass0.set(false);
+        pool.eng.per_stage_moe.set(None);
+        pool.eng.skip_moe_mask.set(0);
         pool.eng.set_moe_down_q4(false);
 
         let mut sess = kv256k::Kv256kSession::new(0);
@@ -2994,21 +3189,37 @@ fn run_bench_turbo(o: &Opts) {
 
         pool.verify_moe = saved_moe;
         pool.eng.n_pass_override.set(saved_np);
+        pool.eng.skip_pass0.set(saved_sp0);
+        pool.eng.per_stage_moe.set(saved_smoe);
+        pool.eng.skip_moe_mask.set(saved_smm);
         pool.eng.set_moe_down_q4(saved_q4);
         (sess, first_tok)
     };
 
     // Exact True-Model Reference Quality Scorer: evaluates every generated token out[1..] under
-    // the UNMODIFIED 100%-lossless 3-pass Top-8 Q8/Q5 target distribution at temp=1.0, top_p=0.95, top_k=64!
-    let score_true_model = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, out_toks: &[u32]| -> (f64, f64, f64) {
+    // either the UNMODIFIED 3-pass exact target (`LoopCdCfg::off()`) OR the 3-pass LoopCD-Adaptive (w=0.5) teacher!
+    let score_ref_model = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, out_toks: &[u32], ref_lcd: loopcd::LoopCdCfg| -> (f64, f64, f64) {
         if out_toks.len() < 2 { return (1.0, 100.0, 100.0); }
         let saved_moe = pool.verify_moe;
         let saved_np = pool.eng.n_pass_override.get();
+        let saved_sp0 = pool.eng.skip_pass0.get();
+        let saved_smoe = pool.eng.per_stage_moe.get();
+        let saved_smm = pool.eng.skip_moe_mask.get();
         let saved_q4 = pool.eng.moe_down_q4_active();
+        let saved_lcd = pool.eng.loopcd_cfg();
+        let saved_br = pool.eng.ws_bridge.borrow().as_ref().is_some_and(|b| b.active);
+        let saved_pb = pool.eng.snapshot_pb();
         pool.verify_moe = kv256k::VerifyMoeOpt::exact();
         pool.eng.n_pass_override.set(engine::N_PASS);
+        pool.eng.skip_pass0.set(false);
+        pool.eng.per_stage_moe.set(None);
+        pool.eng.skip_moe_mask.set(0);
         pool.eng.set_moe_down_q4(false);
+        pool.eng.set_ws_bridge_active(false);
+        pool.eng.restore_pb();
+        pool.eng.set_loopcd(ref_lcd);
         let (mut sess, _) = setup_128k(pool, ds, false);
+        let eff_sc = pool.eng.effective_decode_softcap();
         let mut nll_sum = 0.0f64;
         let mut top1_hits = 0usize;
         let mut top64_hits = 0usize;
@@ -3020,7 +3231,7 @@ fn run_bench_turbo(o: &Opts) {
             let (top64, _) = pool.verify_tokens(&mut sess, &out_toks[idx..idx + chunk], false).expect("ref score");
             for j in 0..chunk {
                 let target_tok = out_toks[idx + j + 1];
-                let q = spec::filtered_target_dist(&top64[j], 1.0, 0.95, 64, eng.softcap);
+                let q = spec::filtered_target_dist(&top64[j], 1.0, 0.95, 64, eff_sc);
                 if top64[j].ids[0] == target_tok { top1_hits += 1; }
                 let in_64 = top64[j].ids[..top64[j].k].contains(&target_tok);
                 if in_64 { top64_hits += 1; }
@@ -3033,10 +3244,26 @@ fn run_bench_turbo(o: &Opts) {
         pool.reset_session(&mut sess);
         pool.verify_moe = saved_moe;
         pool.eng.n_pass_override.set(saved_np);
+        pool.eng.skip_pass0.set(saved_sp0);
+        pool.eng.per_stage_moe.set(saved_smoe);
+        pool.eng.skip_moe_mask.set(saved_smm);
         pool.eng.set_moe_down_q4(saved_q4);
+        pool.eng.set_ws_bridge_active(saved_br);
+        pool.eng.load_pb_bytes(&saved_pb);
+        pool.eng.set_loopcd(saved_lcd);
         let ppl = (nll_sum / total as f64).exp();
         (ppl, 100.0 * top1_hits as f64 / total as f64, 100.0 * top64_hits as f64 / total as f64)
     };
+    let score_true_model = |pool: &mut kv256k::Kv256kPool<'_>, ds: &mut dspark::DSpark, out_toks: &[u32]| -> (f64, f64, f64) {
+        score_ref_model(pool, ds, out_toks, loopcd::LoopCdCfg::off())
+    };
+    let lcd_teacher_cfg = loopcd::LoopCdCfg {
+        mode: loopcd::LoopCdMode::Adaptive,
+        omega: 0.5,
+        alpha: 0.0,
+        ref_pass: 0,
+        use_coda: true,
+    }.sanitized();
 
     // Baseline B=1
     let (mut sp_b, f_b) = setup_128k(&mut pool, &mut ds, false);
@@ -3150,8 +3377,8 @@ fn run_bench_turbo(o: &Opts) {
             ("1B. typical(0.02,0.10)", spec::AcceptPolicy::typical(0.02, 0.10), "K=3", true),
             ("1C. min_p=0.10", spec::AcceptPolicy::min_p(0.10), "K=3", false),
             ("1C. min_p=0.08", spec::AcceptPolicy::min_p(0.08), "K=3", true),
-            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 }, "K=3", false),
-            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 }, "K=4", false),
+            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, ..Default::default() }, "K=3", false),
+            ("1D. a1.5+typ(0.03,0.15)", spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, ..Default::default() }, "K=4", false),
         ] {
             run_case(&mut pool, &mut ds, lbl, topo, ex_moe, pol, false, 3, prev);
         }
@@ -3165,11 +3392,11 @@ fn run_bench_turbo(o: &Opts) {
         let sl_sz = ds.set_shortlist(&eng, 32768, &prompt_union);
         println!("  [active DSpark shortlist = {sl_sz} tokens (top-32K BPE + prompt union)]");
 
-        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
-        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, ..Default::default() };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, ..Default::default() };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, ..Default::default() };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, ..Default::default() };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, ..Default::default() };
         let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
         let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
         let p_t02 = spec::AcceptPolicy::typical(0.02, 0.10);
@@ -3226,7 +3453,7 @@ fn run_bench_turbo(o: &Opts) {
         println!("  --- LEVER #1E INDEPENDENT (Sharpened Draft + Typical/MinP, full 201K DSpark, unmodified Top-8 Q8/Q5) ---");
         let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
         let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
-        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 };
+        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, ..Default::default() };
         let p_mp10 = spec::AcceptPolicy::min_p(0.10);
         let p_mp08 = spec::AcceptPolicy::min_p(0.08);
         for &(lbl, pol, dt, topo, prev) in &[
@@ -3245,11 +3472,11 @@ fn run_bench_turbo(o: &Opts) {
         let act32 = ds.set_shortlist_ids(&eng, &sl_ids32);
         println!("  --- FULL STACKED PARETO FRONTIER (Fixed AsciiSL={act32} + dnQ4 + #2 MoE + #1 Relaxed + Sharpened Draft) ---");
 
-        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
-        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, ..Default::default() };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, ..Default::default() };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, ..Default::default() };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, ..Default::default() };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, ..Default::default() };
 
         for &(lbl, moe, pol, dn_q4, dt, topo, prev) in &[
             ("3+4F: dnQ4+ASL32 (exact)", ex_moe, ex_pol, true, 1.00f32, "K=3", false),
@@ -3300,18 +3527,18 @@ fn run_bench_turbo(o: &Opts) {
         ds.clear_shortlist();
 
         println!("  --- FULL 201K DSPARK PARETO FRONTIER (#1/#1E + #2 + #3 dnQ4 + #6A + <6>, 100% Full 128K TopK=64 Attn!) ---");
-        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, mass_pct: 0 };
-        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
-        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 1, mass_pct: 0 };
-        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 1, mass_pct: 0 };
+        let moe_tk6 = kv256k::VerifyMoeOpt { topk: 6, ..Default::default() };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, ..Default::default() };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, ..Default::default() };
+        let moe_b14 = kv256k::VerifyMoeOpt { topk: 8, budget: 14, pin_k: 3, ..Default::default() };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, ..Default::default() };
+        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 1, ..Default::default() };
+        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 1, ..Default::default() };
 
         let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
         let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
         let p_t02 = spec::AcceptPolicy::typical(0.02, 0.10);
-        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, min_p_ratio: 0.0 };
+        let p_a15_t03 = spec::AcceptPolicy { alpha_mul: 1.5, typical_eps: 0.03, typical_delta: 0.15, ..Default::default() };
         let p_mp10 = spec::AcceptPolicy::min_p(0.10);
         let p_mp06 = spec::AcceptPolicy::min_p(0.06);
         let p_mp04 = spec::AcceptPolicy::min_p(0.04);
@@ -3359,11 +3586,11 @@ fn run_bench_turbo(o: &Opts) {
         eng.init_moe_down_q4();
         ds.clear_shortlist();
 
-        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0 };
-        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, mass_pct: 0 };
-        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, mass_pct: 0 };
-        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 2, mass_pct: 0 };
+        let moe_tk5 = kv256k::VerifyMoeOpt { topk: 5, ..Default::default() };
+        let moe_tk4 = kv256k::VerifyMoeOpt { topk: 4, ..Default::default() };
+        let moe_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 2, ..Default::default() };
+        let moe_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, ..Default::default() };
+        let moe_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 2, ..Default::default() };
 
         let p_t03 = spec::AcceptPolicy::typical(0.03, 0.15);
         let p_t05 = spec::AcceptPolicy::typical(0.05, 0.25);
@@ -3458,8 +3685,621 @@ fn run_bench_turbo(o: &Opts) {
         let _ = p_t05;
     }
 
+    // ---- WAVE 1: TIER 1A (DECOUPLED MoE RENORM) + TIER 2A/2B (MSE & QUAROT WHT32 dnQ4) + TIER 3A (LOSSLESS dt & SAM-EARS) ----
+    // Scored against BOTH Unmodified 3-Pass Target (BasePPL) AND 3-Pass LoopCD-Adaptive w=0.5 Teacher (LcdPPL / LcdT1%)!
+    if sub == "wave1" {
+        let lcd_hidden_cfg = loopcd::LoopCdCfg {
+            mode: loopcd::LoopCdMode::Hidden,
+            omega: 0.5,
+            alpha: 0.0,
+            ref_pass: 0,
+            use_coda: true,
+        }.sanitized();
+
+        let run_w1 = |pool: &mut kv256k::Kv256kPool<'_>,
+                      ds: &mut dspark::DSpark,
+                      label: &str,
+                      k_num: usize,
+                      moe: kv256k::VerifyMoeOpt,
+                      pol: spec::AcceptPolicy,
+                      dn_q4: bool,
+                      dt: f32,
+                      lcd: loopcd::LoopCdCfg| {
+            pool.verify_moe = moe;
+            ds.accept_policy = pol;
+            ds.draft_temp_scale = dt;
+            pool.eng.set_moe_down_q4(dn_q4);
+            pool.eng.n_pass_override.set(3);
+            pool.eng.set_loopcd(lcd);
+            let (mut sess, first) = setup_128k(pool, ds, true);
+            let mut rng = 12345u64;
+            let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+            sam.add_static_tokens(&tail_toks);
+            sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+            let (out, st) = dspark::generate_spec_sparse(
+                pool, &mut sess, ds, Some(&mut sam), first, n_gen, k_num, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+            ).expect("w1 spec");
+            pool.reset_session(&mut sess);
+            pool.eng.set_loopcd(loopcd::LoopCdCfg::off());
+            let (base_ppl, _bt1, in64p) = score_ref_model(pool, ds, &out, loopcd::LoopCdCfg::off());
+            let (lcd_ppl, lcd_t1, _li64) = score_ref_model(pool, ds, &out, lcd_teacher_cfg);
+            let ns = st.steps.max(1) as f64;
+            let step_ms = st.total_wall_ms / ns;
+            println!(
+                "  {:>32} | K={k_num} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | Base={:>5.2} | Lcd={:>5.2} ({:>4.1}%) | In64={:>5.1}%",
+                label, st.mean_accept_len(), st.accept_rate() * 100.0,
+                step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+                base_ppl, lcd_ppl, lcd_t1, in64p,
+            );
+        };
+
+        println!("\n  === WAVE 1A: BASELINES & LOOPCD TEACHERS (fold_q8=true + MSE DSpark Q4_32) ===");
+        run_w1(&mut pool, &mut ds, "0. Lossless DSpark (off)", 3, ex_moe, ex_pol, false, 1.0, loopcd::LoopCdCfg::off());
+        run_w1(&mut pool, &mut ds, "0L. 3P LoopCD-Adaptive (w=0.5)", 3, ex_moe, ex_pol, false, 1.0, lcd_teacher_cfg);
+        run_w1(&mut pool, &mut ds, "0H. 3P LoopCD-Hidden (w=0.5)", 3, ex_moe, ex_pol, false, 1.0, lcd_hidden_cfg);
+
+        println!("\n  === WAVE 1B: TIER 1A — DECOUPLED k1/k2 MoE RENORMALIZATION (Chen & Yao 2026, exact accept) ===");
+        for &(lbl, moe) in &[
+            ("tk5 legacy (damp=0%)", kv256k::VerifyMoeOpt { topk: 5, ..Default::default() }),
+            ("tk5 decoup (k2=8, 100%)", kv256k::VerifyMoeOpt { topk: 5, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() }),
+            ("tk5 decoup (k2=12, 100%)", kv256k::VerifyMoeOpt { topk: 5, renorm_k2: 12, renorm_damp_pct: 100, ..Default::default() }),
+            ("b12(p3) legacy (damp=0%)", kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, ..Default::default() }),
+            ("b12(p3) decoup (k2=8, 75%)", kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 75, ..Default::default() }),
+            ("b12(p3) decoup (k2=8, 100%)", kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() }),
+            ("b10(p2) legacy (damp=0%)", kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, ..Default::default() }),
+            ("b10(p2) decoup (k2=8, 75%)", kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 75, ..Default::default() }),
+            ("b10(p2) decoup (k2=8, 100%)", kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() }),
+            ("b10(p2) decoup (k2=12, 100%)", kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 12, renorm_damp_pct: 100, ..Default::default() }),
+        ] {
+            run_w1(&mut pool, &mut ds, lbl, 3, moe, ex_pol, false, 1.0, loopcd::LoopCdCfg::off());
+        }
+
+        println!("\n  === WAVE 1C: TIER 2A/2B — dnQ4 NAIVE RTN vs MSE[-8,+7] vs QUAROT WHT32+MSE ===");
+        eng.init_moe_down_q4_opts(false, false, None, None);
+        run_w1(&mut pool, &mut ds, "2. dnQ4 naive RTN (old)", 3, ex_moe, ex_pol, true, 1.0, loopcd::LoopCdCfg::off());
+        eng.init_moe_down_q4_opts(true, false, None, None);
+        run_w1(&mut pool, &mut ds, "2A. dnQ4 MSE [-8,+7]", 3, ex_moe, ex_pol, true, 1.0, loopcd::LoopCdCfg::off());
+        eng.init_moe_down_q4_opts(true, true, None, None);
+        run_w1(&mut pool, &mut ds, "2B. dnQ4 QuaRot WHT32+MSE", 3, ex_moe, ex_pol, true, 1.0, loopcd::LoopCdCfg::off());
+
+        println!("\n  === WAVE 1D: TIER 3A — LOSSLESS draft_temp & SAM-GATED STOCHASTIC EARS ===");
+        for &dt in &[0.65f32, 0.55, 0.45] {
+            run_w1(&mut pool, &mut ds, &format!("3A. Lossless dt={dt:.2} (exact)"), 3, ex_moe, ex_pol, false, dt, loopcd::LoopCdCfg::off());
+        }
+        for &(lbl, pol, dt) in &[
+            ("3A. EARS(1.5) dt=1.00", spec::AcceptPolicy::ears(1.5), 1.00f32),
+            ("3A. EARS(2.5) dt=0.55", spec::AcceptPolicy::ears(2.5), 0.55),
+            ("3A. EARS(1.2,2.5) dt=0.50", spec::AcceptPolicy::ears_with_alpha(1.2, 2.5), 0.50),
+            ("3A. EARS(1.3,3.0) dt=0.35", spec::AcceptPolicy::ears_with_alpha(1.3, 3.0), 0.35),
+            ("3A. min_p(0.10)+SAM dt=0.15", spec::AcceptPolicy::min_p(0.10), 0.15),
+        ] {
+            run_w1(&mut pool, &mut ds, lbl, 3, ex_moe, pol, false, dt, loopcd::LoopCdCfg::off());
+        }
+
+        println!("\n  === WAVE 1E: COMBINED STACKS (DECOUPLED b10 + QUAROT dnQ4 + SAM-EARS +/- LOOPCD-HIDDEN) ===");
+        let m_b10_d100 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let m_b10_d75 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 75, ..Default::default() };
+        let m_b12_d100 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let p_ears = spec::AcceptPolicy::ears_with_alpha(1.2, 2.5);
+        let p_ears_hi = spec::AcceptPolicy::ears_with_alpha(1.3, 3.0);
+        run_w1(&mut pool, &mut ds, "W1: b12d100+WHTdnQ4+exact", 3, m_b12_d100, ex_pol, true, 0.55, loopcd::LoopCdCfg::off());
+        run_w1(&mut pool, &mut ds, "W1: b10d100+WHTdnQ4+exact", 3, m_b10_d100, ex_pol, true, 0.55, loopcd::LoopCdCfg::off());
+        run_w1(&mut pool, &mut ds, "W1: b10d100+WHTdnQ4+EARS", 3, m_b10_d100, p_ears, true, 0.50, loopcd::LoopCdCfg::off());
+        run_w1(&mut pool, &mut ds, "W1: b10d75+WHTdnQ4+EARShi", 3, m_b10_d75, p_ears_hi, true, 0.35, loopcd::LoopCdCfg::off());
+        run_w1(&mut pool, &mut ds, "W1+LCDh: b10d100+WHT+EARS", 3, m_b10_d100, p_ears, true, 0.50, lcd_hidden_cfg);
+        run_w1(&mut pool, &mut ds, "W1+LCDh: b10d75+WHT+EARShi", 3, m_b10_d75, p_ears_hi, true, 0.35, lcd_hidden_cfg);
+        run_w1(&mut pool, &mut ds, "W1+LCDa: b10d100+WHT+EARS", 3, m_b10_d100, p_ears, true, 0.50, lcd_teacher_cfg);
+
+        ds.draft_temp_scale = 1.0;
+    }
+
+    // ---- WAVE 2: ALL 5 LOOPCD-CALIBRATED WEIGHT-SPACE TIERS (3-PASS .ipatch + N_PASS=2 ReplaceMe/LoopW .ipatch!) ----
+    if sub == "wave2" {
+        let lcd_hidden_cfg = loopcd::LoopCdCfg {
+            mode: loopcd::LoopCdMode::Hidden, omega: 0.5, alpha: 0.0, ref_pass: 0, use_coda: true,
+        }.sanitized();
+        let p3_path = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_3pass_loopcd.ipatch");
+        let p2_path = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_loopcd.ipatch");
+        let patch_3p = ws_edit::WsPatch::load(p3_path).expect("load ws_3pass_loopcd.ipatch (run calibrate-loopcd first)");
+        let patch_2p = ws_edit::WsPatch::load(p2_path).expect("load ws_2pass_loopcd.ipatch (run calibrate-loopcd first)");
+        println!("\n  [Wave 2] Loaded 3P patch: {} | 2P patch: {}", patch_3p.summary(), patch_2p.summary());
+
+        let run_w2 = |pool: &mut kv256k::Kv256kPool<'_>,
+                      ds: &mut dspark::DSpark,
+                      label: &str,
+                      k_num: usize,
+                      n_pass: usize,
+                      moe: kv256k::VerifyMoeOpt,
+                      pol: spec::AcceptPolicy,
+                      dn_q4: bool,
+                      dt: f32,
+                      lcd: loopcd::LoopCdCfg,
+                      show_prev: bool| {
+            pool.verify_moe = moe;
+            ds.accept_policy = pol;
+            ds.draft_temp_scale = dt;
+            pool.eng.set_moe_down_q4(dn_q4);
+            pool.eng.n_pass_override.set(n_pass);
+            pool.eng.set_loopcd(lcd);
+            let (mut sess, first) = setup_128k(pool, ds, true);
+            let mut rng = 12345u64;
+            let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+            sam.add_static_tokens(&tail_toks);
+            sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+            let (out, st) = dspark::generate_spec_sparse(
+                pool, &mut sess, ds, Some(&mut sam), first, n_gen, k_num, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+            ).expect("w2 spec");
+            pool.reset_session(&mut sess);
+            pool.eng.set_loopcd(loopcd::LoopCdCfg::off());
+            let (base_ppl, _bt1, in64p) = score_ref_model(pool, ds, &out, loopcd::LoopCdCfg::off());
+            let (lcd_ppl, lcd_t1, _li64) = score_ref_model(pool, ds, &out, lcd_teacher_cfg);
+            let ns = st.steps.max(1) as f64;
+            let step_ms = st.total_wall_ms / ns;
+            println!(
+                "  {:>34} | K={k_num} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | Base={:>5.2} | Lcd={:>5.2} ({:>4.1}%) | In64={:>5.1}%",
+                label, st.mean_accept_len(), st.accept_rate() * 100.0,
+                step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+                base_ppl, lcd_ppl, lcd_t1, in64p,
+            );
+            if show_prev {
+                let bytes: Vec<u8> = out[..out.len().min(140)].iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+                let txt = String::from_utf8_lossy(&bytes).replace('\n', "\\n");
+                let clip: String = txt.chars().take(150).collect();
+                println!("      [sample] {clip}");
+            }
+        };
+
+        let m_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let m_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let m_b08 = kv256k::VerifyMoeOpt { topk: 8, budget: 8, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let p_ears = spec::AcceptPolicy::ears_with_alpha(1.2, 2.5);
+        let p_ears_hi = spec::AcceptPolicy::ears_with_alpha(1.3, 3.0);
+
+        println!("\n  === WAVE 2A: TIER 1B+2A+3B+5 (3-PASS LoopCD-CALIBRATED .ipatch) ===");
+        // Test imatrix+MSE (no WHT) vs full LoopCD-calibrated 3P stack
+        eng.init_moe_down_q4_full(true, false, patch_3p.imatrix.as_deref(), None, None);
+        run_w2(&mut pool, &mut ds, "2A. dnQ4 imatrix+MSE (exact)", 3, 3, ex_moe, ex_pol, true, 1.0, loopcd::LoopCdCfg::off(), false);
+
+        // Apply 3P LoopCD pb + DSpark calib -> test standalone LoopCD-Adap + DS-Calib
+        eng.apply_ws_patch(&patch_3p, false, true);
+        if let Some(ref dc) = patch_3p.dspark_calib { ds.apply_loopcd_calib(&eng, dc); }
+        run_w2(&mut pool, &mut ds, "3B. 3P LoopCD-Adap + DS-Calib", 3, 3, ex_moe, ex_pol, false, 1.0, lcd_teacher_cfg, false);
+
+        // b12(p3)d100 + QuaRot WHT32 + AlphaEdit (no b10 row_gain) + exact (dt=0.55)
+        ds.restore_loopcd_calib();
+        eng.init_moe_down_q4_full(true, true, None, None, patch_3p.alphaedit_dn.as_ref());
+        run_w2(&mut pool, &mut ds, "W2-3P: b12d100+AE-WHT+exact", 3, 3, m_b12, ex_pol, true, 0.55, loopcd::LoopCdCfg::off(), true);
+
+        // b10(p2)d100 + QuaRot WHT32 + b10 row_gain + AlphaEdit + SAM-EARS (+ LoopCD-Hidden / Adaptive)
+        eng.init_moe_down_q4_full(true, true, None, patch_3p.row_gain.as_deref(), patch_3p.alphaedit_dn.as_ref());
+        run_w2(&mut pool, &mut ds, "W2-3P: b10d100+gain+AE-WHT+EARS", 3, 3, m_b10, p_ears, true, 0.50, loopcd::LoopCdCfg::off(), true);
+        run_w2(&mut pool, &mut ds, "W2-3P+LCDh: b10d100+AE-WHT+EARS", 3, 3, m_b10, p_ears, true, 0.50, lcd_hidden_cfg, true);
+        if let Some(ref dc) = patch_3p.dspark_calib { ds.apply_loopcd_calib(&eng, dc); }
+        run_w2(&mut pool, &mut ds, "W2-3P+LCDa: b10d100+AE-WHT+EARS", 3, 3, m_b10, p_ears, true, 0.50, lcd_teacher_cfg, true);
+
+        println!("\n  === WAVE 2B: TIER 4A+4B (N_PASS=2 ReplaceMe Ridge + LoopW/Coda BAKED WITH 3P-LoopCD!) ===");
+        // Raw unbridged N_PASS=2 baseline for apples-to-apples comparison
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+        ds.restore_loopcd_calib();
+        run_w2(&mut pool, &mut ds, "2P-RAW (no bridge, exact)", 3, 2, ex_moe, ex_pol, false, 1.0, loopcd::LoopCdCfg::off(), true);
+        run_w2(&mut pool, &mut ds, "2P-LCDh (no bridge, w=0.5)", 3, 2, ex_moe, ex_pol, false, 1.0, lcd_hidden_cfg, true);
+
+        // Apply full 2-pass LoopCD patch (pb + OOD-safe bridge + 2P DSpark calib)!
+        eng.apply_ws_patch(&patch_2p, false, true);
+        if let Some(ref dc) = patch_2p.dspark_calib { ds.apply_loopcd_calib(&eng, dc); }
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE (Top8+Q8+exact)", 3, 2, ex_moe, ex_pol, false, 1.0, loopcd::LoopCdCfg::off(), true);
+        // Repack dnQ4 with QuaRot WHT32 + AlphaEdit (no b10 row_gain) for Top-8 & b12
+        eng.init_moe_down_q4_full(true, true, None, None, patch_2p.alphaedit_dn.as_ref());
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE + AE-WHTdnQ4 (exact)", 3, 2, ex_moe, ex_pol, true, 1.0, loopcd::LoopCdCfg::off(), true);
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE + b12d100+WHT+exact", 3, 2, m_b12, ex_pol, true, 0.55, loopcd::LoopCdCfg::off(), true);
+        // Repack dnQ4 WITH b10 row_gain for b10 & b08
+        eng.init_moe_down_q4_full(true, true, None, patch_2p.row_gain.as_deref(), patch_2p.alphaedit_dn.as_ref());
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE + b10d100+WHT+EARS", 3, 2, m_b10, p_ears, true, 0.50, loopcd::LoopCdCfg::off(), true);
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE + b10d100+WHT+EARShi", 3, 2, m_b10, p_ears_hi, true, 0.40, loopcd::LoopCdCfg::off(), true);
+        run_w2(&mut pool, &mut ds, "2P-BRIDGE + b08d100+WHT+EARShi", 4, 2, m_b08, p_ears_hi, true, 0.40, loopcd::LoopCdCfg::off(), true);
+
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+        ds.restore_loopcd_calib();
+        ds.draft_temp_scale = 1.0;
+    }
+
+    // ---- WAVE 2C: WARM-START 2-PASS (`WS2P-P0`) & 3-PASS BATCH-INVARIANT MASS (`3p-mass`) ----
+    if sub == "p0" || sub == "p0-lcd" || sub == "3p-mass" {
+        let p0_path = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+        let patch_p0 = ws_edit::WsPatch::load(p0_path).expect("load ws_2pass_p0_loopcd.ipatch (run calibrate-p0 first)");
+        println!("\n  === WAVE 2C: {sub} BENCHMARK ===");
+        println!("  Loaded: {}", patch_p0.summary());
+
+        let m_b12 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+        let m_b10 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 100, ..Default::default() };
+
+        let run_p0 = |pool: &mut kv256k::Kv256kPool<'_>,
+                      ds: &mut dspark::DSpark,
+                      label: &str,
+                      k_num: usize,
+                      skip_p0: bool,
+                      skip_moe_mask: u64,
+                      moe: kv256k::VerifyMoeOpt,
+                      smoe: Option<[kv256k::VerifyMoeOpt; 5]>,
+                      dn_q4: bool,
+                      dt: f32,
+                      pol: spec::AcceptPolicy,
+                      lcd_cfg: loopcd::LoopCdCfg| {
+            pool.verify_moe = moe;
+            pool.eng.skip_pass0.set(skip_p0);
+            pool.eng.skip_moe_mask.set(skip_moe_mask);
+            pool.eng.per_stage_moe.set(smoe);
+            pool.eng.set_moe_down_q4(dn_q4);
+            pool.eng.set_loopcd(loopcd::LoopCdCfg::off());
+            ds.accept_policy = pol;
+            ds.draft_temp_scale = dt;
+            let (mut sess, first) = setup_128k(pool, ds, true);
+            pool.eng.set_loopcd(lcd_cfg);
+            let mut rng = 12345u64;
+            let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+            sam.add_static_tokens(&tail_toks);
+            sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+            let (out, st) = dspark::generate_spec_sparse(
+                pool, &mut sess, ds, Some(&mut sam), first, n_gen, k_num, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+            ).expect("p0 spec");
+            pool.eng.set_loopcd(loopcd::LoopCdCfg::off());
+            pool.reset_session(&mut sess);
+            let (base_ppl, _bt1, in64p) = score_ref_model(pool, ds, &out, loopcd::LoopCdCfg::off());
+            let (lcd_ppl, lcd_t1, _li64) = score_ref_model(pool, ds, &out, lcd_teacher_cfg);
+            let ns = st.steps.max(1) as f64;
+            let step_ms = st.total_wall_ms / ns;
+            println!(
+                "  {:>36} | K={k_num} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | Base={:>5.2} | Lcd={:>5.2} ({:>4.1}%) | In64={:>5.1}%",
+                label, st.mean_accept_len(), st.accept_rate() * 100.0,
+                step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+                base_ppl, lcd_ppl, lcd_t1, in64p,
+            );
+            let bytes: Vec<u8> = out[..out.len().min(140)].iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let txt = String::from_utf8_lossy(&bytes).replace('\n', "\\n");
+            let clip: String = txt.chars().take(150).collect();
+            println!("      [sample] {clip}");
+        };
+
+        let m_b12_d50 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 50, ..Default::default() };
+        let m_b12_d65 = kv256k::VerifyMoeOpt { topk: 8, budget: 12, pin_k: 3, renorm_k2: 8, renorm_damp_pct: 65, ..Default::default() };
+        let m_b10_d50 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 50, ..Default::default() };
+        let m_b10_d65 = kv256k::VerifyMoeOpt { topk: 8, budget: 10, pin_k: 2, renorm_k2: 8, renorm_damp_pct: 65, ..Default::default() };
+        let m_tk6_d65 = kv256k::VerifyMoeOpt { topk: 6, budget: 0, pin_k: 0, renorm_k2: 8, renorm_damp_pct: 65, ..Default::default() };
+
+        // Apply calibrated WS2P-P0 patch (P0-Bridge + Coda pb + AlphaEdit + QuaRot WHT32, NO 3P b10 row_gain!)
+        eng.apply_ws_patch(&patch_p0, false, true);
+        eng.init_moe_down_q4_full(true, true, None, None, patch_p0.alphaedit_dn.as_ref());
+        let lcd_off = loopcd::LoopCdCfg::off();
+        if sub == "p0-lcd" {
+            let m85 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m80 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let stg_m85_75_80 = Some([m85, ex_moe, m75, m80, m85]);
+            let stg_m85_70_75 = Some([m85, ex_moe, m70, m75, m85]);
+            let stg_ex_75_80 = Some([ex_moe, ex_moe, m75, m80, ex_moe]);
+            let tr4 = spec::TreeSpec::width2_t4();
+
+            let run_p0_tree = |pool: &mut kv256k::Kv256kPool<'_>,
+                               ds: &mut dspark::DSpark,
+                               label: &str,
+                               tree: &spec::TreeSpec,
+                               moe: kv256k::VerifyMoeOpt,
+                               smoe: Option<[kv256k::VerifyMoeOpt; 5]>,
+                               dt: f32| {
+                pool.verify_moe = moe;
+                pool.eng.skip_pass0.set(true);
+                pool.eng.skip_moe_mask.set(0);
+                pool.eng.per_stage_moe.set(smoe);
+                pool.eng.set_moe_down_q4(true);
+                pool.eng.set_loopcd(lcd_off);
+                ds.accept_policy = ex_pol;
+                ds.draft_temp_scale = dt;
+                let (mut sess, first) = setup_128k(pool, ds, true);
+                let mut rng = 12345u64;
+                let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+                sam.add_static_tokens(&tail_toks);
+                sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+                let (out, st) = dspark::generate_spec_sparse_tree(
+                    pool, &mut sess, ds, Some(&mut sam), first, n_gen, tree, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+                ).expect("p0 tree");
+                pool.reset_session(&mut sess);
+                let (base_ppl, _bt1, in64p) = score_ref_model(pool, ds, &out, lcd_off);
+                let (lcd_ppl, lcd_t1, _li64) = score_ref_model(pool, ds, &out, lcd_teacher_cfg);
+                let ns = st.steps.max(1) as f64;
+                let step_ms = st.total_wall_ms / ns;
+                println!(
+                    "  {:>36} | {:>5} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | Base={:>5.2} | Lcd={:>5.2} ({:>4.1}%) | In64={:>5.1}%",
+                    label, tree.name, st.mean_accept_len(), st.accept_rate() * 100.0,
+                    step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+                    base_ppl, lcd_ppl, lcd_t1, in64p,
+                );
+            };
+
+            run_p0(&mut pool, &mut ds, "WS2P-v3 Flat m75(min2) K=3", 3, true, 0, m75, None, true, 1.00, ex_pol, lcd_off);
+            run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Flat m75(min2) T4", &tr4, m75, None, 1.00);
+            run_p0(&mut pool, &mut ds, "WS2P-v3 Stg[m85,-,m75,m80,m85] K3", 3, true, 0, m85, stg_m85_75_80, true, 1.00, ex_pol, lcd_off);
+            run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Stg[m85,-,m75,m80,m85] T4", &tr4, m85, stg_m85_75_80, 1.00);
+            run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Stg[m85,-,m70,m75,m85] T4", &tr4, m85, stg_m85_70_75, 1.00);
+            run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Stg[ex,-,m75,m80,ex] T4", &tr4, ex_moe, stg_ex_75_80, 1.00);
+            if let Some(ref dc) = patch_p0.dspark_calib {
+                ds.apply_loopcd_calib(&eng, dc);
+                run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Flat m75 T4 + DS-Calib", &tr4, m75, None, 1.00);
+                run_p0_tree(&mut pool, &mut ds, "WS2P-v3 Stg[85,75,80,85] T4+DSC", &tr4, m85, stg_m85_75_80, 1.00);
+                ds.restore_loopcd_calib();
+            }
+        } else if sub == "3p-mass" {
+            // Pure 3-Pass (ALL 3 recurrent passes intact, zero P0-Bridge, zero Pass-0 skip!) + QuaRot WHT32 + Batch-Invariant Stage-Mass!
+            eng.restore_pb();
+            eng.set_ws_bridge(None);
+            let p3_path = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_3pass_loopcd.ipatch");
+            let patch_3p = ws_edit::WsPatch::load(p3_path).ok();
+            let ae_ref = patch_3p.as_ref().and_then(|p| p.alphaedit_dn.as_ref());
+            eng.init_moe_down_q4_full(true, true, None, None, ae_ref);
+
+            let m85 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m80 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m60 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 60, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m50 = kv256k::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 1, mass_pct: 50, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let tk2 = kv256k::VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let p0_moe_mask: u64 = ((1u64 << 12) - 1) << 6; // slots 6..18 = Pass 0 MoEs ONLY (all 12 Pass-0 Attn+SWA+Conv intact!)
+            let tr4 = spec::TreeSpec::width2_t4();
+
+            let run_3p_tree = |pool: &mut kv256k::Kv256kPool<'_>,
+                               ds: &mut dspark::DSpark,
+                               label: &str,
+                               skip_moe_mask: u64,
+                               moe: kv256k::VerifyMoeOpt,
+                               smoe: Option<[kv256k::VerifyMoeOpt; 5]>| {
+                pool.verify_moe = moe;
+                pool.eng.skip_pass0.set(false);
+                pool.eng.skip_moe_mask.set(skip_moe_mask);
+                pool.eng.per_stage_moe.set(smoe);
+                pool.eng.set_moe_down_q4(true);
+                pool.eng.set_loopcd(lcd_off);
+                ds.accept_policy = ex_pol;
+                ds.draft_temp_scale = 1.00;
+                let (mut sess, first) = setup_128k(pool, ds, true);
+                let mut rng = 12345u64;
+                let mut sam = spec::DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
+                sam.add_static_tokens(&tail_toks);
+                sam.prime_cursors(&tail_toks[tail_toks.len().saturating_sub(32)..]);
+                let (out, st) = dspark::generate_spec_sparse_tree(
+                    pool, &mut sess, ds, Some(&mut sam), first, n_gen, &tr4, 1.0, 0.95, 64, &mut rng, |t| t != tk.eos,
+                ).expect("3p tree");
+                pool.reset_session(&mut sess);
+                let (base_ppl, _bt1, in64p) = score_ref_model(pool, ds, &out, lcd_off);
+                let (lcd_ppl, lcd_t1, _li64) = score_ref_model(pool, ds, &out, lcd_teacher_cfg);
+                let ns = st.steps.max(1) as f64;
+                let step_ms = st.total_wall_ms / ns;
+                println!(
+                    "  {:>36} | {:>5} | {:>5.2} | {:>5.1}% | {:>5.2}ms | {:>6.1}/s | {:>5.2}x | Base={:>5.2} | Lcd={:>5.2} ({:>4.1}%) | In64={:>5.1}%",
+                    label, tr4.name, st.mean_accept_len(), st.accept_rate() * 100.0,
+                    step_ms, st.tok_per_sec(), st.tok_per_sec() / b1_tps,
+                    base_ppl, lcd_ppl, lcd_t1, in64p,
+                );
+            };
+
+            run_p0(&mut pool, &mut ds, "3P WHTdnQ4 Exact Top-8 K=3", 3, false, 0, ex_moe, None, true, 1.00, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "3P Flat m75(min2) K=3", 3, false, 0, m75, None, true, 1.00, ex_pol, lcd_off);
+            run_3p_tree(&mut pool, &mut ds, "3P Flat m75(min2) T4", 0, m75, None);
+            run_p0(&mut pool, &mut ds, "3P Stg[ex,m60,m75,m80,ex] K=3", 3, false, 0, ex_moe, Some([ex_moe, m60, m75, m80, ex_moe]), true, 1.00, ex_pol, lcd_off);
+            run_3p_tree(&mut pool, &mut ds, "3P Stg[ex,m60,m75,m80,ex] T4", 0, ex_moe, Some([ex_moe, m60, m75, m80, ex_moe]));
+            run_3p_tree(&mut pool, &mut ds, "3P Stg[ex,m50,m75,m80,ex] T4", 0, ex_moe, Some([ex_moe, m50, m75, m80, ex_moe]));
+            run_3p_tree(&mut pool, &mut ds, "3P Stg[ex,tk2,m75,m80,ex] T4", 0, ex_moe, Some([ex_moe, tk2, m75, m80, ex_moe]));
+            run_3p_tree(&mut pool, &mut ds, "3P Stg[m85,tk2,m70,m75,m85] T4", 0, m85, Some([m85, tk2, m70, m75, m85]));
+            run_p0(&mut pool, &mut ds, "3P SkipP0MoE+Stg[ex,-,m75,m80,ex] K3", 3, false, p0_moe_mask, ex_moe, Some([ex_moe, ex_moe, m75, m80, ex_moe]), true, 1.00, ex_pol, lcd_off);
+            run_3p_tree(&mut pool, &mut ds, "3P SkipP0MoE+Stg[ex,-,m75,m80,ex] T4", p0_moe_mask, ex_moe, Some([ex_moe, ex_moe, m75, m80, ex_moe]));
+            run_3p_tree(&mut pool, &mut ds, "3P SkipP0MoE+Flat m75 T4", p0_moe_mask, m75, None);
+        } else {
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + WHTdnQ4 (K=3 ex)", 3, true, 0, ex_moe, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b12d100 (K=3 ex)", 3, true, 0, m_b12, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b12d65  (K=3 ex)", 3, true, 0, m_b12_d65, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b12d50  (K=3 ex)", 3, true, 0, m_b12_d50, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b10d100 (K=3 ex)", 3, true, 0, m_b10, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b10d65  (K=3 ex)", 3, true, 0, m_b10_d65, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + b10d50  (K=3 ex)", 3, true, 0, m_b10_d50, None, true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + Stg[12,-,tk6,12,12] d65", 3, true, 0, m_b12_d65, Some([m_b12_d65, ex_moe, m_tk6_d65, m_b12_d65, m_b12_d65]), true, 0.55, ex_pol, lcd_off);
+            run_p0(&mut pool, &mut ds, "WS2P-P0 + Stg[12,-,10,12,12] d65", 3, true, 0, m_b12_d65, Some([m_b12_d65, ex_moe, m_b10_d65, m_b12_d65, m_b12_d65]), true, 0.55, ex_pol, lcd_off);
+        }
+
+        eng.skip_pass0.set(false);
+        eng.skip_moe_mask.set(0);
+        eng.per_stage_moe.set(None);
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+    }
+
     pool.verify_moe = ex_moe;
     ds.accept_policy = ex_pol;
     pool.eng.set_moe_down_q4(false);
+    pool.eng.set_ws_bridge(None);
+    pool.eng.restore_pb();
     pool.eng.n_pass_override.set(engine::N_PASS);
+    pool.eng.set_loopcd(loopcd::LoopCdCfg::off());
+}
+
+/// End-to-end GPU verification of LoopCD across Dense B=1, Dense Verify, Sparse B=1, and Sparse Verify:
+/// - Verifies `LoopCdMode::Off` invariance and zero KV/CS corruption on subsequent tokens.
+/// - Verifies GPU `LoopCD-Logits` / `LoopCD-Adaptive` + APC against CPU `loopcd_logits_cpu` over all 201,024 logits.
+/// - Verifies Dense B=1 vs Dense Verify T=1 and Sparse B=1 vs Sparse Verify T=1 parity across all modes.
+fn run_check_loopcd(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(2048));
+    let tk = Tokenizer::load(&eng.g);
+    let prompt = first_turn(o, "Explain why 17 * 23 = 391 step by step.");
+    let toks = tk.encode(&prompt, true);
+    let n_pf = toks.len();
+    println!("=== check-loopcd (prompt={} tok, softcap={}) ===", n_pf, eng.softcap);
+
+    // Helper: prefill fresh Dense state up to n_pf - 1, then run step at pos = n_pf - 1
+    let run_dense_step = |cfg: loopcd::LoopCdCfg| -> (Vec<f32>, u32, Vec<f32>) {
+        eng.set_loopcd(loopcd::LoopCdCfg::off());
+        eng.reset();
+        eng.reserve(n_pf + 8, true);
+        eng.ensure_batch(64);
+        eng.set_tokens(0, &toks);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, 0, n_pf - 1, false, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        eng.set_loopcd(cfg);
+        eng.step(n_pf - 1, true, true).waitUntilCompleted();
+        let lg1 = eng.logits().to_vec();
+        let top1 = eng.token_at(n_pf);
+
+        // Next token with LoopCD OFF to confirm zero KV/CS corruption on coda slots!
+        eng.set_loopcd(loopcd::LoopCdCfg::off());
+        eng.set_tokens(n_pf, &[top1]);
+        eng.step(n_pf, true, false).waitUntilCompleted();
+        let lg_next = eng.logits().to_vec();
+        (lg1, top1, lg_next)
+    };
+
+    // 1. Baseline (Off)
+    let (lg_off, tok_off, lg_next_base) = run_dense_step(loopcd::LoopCdCfg::off());
+
+    // 2. Capture exact raw z_1 (Pass 1 with coda) via n_pass_override = 1, and verify CPU vs GPU!
+    eng.set_loopcd(loopcd::LoopCdCfg::off());
+    eng.reset();
+    eng.set_tokens(0, &toks);
+    let cb = eng.gpu.cmd();
+    eng.encode_prefill(&cb, 0, n_pf - 1, false, false);
+    cb.commit();
+    cb.waitUntilCompleted();
+    eng.n_pass_override.set(1);
+    eng.step(n_pf - 1, true, false).waitUntilCompleted();
+    let lg_pass1 = eng.logits().to_vec();
+    eng.n_pass_override.set(engine::N_PASS);
+
+    let modes: &[(&str, loopcd::LoopCdCfg)] = &[
+        ("hidden(w=0.5)", loopcd::LoopCdCfg::hidden(0.5)),
+        ("logits(w=0.5,a=0.0)", loopcd::LoopCdCfg::logits(0.5, 0.0)),
+        ("adaptive(w=0.5,a=0.0)", loopcd::LoopCdCfg::adaptive(0.5, 0.0)),
+        ("adaptive(w=0.5,a=0.1)", loopcd::LoopCdCfg::adaptive(0.5, 0.1)),
+        ("adaptive_nocoda(w=0.5)", loopcd::LoopCdCfg { use_coda: false, ..loopcd::LoopCdCfg::adaptive(0.5, 0.0) }),
+    ];
+
+    for &(name, cfg) in modes {
+        let (lg_gpu, tok_gpu, lg_next) = run_dense_step(cfg);
+
+        // Compare Dense B=1 vs Dense Verify T=1
+        eng.set_loopcd(loopcd::LoopCdCfg::off());
+        eng.reset();
+        eng.set_tokens(0, &toks);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, 0, n_pf - 1, false, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        eng.set_loopcd(cfg);
+        let (ver_tk, ver_ms) = eng.verify_tokens_dense(n_pf - 1, &[toks[n_pf - 1]], false);
+        let ver_top1 = ver_tk[0].ids[0];
+        let ver_val0 = ver_tk[0].vals[0];
+        let b1_val0 = lg_gpu[ver_top1 as usize];
+
+        // Check next-token KV/CS invariance for Logits/Adaptive (must be 0.000000 when using same next tok!)
+        let kv_note = if cfg.is_logits() {
+            // Re-run baseline with tok_gpu at pos n_pf so input token matches
+            eng.set_loopcd(loopcd::LoopCdCfg::off());
+            eng.reset();
+            eng.set_tokens(0, &toks);
+            let cb2 = eng.gpu.cmd();
+            eng.encode_prefill(&cb2, 0, n_pf - 1, false, false);
+            cb2.commit();
+            cb2.waitUntilCompleted();
+            eng.step(n_pf - 1, false, false).waitUntilCompleted();
+            eng.set_tokens(n_pf, &[tok_gpu]);
+            eng.step(n_pf, true, false).waitUntilCompleted();
+            let ref_next = eng.logits();
+            let max_kv_diff = lg_next.iter().zip(ref_next.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            format!("next_kv_diff={max_kv_diff:.6}")
+        } else {
+            let _ = &lg_next_base;
+            "hidden_coda".to_string()
+        };
+
+        // For use_coda Logits/Adaptive modes, compare ALL 201,024 logits against CPU loopcd_logits_cpu!
+        let cpu_note = if cfg.is_logits() && cfg.use_coda {
+            let mut lg_cpu = lg_off.clone();
+            let st = loopcd::loopcd_logits_cpu(&mut lg_cpu, &lg_pass1, cfg, eng.softcap);
+            let mut max_diff = 0.0f32;
+            let mut mask_mismatch = 0usize;
+            for (&g, &c) in lg_gpu.iter().zip(lg_cpu.iter()) {
+                if g.is_finite() != c.is_finite() {
+                    mask_mismatch += 1;
+                } else if g.is_finite() {
+                    max_diff = max_diff.max((g - c).abs());
+                }
+            }
+            format!(
+                "cpu_max_diff={max_diff:.5} mask_err={mask_mismatch} w_eff={:.3} margin={:.3} plaus={}",
+                st.omega_eff, st.margin, st.n_plausible
+            )
+        } else {
+            format!("top1_changed={}", tok_gpu != tok_off)
+        };
+
+        println!(
+            "  Dense {:>22} | b1_top1={:6} ver_top1={:6} (|dv|={:.4}, {:.1}ms) | {} | {}",
+            name, tok_gpu, ver_top1, (b1_val0 - ver_val0).abs(), ver_ms, kv_note, cpu_note
+        );
+    }
+
+    // 3. Sparse Kv256k B=1 vs Sparse Verify T=1 parity check
+    eng.set_loopcd(loopcd::LoopCdCfg::off());
+    let scfg = kv256k::Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: 4096,
+        page_toks: 64,
+        kv_bits: 4,
+        top_k_pages: 32,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: 4usize << 30,
+        sum_pool_pages: 256,
+        hot_full_pages: 128,
+        chunk_cap: 256,
+    };
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, scfg).expect("kv256k pool");
+    for &(name, cfg) in &[
+        ("off", loopcd::LoopCdCfg::off()),
+        ("hidden(w=0.5)", loopcd::LoopCdCfg::hidden(0.5)),
+        ("adaptive(w=0.5,a=0.0)", loopcd::LoopCdCfg::adaptive(0.5, 0.0)),
+        ("adaptive(w=0.5,a=0.1)", loopcd::LoopCdCfg::adaptive(0.5, 0.1)),
+    ] {
+        // Sparse B=1
+        eng.set_loopcd(loopcd::LoopCdCfg::off());
+        let mut s1 = kv256k::Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut s1, &toks[..n_pf - 1], 64).expect("sp pf1");
+        eng.set_loopcd(cfg);
+        s1.next_tok = toks[n_pf - 1];
+        let lg_sp = pool.step_single_logits(&mut s1).expect("sp b1");
+        let (sp_top1, sp_v0) = lg_sp
+            .iter()
+            .enumerate()
+            .fold((0u32, f32::NEG_INFINITY), |(bi, bv), (i, &v)| if v > bv { (i as u32, v) } else { (bi, bv) });
+        pool.reset_session(&mut s1);
+
+        // Sparse Verify T=1
+        eng.set_loopcd(loopcd::LoopCdCfg::off());
+        let mut s2 = kv256k::Kv256kSession::new(1);
+        pool.prefill_append_chunked(&mut s2, &toks[..n_pf - 1], 64).expect("sp pf2");
+        eng.set_loopcd(cfg);
+        let (vtk, vms) = pool.verify_tokens(&mut s2, &[toks[n_pf - 1]], false).expect("sp ver");
+        pool.reset_session(&mut s2);
+
+        println!(
+            "  Sparse {:>21} | b1_top1={:6} ver_top1={:6} (|dv|={:.4}, {:.1}ms)",
+            name, sp_top1, vtk[0].ids[0], (sp_v0 - vtk[0].vals[0]).abs(), vms
+        );
+    }
+    eng.set_loopcd(loopcd::LoopCdCfg::off());
 }
