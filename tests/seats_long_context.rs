@@ -1,17 +1,17 @@
 //! Long-context seat tests over the real model.
 //!
-//! These need the GGUF weights, so they are opt-in: set `INK_MODEL` to the model path. Without it each test prints
-//! a skip line and returns instead of failing, which keeps `cargo test` usable on machines that do not carry a
-//! 16 GiB model. The skip helper is copied from `tests/seats_real_model.rs`.
+//! These need the GGUF weights, so they are opt-in: `#[ignore = "requires INK_MODEL"]` keeps them out of a normal
+//! `cargo test`, and the `INK_MODEL` path guard still skips (instead of failing) when the variable is unset. The
+//! skip helper is copied from `tests/seats_real_model.rs`.
 //!
-//! They are the tests that would have been a panic before `SeatEngine::prompt_fits`: an over-long prompt used to
+//! They are the tests that would have been a panic before `SeatEngine::request_fits`: an over-long prompt used to
 //! reach `BatchEngine::prefill_packed`, whose `assert!(toks.len() < self.max_ctx)` fired. Now the seat layer
-//! consults `prompt_fits` BEFORE `admit`, so the assertion is unreachable through it.
+//! consults `request_fits` BEFORE `admit`, so the assertion is unreachable through it.
 //!
-//! Run them with (every `Engine::load` maps 16 GiB, so do not run beside another resident model):
+//! Every `Engine::load` maps 16 GiB, so run them SERIALLY and never beside another resident model:
 //!
 //! ```text
-//! cargo test --release --test seats_long_context -- --nocapture
+//! cargo test --release --test seats_long_context -- --ignored --test-threads=1 --nocapture
 //! ```
 
 use inkling::batch::{BatchEngine, KV_BLK, SWA_RING_BLKS};
@@ -65,10 +65,11 @@ fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1u64 << 20) as f64
 }
 
-/// Mirrors `main.rs`'s `BatchEngine` construction for the independent (non shared-prefix) path.
+/// Mirrors `main.rs`'s `BatchEngine` construction for the independent (non shared-prefix) path. `need_slice` is
+/// true because seats sample from full logits on the CPU.
 fn new_engine<'a>(eng: &'a Engine, max_batch: usize, init_swa: usize, init_full: usize) -> BatchEngine<'a> {
     let max_mem = BatchEngine::safe_mem_limit(eng, None);
-    BatchEngine::try_new(eng, max_batch, CTX, init_swa, init_full, false, max_mem)
+    BatchEngine::try_new(eng, max_batch, CTX, init_swa, init_full, true, max_mem)
         .unwrap_or_else(|e| panic!("BatchEngine::try_new: {e}"))
 }
 
@@ -90,6 +91,7 @@ fn repeated_prompt(tk: &Tokenizer, opening: &str, target: usize) -> Vec<u32> {
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
     let Some(path) = skip_line() else { return };
 
@@ -121,7 +123,7 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
     assert_eq!(batch.max_ctx, CTX, "the engine must run at the context these prompts were sized for");
 
     let engine = RealSeatEngine::new(batch);
-    let kv_budget = engine.free_pages().2;
+    let (free_swa_before, free_full_before, kv_budget) = engine.free_pages();
     let before = engine.kv_bytes();
     let mut driver = SeatDriver::new(SeatBackend::new(engine, SEATS, SEED));
 
@@ -141,7 +143,7 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
     let mut ticks = 0usize;
     // 12 decode steps + one admission tick per seat, with generous slack: a stalled run must fail, not spin.
     const MAX_TICKS: usize = 256;
-    while (driver.live() > 0 || finished.len() + refused.len() < SEATS) && ticks < MAX_TICKS {
+    while !driver.is_quiet() && ticks < MAX_TICKS {
         driver.tick();
         ticks += 1;
         peak = peak.max(driver.backend().kv_bytes());
@@ -159,6 +161,7 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
     }
 
     let after = driver.backend().kv_bytes();
+    let (free_swa_after, free_full_after) = driver.backend().free_pages();
     let per_seat: Vec<String> = (0..SEATS as u64)
         .map(|tag| match (finished.get(&tag), refused.get(&tag)) {
             (Some(produced), _) => format!("{tag}:{}tok", produced.len()),
@@ -168,19 +171,20 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
         .collect();
     evidence(&format!(
         "four_long_seats: seats_finished={} seats_refused={} peak_kv_mib={:.1} kv_budget_mib={:.1} \
-         prompt_lens={lengths:?} per_seat_tokens={per_seat:?} pool_bytes_before={before} pool_bytes_after={after}",
+         prompt_lens={lengths:?} per_seat_tokens={per_seat:?} pool_bytes_before={before} pool_bytes_after={after} \
+         free_pages_before=({free_swa_before},{free_full_before}) free_pages_after=({free_swa_after},{free_full_after})",
         finished.len(),
         refused.len(),
         mib(peak),
         mib(kv_budget),
     ));
 
-    assert_eq!(
-        finished.len() + refused.len(),
-        SEATS,
-        "every seat must either finish or be refused with a reason; per seat: {per_seat:?}"
-    );
-    for (tag, produced) in &finished {
+    // The pool was sized for all four whole requests: an all-refused (or partly refused) run is a FAILURE, not a
+    // vacuous pass. Every tag 0..4 must finish with its full budget.
+    assert!(refused.is_empty(), "no seat may be refused on a pool sized for all four; per seat: {per_seat:?}");
+    assert_eq!(finished.len(), SEATS, "all four seats must finish; per seat: {per_seat:?}");
+    for tag in 0..SEATS as u64 {
+        let produced = finished.get(&tag).unwrap_or_else(|| panic!("tag {tag} missing; per seat: {per_seat:?}"));
         assert_eq!(
             produced.len(),
             MAX_NEW,
@@ -194,9 +198,13 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
         mib(peak),
         mib(kv_budget)
     );
-    // The comparison is `PagedKvPool::bytes()` before the run against the same value after every seat is closed.
-    // This engine has no shared prefix (prefix bytes are 0), the pool is pre-sized, and `pool.bytes()` reports the
-    // pool's committed buffers, not the pages currently in use: no growth may happen, and the value must be equal.
+    // Free-page counts are the allocation evidence: every page taken must come back. `pool.bytes()` reports the
+    // pool's committed buffers (no growth may happen on a pre-sized pool), which is checked alongside them.
+    assert_eq!(
+        (free_swa_after, free_full_after),
+        (free_swa_before, free_full_before),
+        "free SWA/full pages must return to their pre-run counts once every seat is closed; per seat: {per_seat:?}"
+    );
     assert_eq!(
         after, before,
         "the KV pool must return to its pre-run committed size once every seat is closed \
@@ -206,13 +214,14 @@ fn four_long_seats_run_without_panicking_or_exceeding_the_budget() {
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn an_over_long_prompt_is_refused_not_panicked() {
     let Some(path) = skip_line() else { return };
 
     let eng = Engine::load(&path, CTX);
     let tk = Tokenizer::load(&eng.g);
 
-    // 2x the engine's context: before `prompt_fits` this reached `prefill_packed` and tripped its assertion.
+    // 2x the engine's context: before `request_fits` this reached `prefill_packed` and tripped its assertion.
     let overlong = repeated_prompt(&tk, "The capital of France in one word is", 2 * CTX);
     let normal = repeated_prompt(&tk, "Count from one to ten:", 24);
     assert_eq!(overlong.len(), 2 * CTX, "the over-long prompt must be twice the context");

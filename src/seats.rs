@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::batch::{BatchEngine, PagedKvPool, SeqSlot, KV_BLK, SWA_RING_BLKS};
+use crate::batch::{BatchEngine, PagedKvPool, SampleCfg, SeqSlot, KV_BLK, SWA_RING_BLKS};
 
 /// Handle for one admitted seat. Plain data: the backing engine decides what it means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,33 +101,79 @@ impl<B: Backend> Seats<B> {
 
 // --------------------------------------------------------------------------------------- seat backend
 
+/// What admission hands back: the engine's CS slot plus the token prefill already predicted.
+///
+/// The first token is not a decode result: `prefill_packed` computes it from the prompt's last position, and the
+/// seat layer must emit it exactly once before the first decode step feeds it back to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeatAdmission {
+    pub cs_slot: u32,
+    pub first_token: u32,
+}
+
 /// What the seat layer needs from the batched engine.
 ///
-/// Implemented for `BatchEngine` in a later step: the seat logic must never name a Metal type, so everything it
-/// can touch is behind this narrow port. The engine is `!Sync`/`!Send`, so the port object is held by value and
-/// every call stays on the driver thread.
+/// The seat logic must never name a Metal type, so everything it can touch is behind this narrow port. The engine
+/// is `!Sync`/`!Send`, so the port object is held by value and every call stays on the driver thread.
 pub trait SeatEngine {
     /// (free SWA pages, free full pages, KV budget bytes remaining)
     fn free_pages(&self) -> (usize, usize, usize);
-    /// Pages one seat will consume for `max_new` new tokens plus its SWA ring, as (SWA, full).
-    fn seat_page_cost(&self, max_new: usize) -> (usize, usize);
-    /// True only when this prompt can actually be prefilled: strictly shorter than the engine's context, with the
-    /// seat's own KV pages for it already free (or growable inside the KV budget).
+    /// True only when the WHOLE request fits: the prompt is strictly shorter than the engine's context, prompt plus
+    /// generation stays inside it, and the pages for both are free or growable inside the KV byte budget.
     ///
     /// `open_with` asks this BEFORE `admit`, so `BatchEngine::prefill_packed`'s context assertion is unreachable
-    /// through the seat layer. The prompt's own pages are checked here; the decode tail's pages for `max_new` are
-    /// gated separately by `seat_page_cost(max_new)` in `open_with`, which runs against the same page snapshot.
-    fn prompt_fits(&self, prompt_len: usize) -> bool;
-    /// Bytes the KV pool currently commits (`PagedKvPool::bytes`): a zero-growth pool reports a constant, a pool
-    /// that had to page in more storage reports its new size. Lets a test watch growth and prove a release returns
-    /// the pages it took.
+    /// through the seat layer, and a seat is never admitted whose decode tail a later admission could consume.
+    fn request_fits(&self, prompt_len: usize, max_new: usize) -> bool;
+    /// Bytes the KV pool currently commits (`PagedKvPool::bytes`): committed buffers, which do not shrink when
+    /// pages are freed. Lets a test watch growth; page restoration is observed through `free_pages`.
     fn kv_bytes(&self) -> usize;
-    /// Admit one seat as an independent sequence. `None` = the engine cannot hold it.
-    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, seed: u64) -> Option<u32>;
+    /// Admit one seat as an independent sequence, prefilling its prompt and reserving its whole decode tail.
+    /// `None` = the engine cannot hold it. `sampling` is already normalized; `seed` is this seat's own seed.
+    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, sampling: Sampling, seed: u64) -> Option<SeatAdmission>;
+    /// Record the token this seat will feed into its next decode step. The only writer of the engine's stored
+    /// `next_tok` after admission: `step_logits` consumes it but never updates it.
+    fn set_next_token(&mut self, id: SeatId, tok: u32);
     /// One decode step over the live seats, in `live` order; returns logits per seat in the same order.
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>>;
     /// Return a seat's CS slot and KV pages.
     fn retire(&mut self, id: SeatId);
+}
+
+/// Pages one whole request occupies, as (SWA, full), or `None` when the request is invalid.
+///
+/// Prefill supplies token one, so a request with a budget decodes `max_new - 1` more tokens: the last position
+/// that holds KV is `prompt_len + max_new - 2`, i.e. `prompt_len + max_new - 1` processed positions. A zero-budget
+/// request processes only its prompt. The SWA kind is a ring of `SWA_RING_BLKS` pages; full pages grow unbounded.
+pub fn request_page_cost(prompt_len: usize, max_new: usize, max_ctx: usize) -> Option<(usize, usize)> {
+    if prompt_len == 0 || prompt_len >= max_ctx {
+        return None;
+    }
+    let total = prompt_len.checked_add(max_new)?;
+    if total > max_ctx {
+        return None;
+    }
+    let positions = if max_new == 0 { prompt_len } else { total - 1 };
+    let full = positions.div_ceil(KV_BLK);
+    Some((full.min(SWA_RING_BLKS), full))
+}
+
+/// Whether the pages a request needs beyond what is already free fit the pool's remaining byte budget.
+///
+/// Every deficit and byte product is checked: an overflowing request is refused, never wrapped. The room is
+/// `budget_bytes - committed_bytes` (saturating: a pool already over budget has zero room, not a huge one).
+pub fn request_growth_fits(
+    need: (usize, usize),
+    free: (usize, usize),
+    committed_bytes: usize,
+    budget_bytes: usize,
+    page_bytes: (usize, usize),
+) -> bool {
+    let swa_deficit = need.0.saturating_sub(free.0);
+    let full_deficit = need.1.saturating_sub(free.1);
+    let Some(swa_bytes) = swa_deficit.checked_mul(page_bytes.0) else { return false };
+    let Some(full_bytes) = full_deficit.checked_mul(page_bytes.1) else { return false };
+    let Some(grow_bytes) = swa_bytes.checked_add(full_bytes) else { return false };
+    grow_bytes <= budget_bytes.saturating_sub(committed_bytes)
 }
 
 /// Real seat engine over the batched Metal engine.
@@ -144,7 +190,10 @@ pub struct RealSeatEngine<'a> {
 }
 
 impl<'a> RealSeatEngine<'a> {
-    pub fn new(batch: BatchEngine<'a>) -> Self {
+    pub fn new(mut batch: BatchEngine<'a>) -> Self {
+        // `step_logits` extracts full logits through the slice arena; an external constructor that passed
+        // `need_slice = false` must still reach its first decode with the arena present.
+        batch.ensure_arena(1, true, false);
         Self { batch, slots: BTreeMap::new(), last: BTreeMap::new() }
     }
 
@@ -173,48 +222,63 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         )
     }
 
-    fn seat_page_cost(&self, max_new: usize) -> (usize, usize) {
-        let full = max_new.div_ceil(KV_BLK);
-        (full.min(SWA_RING_BLKS), full)
-    }
-
-    fn prompt_fits(&self, prompt_len: usize) -> bool {
-        // Strictly less than the engine's context: `prefill_packed` asserts exactly this for every prompt.
-        if prompt_len == 0 || prompt_len >= self.batch.max_ctx {
-            return false;
-        }
-        let need_full = prompt_len.div_ceil(KV_BLK);
-        let need_swa = need_full.min(SWA_RING_BLKS);
+    fn request_fits(&self, prompt_len: usize, max_new: usize) -> bool {
+        let Some(need) = request_page_cost(prompt_len, max_new, self.batch.max_ctx) else { return false };
         let (free_swa, free_full, budget) = self.free_pages();
-        let (swa_page, full_page) = self.page_bytes();
-        let grow_bytes = need_swa.saturating_sub(free_swa) * swa_page
-            + need_full.saturating_sub(free_full) * full_page;
-        grow_bytes <= budget.saturating_sub(self.batch.pool.bytes())
+        request_growth_fits(need, (free_swa, free_full), self.batch.pool.bytes(), budget, self.page_bytes())
     }
 
     fn kv_bytes(&self) -> usize {
         self.batch.pool.bytes()
     }
 
-    /// Returns the CS slot handed to this seat.
-    ///
-    /// `BatchEngine::prefill_packed` asserts the context bound and panics when its pages do not fit, so the seat
-    /// layer must have gated it first (`open_with` asks `prompt_fits`). This repeat check is defensive: a seat that
-    /// cannot be paged in here is refused instead of panicking.
-    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, _seed: u64) -> Option<u32> {
-        if self.slots.contains_key(&id.0) || !self.prompt_fits(prompt.len()) {
+    /// Prefills the prompt and eagerly reserves the seat's whole decode tail, so a later admission cannot consume
+    /// the pages this seat will need. The repeat `request_fits` check gates `prefill_packed`'s context assertion
+    /// and page panic: a seat that cannot be paged in here is refused instead of panicking.
+    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, sampling: Sampling, seed: u64) -> Option<SeatAdmission> {
+        if self.slots.contains_key(&id.0) || !self.request_fits(prompt.len(), max_new) {
             return None;
         }
         // One CS slot per live sequence, and the pool cannot hold more sequences than max_batch.
         if self.slots.len() >= self.batch.max_batch {
             return None;
         }
-        let (mut slots, _, _) = self.batch.prefill_packed(&[(id.0 as usize, prompt, max_new)], None);
-        let slot = slots.pop()?;
+        let sampling = sampling.normalized();
+        let sample = if sampling.temp <= 0.0 {
+            None
+        } else {
+            // `prefill_packed` never seeds the RNG itself: its GPU sampler draws from `rng_buf`, so the seat's
+            // own seed must be in element 0 before the prefill runs (a single prompt draws element 0).
+            self.batch.init_rng(seed, 1);
+            Some(SampleCfg { temp: sampling.temp, top_k: sampling.top_k, top_p: sampling.top_p, softcap: sampling.softcap, seed })
+        };
+        let (mut slots, _, _) = self.batch.prefill_packed(&[(id.0 as usize, prompt, max_new)], sample);
+        let mut slot = slots.pop()?;
         let cs_slot = slot.cs_slot;
-        self.last.insert(id.0, slot.next_tok);
+        let first_token = slot.next_tok;
+
+        // Reserve the remaining decode pages now. Iterating EVERY block (not just the final position) is required
+        // for the modulo-`SWA_RING_BLKS` ring: a wrapped slot needs the low ring indices too.
+        let (need_swa, need_full) = request_page_cost(prompt.len(), max_new, self.batch.max_ctx)?;
+        let add_swa = need_swa.saturating_sub(slot.swa_pages.len());
+        let add_full = need_full.saturating_sub(slot.full_pages.len());
+        let kv_bud = self.batch.kv_budget();
+        self.batch.pool.ensure_free(&self.batch.eng.gpu, add_swa, add_full, kv_bud);
+        let positions = if max_new == 0 { prompt.len() } else { prompt.len() + max_new - 1 };
+        for p in (0..positions).step_by(KV_BLK) {
+            slot.ensure_pages_for(&mut self.batch.pool, p);
+        }
+
+        self.last.insert(id.0, first_token);
         self.slots.insert(id.0, slot);
-        Some(cs_slot)
+        Some(SeatAdmission { cs_slot, first_token })
+    }
+
+    fn set_next_token(&mut self, id: SeatId, tok: u32) {
+        if let Some(slot) = self.slots.get_mut(&id.0) {
+            slot.next_tok = tok;
+            self.last.insert(id.0, tok);
+        }
     }
 
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
@@ -229,9 +293,6 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         let mut rows = vec![Vec::new(); live.len()];
         if seqs.is_empty() {
             return rows;
-        }
-        for slot in seqs.iter() {
-            self.last.insert(slot.id as u32, slot.next_tok);
         }
         let logits = self.batch.step_logits(&mut seqs);
         for ((&pos, slot), row) in positions.iter().zip(seqs).zip(logits) {
@@ -260,6 +321,14 @@ pub struct Sampling {
     pub softcap: f32,
 }
 
+impl Sampling {
+    /// Clamp `top_k` to the GPU sampler's `1..=64` range. Idempotent: applied at `open_with` for the CPU sampler
+    /// and again at `RealSeatEngine::admit` for the prefill `SampleCfg`.
+    pub fn normalized(self) -> Sampling {
+        Sampling { top_k: self.top_k.clamp(1, 64), ..self }
+    }
+}
+
 /// No token ends a seat's run early: it samples until its token budget is spent.
 pub const NO_STOP: u32 = u32::MAX;
 
@@ -270,7 +339,7 @@ pub const DEFAULT_SAMPLING: Sampling = Sampling { temp: 0.8, top_k: 40, top_p: 0
 /// It must never take the live count or the seat's batch position as an input: the batch changes from step to step
 /// (a co-tenant arrives or retires), and a seed that moved with it would silently change a seat's token stream
 /// mid-generation.
-fn seat_seed(backend_seed: u64, id: SeatId) -> u64 {
+pub fn seat_seed(backend_seed: u64, id: SeatId) -> u64 {
     let mut z = backend_seed.wrapping_add((id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -282,6 +351,9 @@ pub struct SeatRun {
     pub id: SeatId,
     pub max_new: usize,
     pub produced: Vec<u32>,
+    /// The prefill token, waiting to be emitted without an engine step. `Some` only between admission and the
+    /// first `run_step` that carries it; a seat that is finished at admission still emits it exactly once.
+    pub pending: Option<u32>,
     pub finished: bool,
     pub stop: u32,
     /// This seat's own sampling stream. Created once, at admission, and advanced only by this seat's draws:
@@ -322,37 +394,41 @@ impl<E: SeatEngine> SeatBackend<E> {
 
     /// Admits a seat, or returns `false` leaving nothing behind and retiring nothing.
     ///
-    /// Refusals are checked cheapest first: the arena's own capacity, then the KV pages the seat would need, and
+    /// Refusals are checked cheapest first: the arena's own capacity, then whether the whole request fits, and
     /// only then the engine, so a seat refused for pages is never handed to `admit`.
     pub fn open_with(&mut self, id: SeatId, prompt: &[u32], max_new: usize, sampling: Sampling, stop: u32) -> bool {
         if self.seats.len() >= self.capacity || self.seats.contains_key(&(id.0 as usize)) {
             return false;
         }
-        // A prompt the engine cannot prefill is refused here, never handed to `admit`: an over-long prompt must
+        // A request the engine cannot hold is refused here, never handed to `admit`: an over-long prompt must
         // come back as `false`, not panic inside `prefill_packed`'s context assertion.
-        if !self.engine.prompt_fits(prompt.len()) {
+        if !self.engine.request_fits(prompt.len(), max_new) {
             return false;
         }
-        let (need_swa, need_full) = self.engine.seat_page_cost(max_new);
-        let (free_swa, free_full, _budget_bytes) = self.engine.free_pages();
-        if need_swa > free_swa || need_full > free_full {
-            return false;
-        }
+        let sampling = sampling.normalized();
         let seed = seat_seed(self.seed, id);
-        let Some(cs_slot) = self.engine.admit(id, prompt, max_new, seed) else {
+        let Some(admission) = self.engine.admit(id, prompt, max_new, sampling, seed) else {
             return false;
         };
         let sampler = crate::sampler::Sampler::new(sampling.temp, sampling.top_k, sampling.top_p, sampling.softcap, seed);
+        let mut produced = Vec::with_capacity(max_new.min(64));
+        let (pending, finished) = if max_new == 0 {
+            (None, true)
+        } else {
+            produced.push(admission.first_token);
+            (Some(admission.first_token), max_new == 1 || admission.first_token == stop)
+        };
         self.seats.insert(
             id.0 as usize,
             SeatRun {
                 id,
                 max_new,
-                produced: Vec::with_capacity(max_new.min(64)),
-                finished: false,
+                produced,
+                pending,
+                finished,
                 stop,
                 sampler,
-                cs_slot,
+                cs_slot: admission.cs_slot,
             },
         );
         true
@@ -361,6 +437,12 @@ impl<E: SeatEngine> SeatBackend<E> {
     /// Bytes the engine's KV pool currently commits (see `SeatEngine::kv_bytes`): the memory evidence a test reads.
     pub fn kv_bytes(&self) -> usize {
         self.engine.kv_bytes()
+    }
+
+    /// (free SWA pages, free full pages) the engine currently reports: the page evidence a test reads.
+    pub fn free_pages(&self) -> (usize, usize) {
+        let (swa, full, _) = self.engine.free_pages();
+        (swa, full)
     }
 
     pub fn run(&self, id: SeatId) -> &SeatRun {
@@ -378,32 +460,45 @@ impl<E: SeatEngine> SeatBackend<E> {
         Some(run)
     }
 
-    /// One batched decode step over `live`, in `live` order.
+    /// One batched step over `live`, in `live` order, emitting at most one token per seat.
     ///
-    /// Returns `(seat, Some(token))` for every seat that produced a token this step and `(seat, None)` for seats
-    /// that are finished, unknown, or were handed an empty logits row.
+    /// A seat's pending prefill token is emitted without an engine step; that seat does not also decode in this
+    /// call. Returns `(seat, Some(token))` for every seat that produced a token and `(seat, None)` for seats that
+    /// are finished, unknown, zero-budget, or were handed an empty logits row (which finishes them so they cannot
+    /// stay live forever).
     pub fn run_step(&mut self, live: &mut [SeatId]) -> Vec<(SeatId, Option<u32>)> {
-        let logits = self.engine.step_logits(live);
-        let mut out = Vec::with_capacity(live.len());
-        for (id, row) in live.iter().copied().zip(logits) {
-            let Some(run) = self.seats.get_mut(&(id.0 as usize)) else {
-                out.push((id, None));
+        let mut out: Vec<(SeatId, Option<u32>)> = live.iter().map(|&id| (id, None)).collect();
+        let mut decode: Vec<(usize, SeatId)> = Vec::new();
+        for (i, &id) in live.iter().enumerate() {
+            let Some(run) = self.seats.get_mut(&(id.0 as usize)) else { continue };
+            if let Some(tok) = run.pending.take() {
+                out[i].1 = Some(tok);
                 continue;
-            };
-            if run.finished || run.max_new == 0 || row.is_empty() {
-                if run.max_new == 0 {
-                    run.finished = true;
-                }
-                out.push((id, None));
+            }
+            if run.finished || run.max_new == 0 {
+                continue;
+            }
+            decode.push((i, id));
+        }
+        if decode.is_empty() {
+            return out;
+        }
+        let mut ids: Vec<SeatId> = decode.iter().map(|&(_, id)| id).collect();
+        let logits = self.engine.step_logits(&mut ids);
+        for ((i, id), row) in decode.into_iter().zip(logits) {
+            let run = self.seats.get_mut(&(id.0 as usize)).expect("a decoding seat is open");
+            if row.is_empty() {
+                run.finished = true;
                 continue;
             }
             // The seat's own stream only: no batch position, no live count, no reseed.
             let tok = run.sampler.sample(&row);
             run.produced.push(tok);
+            self.engine.set_next_token(id, tok);
             if run.produced.len() >= run.max_new || tok == run.stop {
                 run.finished = true;
             }
-            out.push((id, Some(tok)));
+            out[i].1 = Some(tok);
         }
         out
     }
@@ -562,17 +657,21 @@ mod tests {
 
     // ------------------------------------------------------------------------------------ seat backend
 
-    /// Test double for `SeatEngine`: configurable capacity, a token stream derived from the seat id alone, and
-    /// counters so the tests can see exactly what the seat layer asked the engine to do.
+    /// Bytes a fake SWA / full page costs: arbitrary, but fixed so budget arithmetic is exact.
+    const FAKE_PAGE_BYTES: (usize, usize) = (4096, 8192);
+
+    /// Test double for `SeatEngine`: a token stream derived from the seat id alone, real page accounting through
+    /// the same pure helpers the real engine uses, and counters so tests see exactly what the seat layer asked.
     #[derive(Debug)]
     struct FakeSeatEngine {
         free_swa: usize,
         free_full: usize,
         budget: usize,
-        page_cost: (usize, usize),
-        prompt_fits: bool,
         kv_bytes: usize,
-        seat_bytes: usize,
+        max_ctx: usize,
+        page_bytes: (usize, usize),
+        /// Pages reserved per admitted seat, restored exactly on retirement (the real eager tail reservation).
+        seat_pages: std::collections::BTreeMap<u32, (usize, usize)>,
         admitted: std::collections::BTreeSet<u32>,
         admit_allows: bool,
         spread: bool,
@@ -580,18 +679,26 @@ mod tests {
         admits: usize,
         steps: usize,
         retires: std::collections::BTreeMap<u32, usize>,
+        /// Last token fed to each seat; the decode assert checks it against the seat's own emitted stream.
+        fed: std::collections::BTreeMap<u32, u32>,
+        /// Decode steps each seat has taken (its own script index, never the global step count).
+        taken: std::collections::BTreeMap<u32, usize>,
     }
 
     impl Default for FakeSeatEngine {
         fn default() -> Self {
+            // Free pages cover the largest fixture (a 1000-token budget = 32 pages per kind, plus co-tenants);
+            // budget == kv_bytes models a pre-sized pool with zero growth room, so shortage tests stay refusals.
+            let (free_swa, free_full) = (64, 64);
+            let kv_bytes = free_swa * FAKE_PAGE_BYTES.0 + free_full * FAKE_PAGE_BYTES.1;
             Self {
-                free_swa: usize::MAX,
-                free_full: usize::MAX,
-                budget: usize::MAX,
-                page_cost: (2, 1),
-                prompt_fits: true,
-                kv_bytes: 0,
-                seat_bytes: 64 * 1024,
+                free_swa,
+                free_full,
+                budget: kv_bytes,
+                kv_bytes,
+                max_ctx: 4096,
+                page_bytes: FAKE_PAGE_BYTES,
+                seat_pages: std::collections::BTreeMap::new(),
                 admitted: std::collections::BTreeSet::new(),
                 admit_allows: true,
                 spread: false,
@@ -599,14 +706,22 @@ mod tests {
                 admits: 0,
                 steps: 0,
                 retires: std::collections::BTreeMap::new(),
+                fed: std::collections::BTreeMap::new(),
+                taken: std::collections::BTreeMap::new(),
             }
         }
     }
 
     impl FakeSeatEngine {
-        /// The token this seat must produce at engine step `step`: a pure function of the seat id and the step.
-        fn scripted(&self, id: SeatId, step: usize) -> u32 {
-            ((id.0 as usize * 7 + step) % self.vocab) as u32
+        /// A pre-sized pool holding exactly these free pages: committed bytes == budget, zero growth room.
+        fn sized(free_swa: usize, free_full: usize) -> Self {
+            let kv_bytes = free_swa * FAKE_PAGE_BYTES.0 + free_full * FAKE_PAGE_BYTES.1;
+            Self { free_swa, free_full, kv_bytes, budget: kv_bytes, ..Default::default() }
+        }
+
+        /// The token this seat produces at its own step `n`: a pure function of the seat id and the step.
+        fn scripted(&self, id: SeatId, n: usize) -> u32 {
+            ((id.0 as usize * 7 + n) % self.vocab) as u32
         }
 
         fn retire_count(&self, id: SeatId) -> usize {
@@ -623,35 +738,55 @@ mod tests {
             (self.free_swa, self.free_full, self.budget)
         }
 
-        fn seat_page_cost(&self, _max_new: usize) -> (usize, usize) {
-            self.page_cost
-        }
-
-        fn prompt_fits(&self, _prompt_len: usize) -> bool {
-            self.prompt_fits
+        fn request_fits(&self, prompt_len: usize, max_new: usize) -> bool {
+            let Some(need) = request_page_cost(prompt_len, max_new, self.max_ctx) else { return false };
+            request_growth_fits(need, (self.free_swa, self.free_full), self.kv_bytes, self.budget, self.page_bytes)
         }
 
         fn kv_bytes(&self) -> usize {
             self.kv_bytes
         }
 
-        fn admit(&mut self, id: SeatId, _prompt: &[u32], _max_new: usize, _seed: u64) -> Option<u32> {
+        fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, _sampling: Sampling, _seed: u64) -> Option<SeatAdmission> {
             self.admits += 1;
-            if self.admit_allows {
-                self.admitted.insert(id.0);
-                self.kv_bytes += self.seat_bytes;
-                Some(0)
-            } else {
-                None
+            if !self.admit_allows || !self.request_fits(prompt.len(), max_new) {
+                return None;
             }
+            let need = request_page_cost(prompt.len(), max_new, self.max_ctx)?;
+            // Model the real eager tail reservation: the whole request's pages leave the free set now.
+            self.free_swa -= need.0;
+            self.free_full -= need.1;
+            self.seat_pages.insert(id.0, need);
+            self.admitted.insert(id.0);
+            let first_token = self.scripted(id, 0);
+            self.fed.insert(id.0, first_token);
+            self.taken.insert(id.0, 0);
+            Some(SeatAdmission { cs_slot: 0, first_token })
+        }
+
+        fn set_next_token(&mut self, id: SeatId, tok: u32) {
+            self.fed.insert(id.0, tok);
         }
 
         fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
-            let step = self.steps;
             self.steps += 1;
             live.iter()
                 .map(|id| {
-                    let t = self.scripted(*id, step) as usize;
+                    let taken = self.taken.get(&id.0).copied().unwrap_or(0);
+                    let fed = self.fed.get(&id.0).copied().expect("a decoding seat must have been admitted");
+                    if self.spread {
+                        assert!(
+                            (0..3).any(|k| fed == self.scripted(*id, taken + k)),
+                            "seat {id:?} was fed {fed}, none of the tokens its last step offered"
+                        );
+                    } else {
+                        assert_eq!(
+                            fed,
+                            self.scripted(*id, taken),
+                            "seat {id:?} must be fed the last token it emitted"
+                        );
+                    }
+                    let t = self.scripted(*id, taken + 1) as usize;
                     let mut row = vec![0.0f32; self.vocab];
                     if self.spread {
                         row[t] = 2.0;
@@ -660,16 +795,22 @@ mod tests {
                     } else {
                         row[t] = 30.0;
                     }
+                    *self.taken.entry(id.0).or_insert(0) += 1;
                     row
                 })
                 .collect()
         }
 
         fn retire(&mut self, id: SeatId) {
-            // Only a seat that is actually live gives its pages back: a repeated retire must not subtract twice.
+            // Only a seat that is actually live gives its pages back: a repeated retire must not add twice.
             if self.admitted.remove(&id.0) {
-                self.kv_bytes = self.kv_bytes.saturating_sub(self.seat_bytes);
+                if let Some((swa, full)) = self.seat_pages.remove(&id.0) {
+                    self.free_swa += swa;
+                    self.free_full += full;
+                }
             }
+            self.fed.remove(&id.0);
+            self.taken.remove(&id.0);
             *self.retires.entry(id.0).or_insert(0) += 1;
         }
     }
@@ -681,8 +822,8 @@ mod tests {
 
     #[test]
     fn a_seat_is_refused_when_the_engine_cannot_hold_it() {
-        // The fake costs (2, 1) pages per seat but only reports one of each free.
-        let fake = FakeSeatEngine { free_swa: 1, free_full: 1, ..Default::default() };
+        // The request needs 2 pages of each kind but the pool holds only one of each, with no growth room.
+        let fake = FakeSeatEngine::sized(1, 1);
         let mut backend = SeatBackend::new(fake, 4, 0);
 
         assert!(!backend.open(SeatId(1), &[1, 2, 3], 32), "a seat the engine cannot page in must be refused");
@@ -774,6 +915,69 @@ mod tests {
     }
 
     #[test]
+    fn a_one_token_budget_emits_exactly_the_prefill_token() {
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 0);
+        let id = SeatId(3); // scripted(3, 0) = 21
+        assert!(backend.open_with(id, &[1, 2], 1, SCRIPTED, NO_STOP));
+        assert_eq!(backend.run(id).produced, vec![21], "the prefill token is the whole 1-token stream");
+        assert!(backend.run(id).finished, "a 1-token budget is spent at admission");
+
+        let mut live = vec![id];
+        assert_eq!(backend.run_step(&mut live), vec![(id, Some(21))], "the pending token is emitted once");
+        assert_eq!(backend.engine.steps, 0, "a 1-token seat must never reach a decode step");
+
+        // Repeated steps on the finished seat emit nothing and never advance the engine.
+        assert_eq!(backend.run_step(&mut live), vec![(id, None)]);
+        assert_eq!(backend.run_step(&mut live), vec![(id, None)]);
+        assert_eq!(backend.engine.steps, 0);
+        assert_eq!(backend.run(id).produced, vec![21]);
+    }
+
+    #[test]
+    fn a_prefill_stop_token_finishes_the_seat_without_decoding() {
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 0);
+        let id = SeatId(0); // scripted(0, 0) = 0 == stop
+        assert!(backend.open_with(id, &[1], 100, SCRIPTED, 0));
+        assert!(backend.run(id).finished, "a prefill stop token spends the run at admission");
+
+        let mut live = vec![id];
+        assert_eq!(backend.run_step(&mut live), vec![(id, Some(0))], "the stop token is emitted exactly once");
+        assert_eq!(backend.run_step(&mut live), vec![(id, None)]);
+        assert_eq!(backend.engine.steps, 0, "a prefill-stop seat must never reach a decode step");
+        assert_eq!(backend.run(id).produced, vec![0]);
+    }
+
+    #[test]
+    fn a_zero_budget_seat_finishes_at_admission_without_decoding() {
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 0);
+        let id = SeatId(1);
+        assert!(backend.open_with(id, &[1, 2], 0, SCRIPTED, NO_STOP));
+        assert!(backend.run(id).finished);
+        assert!(backend.run(id).produced.is_empty(), "a zero-budget seat produces nothing");
+
+        let mut live = vec![id];
+        assert_eq!(backend.run_step(&mut live), vec![(id, None)]);
+        assert_eq!(backend.run_step(&mut live), vec![(id, None)]);
+        assert_eq!(backend.engine.steps, 0, "a zero-budget seat must never reach a decode step");
+    }
+
+    #[test]
+    fn every_sampled_token_is_fed_back_to_the_engine() {
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 0);
+        let id = SeatId(2); // script: 14, 15, 16, ...
+        assert!(backend.open_with(id, &[1], 5, SCRIPTED, NO_STOP));
+        let mut live = vec![id];
+        for _ in 0..5 {
+            backend.run_step(&mut live);
+        }
+        assert_eq!(backend.run(id).produced, vec![14, 15, 16, 17, 18]);
+        assert_eq!(backend.engine.steps, 4, "the prefill token cost no decode; the other four did");
+        assert_eq!(backend.engine.fed[&id.0], 18, "the last sampled token must have been fed back");
+        // The fake's own decode assert (fed == the last emitted script token) would have panicked on any missed
+        // feedback; reaching this line means every sampled token was handed back before the next step.
+    }
+
+    #[test]
     fn closing_a_seat_retires_it_exactly_once() {
         let a = SeatId(4);
         let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 1);
@@ -805,8 +1009,8 @@ mod tests {
 
     #[test]
     fn an_over_long_prompt_is_refused_instead_of_panicking() {
-        // The engine says this prompt cannot be prefilled (it is at/over the context bound).
-        let fake = FakeSeatEngine { prompt_fits: false, ..Default::default() };
+        // Prompt plus generation exceeds the engine's context: the whole request cannot fit.
+        let fake = FakeSeatEngine { max_ctx: 8, ..Default::default() };
         let mut backend = SeatBackend::new(fake, 4, 0);
 
         assert!(
@@ -836,27 +1040,105 @@ mod tests {
 
     #[test]
     fn releasing_a_seat_returns_its_pages() {
-        const SEAT_BYTES: usize = 96 * 1024;
-        let fake = FakeSeatEngine { seat_bytes: SEAT_BYTES, ..Default::default() };
-        let mut backend = SeatBackend::new(fake, 2, 1);
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 1);
         let id = SeatId(2);
 
-        let before = backend.kv_bytes();
+        let before = backend.free_pages();
         assert!(backend.open(id, &[1, 2, 3], 8), "the seat must be admitted");
-        assert_eq!(
-            backend.kv_bytes(),
-            before + SEAT_BYTES,
-            "admission must grow the pool by the seat's own bytes"
-        );
+        assert_ne!(backend.free_pages(), before, "admission must consume the seat's reserved pages");
 
         assert!(backend.close(id).is_some(), "closing an open seat must hand back its state");
-        assert_eq!(backend.kv_bytes(), before, "closing must hand every page back");
+        assert_eq!(backend.free_pages(), before, "closing must hand every page back");
 
         assert!(backend.close(id).is_none(), "closing a seat twice must be a no-op");
-        assert_eq!(
-            backend.kv_bytes(),
-            before,
-            "a second close must not subtract the seat's pages twice"
+        assert_eq!(backend.free_pages(), before, "a second close must not add the seat's pages twice");
+    }
+
+    // ------------------------------------------------------------------------------------ admission arithmetic
+
+    #[test]
+    fn request_page_cost_boundaries() {
+        // Empty prompts and prompts at/over the context are invalid.
+        assert_eq!(request_page_cost(0, 8, 4096), None);
+        assert_eq!(request_page_cost(4096, 0, 4096), None);
+        assert_eq!(request_page_cost(4097, 0, 4096), None);
+        // A zero-budget request is allowed and costs only its prompt's pages.
+        assert_eq!(request_page_cost(32, 0, 4096), Some((1, 1)));
+        assert_eq!(request_page_cost(33, 0, 4096), Some((2, 2)));
+        // prompt + max_new == max_ctx is allowed; one over is not.
+        assert_eq!(request_page_cost(4000, 96, 4096), Some((33, 128)));
+        assert_eq!(request_page_cost(4000, 97, 4096), None);
+        // Processed positions at KV_BLK - 1, KV_BLK, KV_BLK + 1 (prefill supplies token one).
+        assert_eq!(request_page_cost(31, 1, 4096), Some((1, 1)));
+        assert_eq!(request_page_cost(32, 1, 4096), Some((1, 1)));
+        assert_eq!(request_page_cost(33, 1, 4096), Some((2, 2)));
+        assert_eq!(request_page_cost(1, 32, 4096), Some((1, 1)));
+        assert_eq!(request_page_cost(1, 33, 4096), Some((2, 2)));
+        // The SWA kind caps at the ring size; full pages keep growing.
+        assert_eq!(request_page_cost(2000, 100, 4096), Some((33, 66)));
+        // usize addition overflow is refused, never wrapped.
+        assert_eq!(request_page_cost(usize::MAX - 1, 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn request_growth_fits_boundaries() {
+        let page_bytes = (100, 200);
+        // Deficit (1, 1) costs exactly 300 bytes: 300 bytes of room fits, 299 does not.
+        assert!(request_growth_fits((2, 2), (1, 1), 700, 1000, page_bytes));
+        assert!(!request_growth_fits((2, 2), (1, 1), 701, 1000, page_bytes));
+        // Free pages covering the need cost zero growth, even with no byte room at all.
+        assert!(request_growth_fits((2, 2), (2, 2), 1000, 1000, page_bytes));
+        // A pool already over budget has zero room: zero growth still fits, any deficit does not.
+        assert!(request_growth_fits((1, 1), (4, 4), 2000, 1000, page_bytes));
+        assert!(!request_growth_fits((2, 2), (1, 1), 2000, 1000, page_bytes));
+        // Overflowing byte products are refused.
+        assert!(!request_growth_fits((usize::MAX, 0), (0, 0), 0, usize::MAX, (2, 2)));
+        assert!(!request_growth_fits((0, usize::MAX), (0, 0), 0, usize::MAX, (2, 2)));
+    }
+
+    #[test]
+    fn admission_needs_exact_swa_and_full_pages() {
+        // prompt 3 + max_new 32 -> 34 processed positions -> 2 pages of each kind.
+        let prompt = [1u32, 2, 3];
+        let mut exact = SeatBackend::new(FakeSeatEngine::sized(2, 2), 4, 0);
+        assert!(exact.open(SeatId(1), &prompt, 32), "exactly enough pages must admit the seat");
+
+        let mut short_swa = SeatBackend::new(FakeSeatEngine::sized(1, 2), 4, 0);
+        assert!(!short_swa.open(SeatId(1), &prompt, 32), "one SWA page short must refuse");
+        let mut short_full = SeatBackend::new(FakeSeatEngine::sized(2, 1), 4, 0);
+        assert!(!short_full.open(SeatId(1), &prompt, 32), "one full page short must refuse");
+    }
+
+    #[test]
+    fn a_growable_request_needs_exact_byte_budget() {
+        // Pool holds (1, 1); the request needs (2, 2): a deficit of one page of each kind.
+        let grow_bytes = FAKE_PAGE_BYTES.0 + FAKE_PAGE_BYTES.1;
+        let mut exact = FakeSeatEngine::sized(1, 1);
+        exact.budget = exact.kv_bytes + grow_bytes;
+        let mut backend = SeatBackend::new(exact, 4, 0);
+        assert!(backend.open(SeatId(1), &[1, 2, 3], 32), "exactly enough byte budget must admit the seat");
+
+        let mut short = FakeSeatEngine::sized(1, 1);
+        short.budget = short.kv_bytes + grow_bytes - 1;
+        let mut backend = SeatBackend::new(short, 4, 0);
+        assert!(!backend.open(SeatId(1), &[1, 2, 3], 32), "one byte short must refuse");
+    }
+
+    #[test]
+    fn a_second_admission_cannot_consume_the_first_seats_reserved_tail() {
+        // The pool holds three pages of each kind; one whole request reserves two of each, leaving one of each.
+        let mut backend = SeatBackend::new(FakeSeatEngine::sized(3, 3), 4, 0);
+        assert!(backend.open(SeatId(1), &[1, 2, 3], 32));
+        let after_first = backend.free_pages();
+
+        assert!(
+            !backend.open(SeatId(2), &[1, 2, 3], 32),
+            "the first seat's reserved tail must not be available to a second seat"
         );
+        assert_eq!(backend.free_pages(), after_first, "a refusal must not disturb the admitted seat's pages");
+
+        // With growth budget for the deficit, the same second request is admitted.
+        backend.engine.budget += 2 * (FAKE_PAGE_BYTES.0 + FAKE_PAGE_BYTES.1);
+        assert!(backend.open(SeatId(2), &[1, 2, 3], 32), "a within-budget growable request must be admitted");
     }
 }

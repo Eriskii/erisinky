@@ -1,18 +1,24 @@
-//! Does a seat's greedy stream depend on how many seats are live?
+//! Is the seat layer FAITHFUL to the batch engine at a given batch size?
 //!
-//! The seat layer steps with exact logits (`step_logits`) and samples per seat, so a seat *should* see identical
-//! numbers whether it runs alone or in a batch of four. That is a property of the batched kernels, not of the seat
-//! layer: if the pair path changes nsplit or the accumulator split with B, the logits move and the streams diverge.
-//! This test measures which of those is true instead of assuming either.
+//! The seat layer's contract is that a seat's stream equals what the batch engine itself produces for that
+//! sequence at the current B — the seat layer adds no perturbation (per-seat seed, per-seat RNG, exact logits).
+//! It does NOT claim the engine is B-invariant: the paged decode attention picks its online-softmax reduction
+//! `nsplit` from `b_len` (`src/batch.rs`), so the same prompt can legitimately argmax-flip between B=1 and B=4 at
+//! a near-tie. Measured on Inkling-2-Mini Q4_K_M (greedy, 6 tokens): "Roses are red and violets are blue" gives
+//! `[13, 68014, 40, …]` at B=1 but `[13, 68014, 371, …]` at B=4 — identically through `generate_independent` and
+//! through the seat layer. That divergence is a kernel property, not a seat-layer one.
 //!
-//! Opt-in, like `seats_real_model`: set `INK_MODEL`.
+//! So this file asserts seat == engine at the SAME B (each prompt alone, and all four batched), which is the
+//! property the seat layer actually controls. Opt-in: `#[ignore = "requires INK_MODEL"]`; every `Engine::load`
+//! maps 16 GiB, so run serially (`--ignored --test-threads=1`).
 
 use inkling::batch::BatchEngine;
 use inkling::engine::Engine;
 use inkling::seats::{RealSeatEngine, SeatBackend, SeatId, Sampling, NO_STOP};
 use inkling::tokenizer::Tokenizer;
 
-const GREEDY: Sampling = Sampling { temp: 1.0, top_k: 1, top_p: 1.0, softcap: 0.0 };
+/// True greedy (temp 0): the seat prefill takes the engine's fused-argmax path, exactly like a `None` oracle.
+const TRUE_GREEDY: Sampling = Sampling { temp: 0.0, top_k: 1, top_p: 1.0, softcap: 0.0 };
 const SEED: u64 = 0x5EED_5EED;
 const MAX_NEW: usize = 6;
 const CTX: usize = 4096;
@@ -30,18 +36,18 @@ fn model_path() -> Option<String> {
 
 fn new_engine<'a>(eng: &'a Engine, max_batch: usize) -> BatchEngine<'a> {
     let max_mem = BatchEngine::safe_mem_limit(eng, None);
-    BatchEngine::try_new(eng, max_batch, CTX, 8, 8, false, max_mem).expect("BatchEngine::try_new")
+    BatchEngine::try_new(eng, max_batch, CTX, 8, 8, true, max_mem).expect("BatchEngine::try_new")
 }
 
-/// Runs `prompts` as seats at the given capacity and returns every produced stream, in prompt order.
-fn run_at(path: &str, prompts: &[Vec<u32>], capacity: usize) -> Vec<Vec<u32>> {
+/// The seat layer's produced streams for `prompts` at capacity `capacity`, in prompt order.
+fn seat_streams(path: &str, prompts: &[Vec<u32>], capacity: usize) -> Vec<Vec<u32>> {
     let eng = Engine::load(path, CTX);
     let batch = new_engine(&eng, capacity);
     let mut backend = SeatBackend::new(RealSeatEngine::new(batch), capacity, SEED);
     let mut ids = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
         let id = SeatId(i as u32);
-        assert!(backend.open_with(id, p, MAX_NEW, GREEDY, NO_STOP), "seat {i} must be admitted");
+        assert!(backend.open_with(id, p, MAX_NEW, TRUE_GREEDY, NO_STOP), "seat {i} must be admitted");
         ids.push(id);
     }
     let mut live = ids.clone();
@@ -60,8 +66,18 @@ fn run_at(path: &str, prompts: &[Vec<u32>], capacity: usize) -> Vec<Vec<u32>> {
         .collect()
 }
 
+/// The engine's own `generate_independent` streams for `prompts` at `max_batch = capacity`, in prompt order.
+/// Greedy (`None`), no EOS stop, so it spends the whole budget exactly like the seats.
+fn engine_streams(path: &str, prompts: &[Vec<u32>], capacity: usize) -> Vec<Vec<u32>> {
+    let eng = Engine::load(path, CTX);
+    let mut batch = new_engine(&eng, capacity);
+    let (results, _) = batch.generate_independent(prompts, MAX_NEW, None, 0, false);
+    results
+}
+
 #[test]
-fn a_seats_stream_does_not_depend_on_how_many_seats_are_live() {
+#[ignore = "requires INK_MODEL"]
+fn a_seat_is_faithful_to_the_engine_at_the_same_batch_size() {
     let Some(path) = model_path() else { return };
 
     let eng = Engine::load(&path, CTX);
@@ -77,18 +93,18 @@ fn a_seats_stream_does_not_depend_on_how_many_seats_are_live() {
     .collect();
     drop(eng);
 
-    let alone: Vec<Vec<u32>> = prompts.iter().map(|p| run_at(&path, std::slice::from_ref(p), 1).remove(0)).collect();
-    let together = run_at(&path, &prompts, 4);
-
-    let mut mismatched = Vec::new();
-    for (i, (a, b)) in alone.iter().zip(together.iter()).enumerate() {
-        if a != b {
-            mismatched.push(format!("seat {i}: alone {a:?}\n         batched {b:?}"));
-        }
+    // Alone (B=1): each seat must equal the engine's own single-sequence generation.
+    for (i, p) in prompts.iter().enumerate() {
+        let seat = seat_streams(&path, std::slice::from_ref(p), 1).remove(0);
+        let engine = engine_streams(&path, std::slice::from_ref(p), 1).remove(0);
+        assert_eq!(seat, engine, "seat {i} alone must match generate_independent at B=1");
     }
-    assert!(
-        mismatched.is_empty(),
-        "greedy streams changed with batch size (the batched kernels are not numerically B-invariant):\n{}",
-        mismatched.join("\n")
-    );
+
+    // Batched (B=4): each seat must equal the engine's own 4-sequence generation for that slot. The streams may
+    // differ from the B=1 streams above (kernel `nsplit` is B-dependent); that is expected and not a failure.
+    let seats = seat_streams(&path, &prompts, 4);
+    let engines = engine_streams(&path, &prompts, 4);
+    for i in 0..prompts.len() {
+        assert_eq!(seats[i], engines[i], "seat {i} batched must match generate_independent at B=4");
+    }
 }

@@ -4,7 +4,7 @@ use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest, SeatStats};
-use inkling::seats::{self, RealSeatEngine, SeatBackend, DEFAULT_SAMPLING, NO_STOP};
+use inkling::seats::{self, RealSeatEngine, SeatBackend};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
@@ -738,7 +738,7 @@ fn run_batch(o: &Opts) {
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let n = if o.n_set { o.n } else { 256 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed }) };
     let need_slice = sample.is_some();
     let (results, stats) = if !o.prompts_file.is_empty() {
         let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
@@ -788,45 +788,6 @@ fn run_batch(o: &Opts) {
 /// Default seat-layer seed: fixed, so a `seats` run is reproducible unless `--seed` overrides it.
 const SEATS_SEED: u64 = 0x5EED_5EED;
 
-/// Reassembles one seat's token stream into text without ever splitting a UTF-8 character.
-///
-/// Approach: each token is decoded to its raw bytes (`Tokenizer::decode_bytes`, which may end mid-character),
-/// appended to a pending buffer, and only the longest complete-UTF-8 prefix is emitted; the incomplete tail is
-/// held back until the next token completes it. One buffer per seat, so interleaved seats cannot corrupt each
-/// other.
-#[derive(Default)]
-struct TextFragments {
-    pending: Vec<u8>,
-}
-
-impl TextFragments {
-    /// Appends a token's raw bytes and returns the text that is now complete.
-    fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let valid = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let tail = self.pending.split_off(valid);
-        let done = std::mem::replace(&mut self.pending, tail);
-        String::from_utf8(done).expect("valid_up_to prefix is valid UTF-8")
-    }
-}
-
-/// Decodes a whole token list through `TextFragments`, one token at a time.
-///
-/// `byte_of` maps a token id to its raw byte expansion; the CLI passes `|t| tk.decode_bytes(t)`. Kept separate so
-/// the reassembly logic is testable without a model or a tokenizer.
-#[cfg(test)]
-fn seat_text(tokens: &[u32], byte_of: impl Fn(u32) -> Vec<u8>) -> String {
-    let mut frags = TextFragments::default();
-    let mut out = String::new();
-    for &t in tokens {
-        out.push_str(&frags.push(&byte_of(t)));
-    }
-    out
-}
-
 /// `seats`: drive the seat layer from a terminal and stream each seat's tokens as they arrive.
 fn run_seats(o: &Opts) -> Result<(), String> {
     let eng = Engine::load(&o.model, o.ctx);
@@ -865,16 +826,19 @@ fn run_seats(o: &Opts) -> Result<(), String> {
     let init_full = capacity.min(prompts.len()) * per_seat_blocks;
     let init_swa = capacity.min(prompts.len()) * per_seat_blocks.min(batch::SWA_RING_BLKS);
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let be = BatchEngine::try_new(&eng, capacity, o.ctx, init_swa, init_full, false, max_mem)?;
+    // need_slice: seats sample from full logits on the CPU, so the decode slice arena must exist.
+    let be = BatchEngine::try_new(&eng, capacity, o.ctx, init_swa, init_full, true, max_mem)?;
     let backend = SeatBackend::new(RealSeatEngine::new(be), capacity, seed);
     let mut driver = SeatDriver::new(backend);
 
+    // The CLI's own sampling options and the tokenizer's EOS drive seats exactly as they drive `run`.
+    let sampling = seats::Sampling { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap };
     for (i, prompt) in prompts.iter().enumerate() {
         driver.submit(SeatRequest {
             prompt: prompt.clone(),
             max_new: n,
-            sampling: DEFAULT_SAMPLING,
-            stop: NO_STOP,
+            sampling,
+            stop: tk.eos,
             tag: i as u64,
         });
     }
@@ -882,17 +846,17 @@ fn run_seats(o: &Opts) -> Result<(), String> {
     // A turn is one batched step; admission of each wave costs a tick too. The cap keeps a stalled run finite.
     let waves = prompts.len().div_ceil(capacity).max(1);
     let max_turns = (n + 16).saturating_mul(waves + 1);
-    let mut frags: Vec<TextFragments> = (0..prompts.len()).map(|_| TextFragments::default()).collect();
+    let mut renderers: Vec<Renderer> = (0..prompts.len()).map(|_| Renderer::new(!o.hide_thinking, o.raw)).collect();
     let mut started = vec![false; prompts.len()];
     let mut out = std::io::stdout();
 
-    // `--stats` accounting: every event is counted, but nothing is printed unless the flag was given.
-    let prompt_tokens = prompts.iter().map(|p| p.len()).sum::<usize>();
+    // `--stats` accounting: prompt tokens count only for requests actually admitted, never for refused ones.
+    let mut prompt_tokens = 0usize;
     let (mut admitted, mut finished, mut refused) = (0usize, 0usize, 0usize);
     let mut peak_kv_bytes = 0usize;
 
     let mut turns = 0usize;
-    loop {
+    while !driver.is_quiet() {
         if turns >= max_turns {
             eprintln!("[seats] turn cap {max_turns} reached with {} seat(s) still live", driver.live());
             break;
@@ -900,30 +864,24 @@ fn run_seats(o: &Opts) -> Result<(), String> {
         driver.tick();
         turns += 1;
         peak_kv_bytes = peak_kv_bytes.max(driver.backend().kv_bytes());
-        let events = driver.drain_events();
-        // An empty event batch plus no live seats means the queue drained too: a queued request would either be
-        // admitted or refused, and both push an event.
-        if events.is_empty() && driver.live() == 0 { break; }
-
-        for ev in events {
+        for ev in driver.drain_events() {
             match ev {
-                SeatEvent::Admitted { .. } => admitted += 1,
+                SeatEvent::Admitted { tag, .. } => {
+                    admitted += 1;
+                    prompt_tokens += prompts[tag as usize].len();
+                }
                 SeatEvent::Token { tag, tok, .. } => {
-                    let text = frags[tag as usize].push(&tk.decode_bytes(tok));
-                    if text.is_empty() { continue; }
                     if !started[tag as usize] {
                         started[tag as usize] = true;
                         write!(out, "[{tag}] ").map_err(|e| e.to_string())?;
                     }
-                    write!(out, "{text}").map_err(|e| e.to_string())?;
-                    out.flush().map_err(|e| e.to_string())?;
+                    // The terminal EOS ends the run; it is not output text.
+                    if tok != tk.eos {
+                        renderers[tag as usize].push(&tk, tok, &mut out);
+                    }
                 }
                 SeatEvent::Finished { tag, produced, .. } => {
-                    // Normally empty: a seat ends on a token boundary and its buffer was drained above.
-                    let tail = frags[tag as usize].push(&[]);
-                    if !tail.is_empty() {
-                        write!(out, "{tail}").map_err(|e| e.to_string())?;
-                    }
+                    renderers[tag as usize].end(&mut out);
                     writeln!(out, "\n[{tag} done] {} tokens", produced.len()).map_err(|e| e.to_string())?;
                     out.flush().ok();
                     finished += 1;
@@ -944,10 +902,17 @@ fn run_seats(o: &Opts) -> Result<(), String> {
             tokens: driver.tokens_emitted(),
             prefill: driver.prefill_time(),
             decode: driver.decode_time(),
+            seat_decode: driver.seat_decode_time(),
             prompt_tokens,
             peak_kv_bytes,
         };
         eprintln!("{}", stats.summary_line());
+    }
+    if refused > 0 {
+        return Err(format!("{refused} request(s) refused"));
+    }
+    if !driver.is_quiet() {
+        return Err(format!("turn cap {max_turns} exhausted with work remaining"));
     }
     Ok(())
 }
@@ -960,7 +925,7 @@ fn bench_batch(o: &Opts) {
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let base_toks = tk.encode(&text, true);
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
-    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed }) };
     let need_slice = sample.is_some();
     let shared_mode = !o.independent;
     println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, sampling={}, mem_cap={:.2} GiB",
@@ -1125,7 +1090,7 @@ fn check_batch(o: &Opts) {
         let match_am = fused_am.iter().zip(&ref_am).filter(|(a, b)| a == b).count();
         println!("  fused k_lmhead_argmax exact match: {match_am}/{b_test} (stream 0: {} vs {})", fused_am[0], ref_am[0]);
 
-        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, seed: 42 };
+        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, softcap: eng.softcap, seed: 42 };
         let sampled = be2.step_tokens(&mut s_am, Some(sc));
         let in_range = sampled.iter().all(|&t| (t as usize) < nv);
         let mut uniq = sampled.clone(); uniq.sort(); uniq.dedup();
@@ -1140,7 +1105,7 @@ fn prof_batch(o: &Opts) {
     let shared = o.shared || !o.independent;
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let sample = if std::env::args().any(|a| a == "--temp") && o.temp > 0.0 {
-        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed })
+        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed })
     } else { None };
     let suf_pos = if shared { 16usize } else { ctx_pos.max(16) };
     let pages_full = b * (suf_pos + 1).div_ceil(batch::KV_BLK) + 16;
@@ -1276,22 +1241,4 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A multi-byte character must survive being split across two tokens: the reassembler holds the incomplete
-    /// tail back instead of panicking, and the concatenated fragments reproduce the original string exactly.
-    #[test]
-    fn text_fragments_never_split_a_multibyte_character() {
-        let whole = "héllo — 世界 ok";
-        // Two-byte chunks cut through 'é' (2 bytes), '—' (3 bytes) and '世'/'界' (3 bytes each).
-        let chunks: Vec<Vec<u8>> = whole.as_bytes().chunks(2).map(|c| c.to_vec()).collect();
-        assert!(chunks.len() > 1);
-        let tokens: Vec<u32> = (0..chunks.len() as u32).collect();
-        let decoded = seat_text(&tokens, |t| chunks[t as usize].clone());
-        assert_eq!(decoded, whole);
-    }
 }

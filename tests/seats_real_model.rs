@@ -1,22 +1,23 @@
 //! Real-model integration tests for the seat layer over `BatchEngine`.
 //!
-//! These tests need the GGUF weights, so they are opt-in: set `INK_MODEL` to the model path. Without it they skip
-//! instead of failing, which keeps `cargo test` usable on machines that do not carry a 16 GiB model.
-//!
-//! Run them with a short, cheap shape (23-token prompts, 8 new tokens) because every `Engine::load` maps 16 GiB:
+//! These tests need the GGUF weights, so they are opt-in: `#[ignore = "requires INK_MODEL"]` keeps them out of a
+//! normal `cargo test`, and the `INK_MODEL` path guard still skips (instead of failing) when the variable is unset.
+//! Every `Engine::load` maps 16 GiB, so run them SERIALLY and never beside another resident model:
 //!
 //! ```text
-//! cargo test --release --test seats_real_model -- --nocapture
+//! cargo test --release --test seats_real_model -- --ignored --test-threads=1 --nocapture
 //! ```
 
-use inkling::batch::{BatchEngine, KV_BLK, SWA_RING_BLKS};
-use inkling::engine::Engine;
+use inkling::batch::{BatchEngine, SampleCfg, KV_BLK, SWA_RING_BLKS};
+use inkling::engine::{Engine, E};
 use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest};
-use inkling::seats::{RealSeatEngine, SeatBackend, SeatId, Sampling, NO_STOP};
+use inkling::seats::{seat_seed, RealSeatEngine, SeatBackend, SeatId, Sampling, NO_STOP};
 use inkling::tokenizer::Tokenizer;
 
 /// Single-candidate sampling is the seat layer's greedy: the argmax wins no matter the temperature.
 const GREEDY: Sampling = Sampling { temp: 1.0, top_k: 1, top_p: 1.0, softcap: 0.0 };
+/// True greedy (temp 0): the seat prefill takes the engine's fused-argmax path, exactly like a `None` oracle.
+const TRUE_GREEDY: Sampling = Sampling { temp: 0.0, top_k: 1, top_p: 1.0, softcap: 0.0 };
 const SEED: u64 = 0x5EED_5EED;
 const MAX_NEW: usize = 8;
 const CTX: usize = 4096;
@@ -47,10 +48,11 @@ fn skip_line() -> Option<String> {
     }
 }
 
-/// Mirrors `main.rs`'s `BatchEngine` construction for the independent (non shared-prefix) path.
+/// Mirrors `main.rs`'s `BatchEngine` construction for the independent (non shared-prefix) path. `need_slice` is
+/// true because seats sample from full logits on the CPU.
 fn new_engine<'a>(eng: &'a Engine, max_batch: usize, init_swa: usize, init_full: usize) -> BatchEngine<'a> {
     let max_mem = BatchEngine::safe_mem_limit(eng, None);
-    BatchEngine::try_new(eng, max_batch, CTX, init_swa, init_full, false, max_mem)
+    BatchEngine::try_new(eng, max_batch, CTX, init_swa, init_full, true, max_mem)
         .unwrap_or_else(|e| panic!("BatchEngine::try_new: {e}"))
 }
 
@@ -81,6 +83,7 @@ fn run_seat_a(path: &str, prompt_a: &[u32], partner: &[u32], steps: usize) -> Ve
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn seats_do_not_cross_contaminate() {
     let Some(path) = skip_line() else { return };
 
@@ -112,46 +115,152 @@ fn seats_do_not_cross_contaminate() {
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn a_second_seat_is_refused_when_the_kv_budget_cannot_hold_it() {
     let Some(path) = skip_line() else { return };
 
     let eng = Engine::load(&path, CTX);
     let tk = Tokenizer::load(&eng.g);
     let prompt = tk.encode("Count from one to ten:", true);
+    assert!(prompt.len() <= 32, "the boundary prompt must stay inside one packed chunk, got {}", prompt.len());
 
-    // Exactly one long seat's page cost, no more: 2048 new tokens = 64 full blocks, of which the first 33 are SWA.
-    const LONG_NEW: usize = 2048;
-    let long_full = LONG_NEW.div_ceil(KV_BLK);
-    assert_eq!(long_full, 64);
-    let long_seat = (long_full.min(SWA_RING_BLKS), long_full);
+    // A 33-token generation boundary sized from prompt PLUS generation: prefill supplies token one, so the whole
+    // request processes prompt.len() + 32 positions.
+    const LONG_NEW: usize = 33;
+    let positions = prompt.len() + LONG_NEW - 1;
+    let need_full = positions.div_ceil(KV_BLK);
+    let need_swa = need_full.min(SWA_RING_BLKS);
 
-    let batch = new_engine(&eng, 2, long_seat.0, long_seat.1);
+    // The pool holds exactly one seat's whole request. max_batch 32 keeps the packed-prefill arena at the decode
+    // arena's capacity, so the only growth headroom the engine needs is one wo_y/ffn_y extension (32 * E words);
+    // that headroom is strictly smaller than a second seat's page cost, so the second request cannot grow in.
+    let mut batch = new_engine(&eng, 32, need_swa, need_full);
+    // Upper bound on the packed-prefill arena growth is one cap*E extension (wo_y/ffn_y alias across branches);
+    // 2x gives slack while staying far below a second seat's page cost.
+    let headroom = 2 * 32 * E * 4;
+    // The pool was sized to exactly one seat's whole request, and the second seat is identical, so its page
+    // deficit equals the pool's committed bytes. `bytes()` is public; no need for the crate-private kvb.
+    let deficit_bytes = batch.pool.bytes();
+    assert!(headroom < deficit_bytes, "test setup: growth headroom must be smaller than one seat's page cost");
+    batch.max_mem_bytes = batch.total_bytes() + headroom;
+
     let mut backend = SeatBackend::new(RealSeatEngine::new(batch), 2, SEED);
+    let before = backend.free_pages();
 
     let a = SeatId(0);
     let b = SeatId(1);
     assert!(
         backend.open_with(a, &prompt, LONG_NEW, GREEDY, NO_STOP),
-        "the pool holds exactly one long-context seat, so the first must be admitted"
+        "the pool holds exactly one whole request, so the first must be admitted"
     );
+    let after_first = backend.free_pages();
     assert!(
         !backend.open_with(b, &prompt, LONG_NEW, GREEDY, NO_STOP),
-        "the second long-context seat must be refused once the first has taken its pages"
+        "the second request must be refused: its pages are neither free nor growable inside the budget"
+    );
+    assert_eq!(
+        backend.free_pages(),
+        after_first,
+        "the refusal must not change the first seat's free-page allocation"
     );
     assert_eq!(backend.seats().count(), 1, "a refused seat must leave no state behind");
 
-    // The refusal must not have touched the admitted seat: it is still live and still decodes.
+    // The admitted seat runs its FULL budget undisturbed by the refusal.
     let mut live = vec![a];
-    let out = backend.run_step(&mut live);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0, a);
-    assert!(out[0].1.is_some(), "the admitted seat must still produce a token after the refusal");
-    assert_eq!(backend.run(a).produced.len(), 1);
-    assert!(!backend.run(a).finished);
+    for _ in 0..LONG_NEW * 2 {
+        backend.run_step(&mut live);
+        if backend.run(a).finished {
+            break;
+        }
+    }
+    assert!(backend.run(a).finished, "the admitted seat must finish its whole budget");
+    assert_eq!(backend.run(a).produced.len(), LONG_NEW, "the admitted seat must spend all {LONG_NEW} tokens");
 
-    // And it can still be retired exactly once.
+    // And it can still be retired exactly once, returning every page.
     assert!(backend.close(a).is_some());
     assert!(backend.close(a).is_none());
+    assert_eq!(
+        backend.free_pages(),
+        before,
+        "closing must return the free SWA/full counts to their original values"
+    );
+}
+
+#[test]
+#[ignore = "requires INK_MODEL"]
+fn seats_match_greedy_batch_token_for_token() {
+    let Some(path) = skip_line() else { return };
+
+    let eng = Engine::load(&path, CTX);
+    let tk = Tokenizer::load(&eng.g);
+    let prompt = tk.encode("The capital of France in one word is", true);
+    drop(eng);
+
+    // n = 1 pins the prefill token itself; n = 12 pins the whole autoregressive handoff.
+    for &n in &[1usize, 12] {
+        // Oracle: the batch engine's own independent generation, greedy, no EOS stop.
+        let eng = Engine::load(&path, CTX);
+        let mut batch = new_engine(&eng, 1, 8, 8);
+        let (mut oracle, _) = batch.generate_independent(&[prompt.clone()], n, None, tk.eos, false);
+        drop(batch);
+        drop(eng);
+
+        // Seats: the same prompt through the seat backend, true greedy, no stop token.
+        let eng = Engine::load(&path, CTX);
+        let batch = new_engine(&eng, 1, 8, 8);
+        let mut backend = SeatBackend::new(RealSeatEngine::new(batch), 1, SEED);
+        assert!(backend.open_with(SeatId(0), &prompt, n, TRUE_GREEDY, NO_STOP), "the seat must be admitted");
+        let mut live = vec![SeatId(0)];
+        for _ in 0..n * 2 {
+            backend.run_step(&mut live);
+            if backend.run(SeatId(0)).finished {
+                break;
+            }
+        }
+        let stream = backend.close(SeatId(0)).expect("the seat was open").produced;
+        assert_eq!(stream.len(), n, "the seat must spend its whole budget (n={n})");
+        assert_eq!(
+            stream,
+            oracle.remove(0),
+            "the seat stream must match generate_independent token for token (n={n})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires INK_MODEL"]
+fn a_non_greedy_prefill_token_matches_the_batch_oracle() {
+    let Some(path) = skip_line() else { return };
+
+    let eng = Engine::load(&path, CTX);
+    let tk = Tokenizer::load(&eng.g);
+    let prompt = tk.encode("Count from one to ten:", true);
+    let softcap = eng.softcap;
+    drop(eng);
+
+    // The seat's own seed, from the public helper — never a re-implementation of the seed algorithm.
+    let seed = seat_seed(SEED, SeatId(0));
+
+    // Oracle: one prompt, one token, the seat's seed and identical normalized sampling. A single-prompt prefill
+    // draws rng element 0, i.e. the seed unmodified, which is exactly what the seat's init_rng(seed, 1) sets.
+    let eng = Engine::load(&path, CTX);
+    let mut batch = new_engine(&eng, 1, 8, 8);
+    let sc = SampleCfg { temp: 0.8, top_k: 40, top_p: 0.95, softcap, seed };
+    let (oracle, _) = batch.generate_independent(&[prompt.clone()], 1, Some(sc), tk.eos, false);
+    drop(batch);
+    drop(eng);
+
+    let eng = Engine::load(&path, CTX);
+    let batch = new_engine(&eng, 1, 8, 8);
+    let mut backend = SeatBackend::new(RealSeatEngine::new(batch), 1, SEED);
+    let sampling = Sampling { temp: 0.8, top_k: 40, top_p: 0.95, softcap };
+    assert!(backend.open_with(SeatId(0), &prompt, 1, sampling, NO_STOP), "the seat must be admitted");
+    let produced = backend.close(SeatId(0)).expect("the seat was open").produced;
+    assert_eq!(produced.len(), 1, "a 1-token budget is exactly the prefill token");
+    assert_eq!(
+        produced, oracle[0],
+        "the seat's prefill RNG initialization and first-token sampling must match the batch oracle"
+    );
 }
 
 // ------------------------------------------------------------------------------- concurrent driver
@@ -176,6 +285,7 @@ fn dump_side_by_side(tk: &Tokenizer, live_trace: &[usize], streams: &std::collec
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn the_driver_serves_seats_side_by_side() {
     let Some(path) = skip_line() else { return };
 
@@ -287,17 +397,8 @@ fn the_driver_serves_seats_side_by_side() {
         ));
     }
 
-    // 4. No seat echoes another's tokens.
-    for a in 0..SEATS {
-        for b in (a + 1)..SEATS {
-            if finished.get(&a).is_some() && finished.get(&a) == finished.get(&b) {
-                problems.push(format!(
-                    "tags {a} and {b} produced identical streams: {:?}",
-                    finished.get(&a)
-                ));
-            }
-        }
-    }
+    // Different prompts may legitimately produce identical completions, so stream equality across tags is not a
+    // failure; cross-talk is caught by the per-tag stream equality above and by `seats_do_not_cross_contaminate`.
 
     assert!(problems.is_empty(), "concurrent serving failed:\n  {}", problems.join("\n  "));
 }
