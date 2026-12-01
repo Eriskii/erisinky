@@ -3,7 +3,7 @@ use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
-use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest};
+use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest, SeatStats};
 use inkling::seats::{self, RealSeatEngine, SeatBackend, DEFAULT_SAMPLING, NO_STOP};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
@@ -26,7 +26,7 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
-  seats             serve independent seats side by side, streaming each seat's tokens (-b N, -p TEXT or --prompts FILE)
+  seats             serve independent seats side by side, streaming each seat's tokens (-b N, -p TEXT or --prompts FILE; --stats for a prefill/decode summary)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -55,6 +55,7 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
+  --stats           seats: print one prefill/decode summary line to stderr when the run ends
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
@@ -68,7 +69,7 @@ struct Opts {
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
-    kv_bits: u32, topk_pages: usize, seed_set: bool,
+    kv_bits: u32, topk_pages: usize, seed_set: bool, stats: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -85,7 +86,7 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, seed_set: false };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, seed_set: false, stats: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -126,6 +127,7 @@ fn parse() -> (String, Opts) {
             "--seed" => { o.seed = v().parse().unwrap(); o.seed_set = true; }
             "--greedy" => { o.temp = 0.0; o.temp_set = true; }
             "--hide-thinking" => o.hide_thinking = true,
+            "--stats" => o.stats = true,
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
@@ -884,6 +886,11 @@ fn run_seats(o: &Opts) -> Result<(), String> {
     let mut started = vec![false; prompts.len()];
     let mut out = std::io::stdout();
 
+    // `--stats` accounting: every event is counted, but nothing is printed unless the flag was given.
+    let prompt_tokens = prompts.iter().map(|p| p.len()).sum::<usize>();
+    let (mut admitted, mut finished, mut refused) = (0usize, 0usize, 0usize);
+    let mut peak_kv_bytes = 0usize;
+
     let mut turns = 0usize;
     loop {
         if turns >= max_turns {
@@ -892,6 +899,7 @@ fn run_seats(o: &Opts) -> Result<(), String> {
         }
         driver.tick();
         turns += 1;
+        peak_kv_bytes = peak_kv_bytes.max(driver.backend().kv_bytes());
         let events = driver.drain_events();
         // An empty event batch plus no live seats means the queue drained too: a queued request would either be
         // admitted or refused, and both push an event.
@@ -899,7 +907,7 @@ fn run_seats(o: &Opts) -> Result<(), String> {
 
         for ev in events {
             match ev {
-                SeatEvent::Admitted { .. } => {}
+                SeatEvent::Admitted { .. } => admitted += 1,
                 SeatEvent::Token { tag, tok, .. } => {
                     let text = frags[tag as usize].push(&tk.decode_bytes(tok));
                     if text.is_empty() { continue; }
@@ -918,10 +926,28 @@ fn run_seats(o: &Opts) -> Result<(), String> {
                     }
                     writeln!(out, "\n[{tag} done] {} tokens", produced.len()).map_err(|e| e.to_string())?;
                     out.flush().ok();
+                    finished += 1;
                 }
-                SeatEvent::Refused { tag, reason } => eprintln!("[{tag} refused] {reason:?}"),
+                SeatEvent::Refused { tag, reason } => {
+                    refused += 1;
+                    eprintln!("[{tag} refused] {reason:?}");
+                }
             }
         }
+    }
+
+    if o.stats {
+        let stats = SeatStats {
+            seats_admitted: admitted,
+            seats_finished: finished,
+            seats_refused: refused,
+            tokens: driver.tokens_emitted(),
+            prefill: driver.prefill_time(),
+            decode: driver.decode_time(),
+            prompt_tokens,
+            peak_kv_bytes,
+        };
+        eprintln!("{}", stats.summary_line());
     }
     Ok(())
 }

@@ -7,6 +7,7 @@
 //! thread is spawned and no `Send`/`Sync` bound is added: the driver is a loop body, not a runtime.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::seats::{Sampling, SeatBackend, SeatEngine, SeatId};
 
@@ -48,12 +49,28 @@ pub struct SeatDriver<E: SeatEngine> {
     events: Vec<SeatEvent>,
     tags: BTreeMap<u32, u64>,
     next_id: u32,
+    /// Wall time spent inside the admit loop of `tick` (prefill runs inside `open_with`).
+    prefill: Duration,
+    /// Wall time spent inside the one `run_step` call per non-empty `tick` (decode).
+    decode: Duration,
+    /// Tokens emitted by this driver so far, across every seat.
+    emitted: u64,
 }
 
 impl<E: SeatEngine> SeatDriver<E> {
     pub fn new(backend: SeatBackend<E>) -> Self {
         let capacity = backend.capacity;
-        Self { backend, capacity, queue: VecDeque::new(), events: Vec::new(), tags: BTreeMap::new(), next_id: 0 }
+        Self {
+            backend,
+            capacity,
+            queue: VecDeque::new(),
+            events: Vec::new(),
+            tags: BTreeMap::new(),
+            next_id: 0,
+            prefill: Duration::ZERO,
+            decode: Duration::ZERO,
+            emitted: 0,
+        }
     }
 
     /// Queues a request. Admission happens on the next `tick`, in queue order.
@@ -69,6 +86,7 @@ impl<E: SeatEngine> SeatDriver<E> {
 
         // 1. Admission, in queue order, one per free seat. A full arena leaves the queue alone (backpressure,
         //    nothing is lost); a request the engine cannot hold is reported and dropped, never retried.
+        let admit_start = Instant::now();
         while !self.queue.is_empty() {
             if self.backend.seats().count() >= self.capacity {
                 break;
@@ -89,17 +107,21 @@ impl<E: SeatEngine> SeatDriver<E> {
                 out.push(SeatEvent::Refused { tag: req.tag, reason });
             }
         }
+        self.prefill += admit_start.elapsed();
 
         // 2. Exactly one batched step per tick, over every live seat. A seat admitted above steps here too: its
         //    prefill already ran inside `open_with`, so its first decode step is due now.
         let mut live: Vec<SeatId> = self.backend.seats().map(|run| run.id).collect();
         let mut produced = 0usize;
         if !live.is_empty() {
+            let step_start = Instant::now();
             let results = self.backend.run_step(&mut live);
+            self.decode += step_start.elapsed();
             for (id, tok) in results {
                 if let Some(tok) = tok {
                     out.push(SeatEvent::Token { id, tok, tag: self.tag_of(id) });
                     produced += 1;
+                    self.emitted += 1;
                 }
             }
 
@@ -142,8 +164,89 @@ impl<E: SeatEngine> SeatDriver<E> {
         &self.backend
     }
 
+    /// Wall time this driver has spent admitting seats (prefill happens inside `open_with`).
+    pub fn prefill_time(&self) -> Duration {
+        self.prefill
+    }
+
+    /// Wall time this driver has spent inside batched decode steps.
+    pub fn decode_time(&self) -> Duration {
+        self.decode
+    }
+
+    /// Tokens this driver has emitted across every seat.
+    pub fn tokens_emitted(&self) -> u64 {
+        self.emitted
+    }
+
     fn tag_of(&self, id: SeatId) -> u64 {
         self.tags.get(&id.0).copied().expect("every live seat was admitted by the driver")
+    }
+}
+
+/// A finished run's totals, split so prefill can be attributed separately from decode.
+///
+/// Pure arithmetic over the driver's counters: constructing one needs no model, which is what makes the
+/// rate maths testable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatStats {
+    pub seats_admitted: usize,
+    pub seats_finished: usize,
+    pub seats_refused: usize,
+    pub tokens: u64,
+    pub prefill: Duration,
+    pub decode: Duration,
+    pub prompt_tokens: usize,
+    pub peak_kv_bytes: usize,
+}
+
+impl SeatStats {
+    /// Decode tokens per second per finished seat. `0.0` (never `inf`/`NaN`) when there is nothing to divide by.
+    pub fn per_seat_tokens_per_sec(&self) -> f64 {
+        let secs = self.decode.as_secs_f64();
+        if secs <= 0.0 || self.seats_finished == 0 {
+            return 0.0;
+        }
+        let rate = self.tokens as f64 / secs / self.seats_finished as f64;
+        if rate.is_finite() { rate } else { 0.0 }
+    }
+
+    /// Decode tokens per second across all seats. `0.0` (never `inf`/`NaN`) on a zero-duration run.
+    pub fn aggregate_tokens_per_sec(&self) -> f64 {
+        let secs = self.decode.as_secs_f64();
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        let rate = self.tokens as f64 / secs;
+        if rate.is_finite() { rate } else { 0.0 }
+    }
+
+    /// Prefill (prompt) tokens per second.
+    pub fn prefill_tokens_per_sec(&self) -> f64 {
+        let secs = self.prefill.as_secs_f64();
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        let rate = self.prompt_tokens as f64 / secs;
+        if rate.is_finite() { rate } else { 0.0 }
+    }
+
+    /// One greppable summary line: prefill and decode reported separately, with their rates.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "seats={} finished={} refused={} prompt_tokens={} new_tokens={} prefill={:.0}ms ({:.0} tok/s) decode={:.0}ms ({:.1} tok/s, {:.1} tok/s/seat) peak_kv={:.1} MiB",
+            self.seats_admitted,
+            self.seats_finished,
+            self.seats_refused,
+            self.prompt_tokens,
+            self.tokens,
+            self.prefill.as_secs_f64() * 1e3,
+            self.prefill_tokens_per_sec(),
+            self.decode.as_secs_f64() * 1e3,
+            self.aggregate_tokens_per_sec(),
+            self.per_seat_tokens_per_sec(),
+            self.peak_kv_bytes as f64 / 1048576.0,
+        )
     }
 }
 
@@ -389,5 +492,64 @@ mod tests {
         assert_eq!(d.tick(), 0);
         assert_eq!(log.borrow().steps, 0, "an idle tick must not call the engine");
         assert!(d.drain_events().is_empty());
+    }
+
+    #[test]
+    fn stats_report_zero_rates_without_dividing_by_zero() {
+        let empty = SeatStats::default();
+        assert_eq!(empty.aggregate_tokens_per_sec(), 0.0, "no decode time and no tokens must be 0 tok/s");
+        assert_eq!(empty.per_seat_tokens_per_sec(), 0.0, "no finished seats must be 0 tok/s/seat");
+        let line = empty.summary_line();
+        assert!(!line.contains("inf"), "a zero run must not print an infinite rate: {line}");
+        assert!(!line.contains("NaN"), "a zero run must not print a NaN rate: {line}");
+    }
+
+    #[test]
+    fn stats_compute_rates_from_elapsed_and_counts() {
+        let s = SeatStats {
+            seats_admitted: 4,
+            seats_finished: 4,
+            tokens: 48,
+            decode: Duration::from_millis(600),
+            ..SeatStats::default()
+        };
+        assert!((s.aggregate_tokens_per_sec() - 80.0).abs() < 0.01, "48 tok / 0.6 s = 80 tok/s, got {}", s.aggregate_tokens_per_sec());
+        assert!((s.per_seat_tokens_per_sec() - 20.0).abs() < 0.01, "80 tok/s over 4 seats = 20 tok/s/seat, got {}", s.per_seat_tokens_per_sec());
+
+        // The summary line is the greppable contract: pin its exact shape.
+        let full = SeatStats {
+            seats_admitted: 4,
+            seats_finished: 4,
+            seats_refused: 0,
+            tokens: 48,
+            prefill: Duration::from_millis(1200),
+            decode: Duration::from_millis(567),
+            prompt_tokens: 4800,
+            peak_kv_bytes: 812 * 1048576,
+        };
+        assert_eq!(
+            full.summary_line(),
+            "seats=4 finished=4 refused=0 prompt_tokens=4800 new_tokens=48 prefill=1200ms (4000 tok/s) decode=567ms (84.7 tok/s, 21.2 tok/s/seat) peak_kv=812.0 MiB"
+        );
+    }
+
+    #[test]
+    fn a_run_accumulates_prefill_and_decode_time_separately() {
+        let max_new = 3;
+        let (mut d, _log) = driver(2);
+        d.submit(req(&[1], max_new, 1));
+        d.submit(req(&[2], max_new, 2));
+        d.run_until_quiet(16);
+
+        // The fake's admit path allocates per-seat state and runs real function calls, so both buckets spend
+        // time; the assertions that matter are the token count and that the two buckets are separate.
+        assert_eq!(d.tokens_emitted(), (2 * max_new) as u64, "two seats must emit their whole budgets");
+        assert!(d.decode_time() > Duration::ZERO, "decode must accumulate the run_step time");
+        assert!(d.prefill_time() > Duration::ZERO, "prefill must accumulate the admit-loop time");
+        assert!(
+            d.live() == 0,
+            "the run must drain so the recorded totals are the whole run: {} live",
+            d.live()
+        );
     }
 }
