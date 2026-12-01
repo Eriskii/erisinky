@@ -16,7 +16,7 @@
 
 use crate::batch::{BatchEngine, PagedKvPool, PrefixCache, SampleCfg, SeqSlot, KV_BLK, NTC_B, SWA_RING_BLKS};
 use crate::engine::{
-    slot_of, EmbedArgs, Engine, Layer, MoeGemmHArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, C_ARGMAX, C_ATTN, C_COMB,
+    slot_of, AccumLayout, EmbedArgs, Engine, Layer, MoeGemmHArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, C_ARGMAX, C_ATTN, C_COMB,
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
     C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
@@ -2801,7 +2801,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 5. Mode C Layer-Pipelined Macro-Batching sweep (`B_macro = 512, 1024, 2048, 4096`, `B_micro = 256`).
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "disk expert offloader requires the M5 fp16 tensor path (hgemm)");
+    assert!(eng.accum_layout == AccumLayout::Quad, "disk expert offloader requires the M5 Quad fp16 tensor path");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],

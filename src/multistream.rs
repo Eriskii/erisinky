@@ -3,7 +3,7 @@
 //! and shared non-silent KV cache over Inkling 2 Mini's zero-copy mmapped GGUF weights.
 
 use crate::engine::{
-    slot_of, CtrlBArgs, CtrlBJob, Engine, GemmHArgs, HSeg, Layer, LoopW, MixJob, MoeGemmHArgs,
+    slot_of, AccumLayout, CtrlBArgs, CtrlBJob, Engine, GemmHArgs, HSeg, Layer, LoopW, MixJob, MoeGemmHArgs,
     ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH,
     NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
@@ -1113,6 +1113,8 @@ const META_KVW_OFF: u32 = 32;
 
 impl<'a> MsEngine<'a> {
     pub fn new(eng: &'a Engine, adapter: MsAdapter, max_kv: usize) -> MsEngine<'a> {
+        assert!(eng.hgemm && matches!(eng.accum_layout, AccumLayout::Quad | AccumLayout::Pair),
+                "multistream requires a supported fp16 tensor accumulator layout; do not set INK_NO_TENSOR or INK_NO_HGEMM");
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
@@ -1354,7 +1356,7 @@ impl<'a> MsEngine<'a> {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(64);
         }
-        self.go(e, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128);
+        self.go(e, self.eng.gemm_sg(false), &a, (1, tiles as usize, 1), 128);
     }
 
     fn lora_add_segs(&self, e: &Enc, segs: &[MsLoraSeg], m: usize, run_b: bool) {
@@ -1527,15 +1529,16 @@ impl<'a> MsEngine<'a> {
         };
         self.go(e, "k_tohalf", &tha, (E.div_ceil(1024), m * TOPK, 1), 256);
 
+        let (sg8, sg4) = if self.eng.is_pair() { ("k_moe_sg8_p", "k_moe_sg4_p") } else { ("k_moe_sg8", "k_moe_sg4") };
         let gu_cls: [(&str, usize); NTC_B] = [
-            ("k_moe_sg8", 256),
-            ("k_moe_sg4", 128),
+            (sg8, 256),
+            (sg4, 128),
             ("k_moe_dir_gu2", 128),
             ("k_moe_dir_gu1", 128),
         ];
         let dn_cls: [(&str, usize); NTC_B] = [
-            ("k_moe_sg8", 256),
-            ("k_moe_sg4", 128),
+            (sg8, 256),
+            (sg4, 128),
             ("k_moe_dir_dn2", 128),
             ("k_moe_dir_dn1", 128),
         ];
@@ -2043,5 +2046,119 @@ impl<'a> MsEngine<'a> {
             active_m: m,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::accum_layout_tests::{f16_to_f32, f32_to_f16, zbuf};
+    use crate::engine::metal_src;
+    use crate::metal::Gpu;
+    use objc2_metal::MTLCommandBufferStatus;
+
+    /// `k_ms_kv_attn` must attend the shared KV ring of the *whole* KV group, not only the token the current
+    /// channel wrote itself: tick 0 lets the user channel append its K/V, tick 1 is an agent token that
+    /// contributes zero K/V of its own but still reads the user's key/value back. Model-free (the kernel only
+    /// needs its activation arena, the KV ring, per-channel state and the small META table).
+    #[test]
+    fn shared_kv_is_visible_across_channels() {
+        let gpu = Gpu::new(&metal_src(false), &[]);
+        let dim = NKV * HD; // one KV group: every query head of this group reads the same K/V rows
+        let (g, m, kv_cap, slot_idx) = (0usize, 0usize, 2usize, 0usize);
+        let (q_off, gate_off, out_off) = (0u32, 2048u32, 4096u32);
+        let (k_off, v_off, r_off, sink_off) = (6144u32, 8192u32, 10240u32, 11264u32);
+        let (seq_cs_off, seq_pos_off, kv_write_off) = (0u32, 16u32, 32u32);
+
+        // every projected weight table the kernel reads (qclip / short conv / rel bias) stays zero: with a zero
+        // query and zero relative bias every attention score collapses to the sink score 0, so the softmax weights
+        // are exactly 1 and the output is the value mean times the output gate.
+        let pb = zbuf(&gpu, 256 * 1024);
+        let a = zbuf(&gpu, 16384 * 4);
+        let kv = zbuf(&gpu, 2 * NKV * kv_cap * HD * 2);
+        let cs = zbuf(&gpu, MS_CHANNELS * 3 * NCH * 4);
+        let ticks = gpu.buffer_with(&[0u8; 8]); // KV_TICKS[1], the tick the appended key was written at
+        let meta = zbuf(&gpu, 64 * 4);
+
+        let args = |cur_tick: u32, n_kv: u32| MsAttnArgs {
+            m: m as u32, kv_cap: kv_cap as u32, slot_idx: slot_idx as u32, is_swa: 0,
+            cur_tick, n_kv, j_start: 0, n_vis_past: n_kv, layer_slot: 0, max_channels: MS_CHANNELS as u32,
+            seq_cs_off, seq_pos_off, kv_write_off,
+            q_off, k_off, v_off, r_off, sink_off, kdyn_off: -1, vdyn_off: -1,
+            kconv_t_w: 0, vconv_t_w: 0, qclip_w: 0, relclip_w: 0, relbias_w: 0,
+            log_alpha: 0.0, log_floor: 1.0, gate_off, out_off, pad0: 0, pad1: 0, pad2: 0,
+        };
+        // one attention threadgroup per KV group; the other groups see the same ring but the test only checks group g
+        let run = |at: &MsAttnArgs| {
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.buf(&pb, 0, 1); e.buf(&a, 0, 2); e.buf(&kv, 0, 3); e.buf(&cs, 0, 4);
+            e.bytes(at, 5); e.buf(&ticks, 0, 6); e.buf(&meta, 0, 7);
+            e.pso(&gpu.pso("k_ms_kv_attn"));
+            e.dispatch((NKV, m + 1, 1), 128);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "k_ms_kv_attn did not run");
+        };
+        let set_meta = |ch: usize, pos: u32, write_idx: u32| unsafe {
+            let p = meta.contents().as_ptr() as *mut u32;
+            *p.add(seq_cs_off as usize + m) = ch as u32;
+            *p.add(seq_pos_off as usize + m) = pos;
+            *p.add(kv_write_off as usize + m) = write_idx;
+        };
+        let v_base = |write_idx: usize| (slot_idx * 2 + NKV + g) * kv_cap * HD + write_idx * HD;
+        let zero_current_kv = || unsafe {
+            let af = a.contents().as_ptr() as *mut f32;
+            for c in 0..dim { *af.add(k_off as usize + c) = 0.0; *af.add(v_off as usize + c) = 0.0; }
+        };
+        let read_out = || -> Vec<f32> {
+            unsafe {
+                let op = (a.contents().as_ptr() as *const u16).add(out_off as usize * 2);
+                (0..3).flat_map(|h| (0..HD).map(move |d| f16_to_f32(*op.add((g * 3 + h) * HD + d)))).collect()
+            }
+        };
+
+        // tick 0: the user channel appends a nonzero K/V of its own at ring slot 0
+        unsafe {
+            let af = a.contents().as_ptr() as *mut f32;
+            for c in 0..dim {
+                *af.add(k_off as usize + c) = 0.25 + (c % 5) as f32 * 0.1;
+                *af.add(v_off as usize + c) = 0.5 + (c % 7) as f32 * 0.125;
+            }
+        }
+        set_meta(CH_USER_IN, 0, 0);
+        run(&args(0, 0));
+        let vcached: Vec<f32> = unsafe {
+            let kvp = kv.contents().as_ptr() as *const u16;
+            (0..HD).map(|d| f16_to_f32(*kvp.add(v_base(0) + d))).collect()
+        };
+        assert!(vcached.iter().any(|x| x.abs() > 1e-4), "tick 0 cached no value vector: {vcached:?}");
+
+        // tick 1: an agent token that contributes zero K/V of its own; the user key written at tick 0 is the only
+        // visible past entry. Zero query and zero relative bias make every score equal the sink score 0, so all
+        // softmax weights are 1: L = 1 sink + 2 keys and the output is the cached value mean scaled by sigmoid(1.0).
+        zero_current_kv();
+        unsafe {
+            let gp = (a.contents().as_ptr() as *mut u16).add(gate_off as usize * 2);
+            for i in 0..NH * HD { *gp.add(i) = f32_to_f16(1.0); }
+        }
+        set_meta(CH_AGENT_OUT, 1, 1); // its own append lands on ring slot 1, outside the attended [0, n_kv) range
+        run(&args(1, 1));
+        let attended = read_out();
+        let gate = 1.0 / (1.0 + (-1.0f32).exp());
+        for h in 0..3 {
+            for d in 0..HD {
+                let exp = gate * vcached[d] / 3.0;
+                let got = attended[h * HD + d];
+                assert!((got - exp).abs() <= 2e-3, "kv group {g} head {}: dim {d}: got {got}, expected {exp}", g * 3 + h);
+            }
+        }
+
+        // the same agent token with no visible past: only its own (zero) value -> a genuinely different output
+        set_meta(CH_AGENT_OUT, 1, 0xFFFF_FFFF); // pure read, no append
+        run(&args(1, 0));
+        let alone = read_out();
+        assert!(alone.iter().all(|x| x.abs() <= 1e-4), "self-only attention is not empty: {alone:?}");
+        let max_delta = (0..3 * HD).map(|i| (attended[i] - alone[i]).abs()).fold(0.0f32, f32::max);
+        assert!(max_delta > 1e-4, "attending the shared KV changed nothing (max delta {max_delta})");
     }
 }

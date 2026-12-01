@@ -3,7 +3,7 @@
 //! and a local ErisLLM-style HTTP streaming chat WebUI server.
 
 use crate::engine::{
-    Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
+    AccumLayout, Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
 use crate::metal::{Buf, Enc};
 use crate::multistream::{json_escape, parse_json, JVal};
@@ -506,6 +506,7 @@ pub(crate) struct LinSpec {
 
 impl PersonaHook {
     pub fn new(eng: &Engine, ad0: PersonaAdapter, ad1: PersonaAdapter) -> Self {
+        assert!(eng.accum_layout == AccumLayout::Quad, "dual-persona LoRA currently requires the M5 Quad fp16 tensor path");
         let pb_len = eng.pb.length();
         let pb_live = eng.gpu.buffer(pb_len);
         unsafe {
