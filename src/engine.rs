@@ -125,6 +125,7 @@ pub const KERNELS: &[&str] = &[
     "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8", "k_ver_topk_final_bitonic",
     "k_repack_dn_to_q4", "k_wht32_act",
     "k_dn_alphaedit_z", "k_replaceme_bridge_f32", "k_replaceme_commit_f32", "k_harvest_moe_sq",
+    "k_steer_fout_masked",
     "k_loopcd_hidden", "k_coda_cs_copy_f32", "k_coda_cs_copy_hcs", "k_buf_copy_f32",
     "k_lmhead_q6k_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
     "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
@@ -579,6 +580,15 @@ pub struct DnQ4State {
     pub layer_mask: u32,
 }
 
+/// Configuration for opt-in Mechanistic Thinking-Only `L17` Effort/Density-Circuit compression during speculative decode.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThinkSteerCfg {
+    pub scale: f32,
+    pub think_id: u32,
+    pub end_msg_id: u32,
+    pub text_id: u32,
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -608,6 +618,16 @@ pub struct Engine {
     pub ws_bridge: RefCell<Option<crate::ws_edit::WsBridgeGpu>>,
     /// Offline-only activation/MoE harvest buffers during `calibrate-loopcd` (`None` during normal inference).
     pub ws_harvest: RefCell<Option<crate::ws_edit::WsHarvestGpu>>,
+    /// Opt-in Mechanistic Thinking-Only Effort-Circuit steering buffer `[E]` F32 (`None` = zero-flag lossless).
+    pub think_steer: RefCell<Option<Buf>>,
+    /// Opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort-Circuit residual steering buffer `[E]` F32.
+    pub think_steer_l17: RefCell<Option<Buf>>,
+    /// If true, inject `think_steer_l17` at EVERY recurrent pass exit (feeding Pass 1, Pass 2, AND Coda); else Pass-2 -> Coda only.
+    pub think_steer_l17_all_pass: std::cell::Cell<bool>,
+    /// Exact per-slot steering scales for the current verify step (`[0.0; 8]` = zero dispatch!).
+    pub think_steer_scales: std::cell::Cell<[f32; 8]>,
+    /// Runtime Thinking-Only compression config used by `dspark::generate_spec_*` (`scale == 0.0` = disabled!).
+    pub think_steer_cfg: std::cell::Cell<ThinkSteerCfg>,
     /// Lazy immutable backup of `pb` bytes for clean weight-space patch/restore (`None` until first patch).
     pb_orig: RefCell<Option<Vec<u8>>>,
     pub layers: Vec<Layer>,
@@ -794,7 +814,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1260,6 +1280,107 @@ impl Engine {
         e.barrier();
         e.buf(&self.w, 0, 0);
         e.buf(&self.pb, 0, 1);
+    }
+
+    /// Install or clear an opt-in Mechanistic Thinking-Only Effort-Circuit steering vector (`len == E` F32).
+    pub fn set_think_steer_dir(&self, dir: Option<&[f32]>) {
+        self.think_steer_scales.set([0.0; 8]);
+        let Some(v) = dir else {
+            *self.think_steer.borrow_mut() = None;
+            return;
+        };
+        assert_eq!(v.len(), E, "think_steer_dir must have length E={E}");
+        let buf = self.gpu.buffer(E * 4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), buf.contents().as_ptr() as *mut f32, E);
+        }
+        *self.think_steer.borrow_mut() = Some(buf);
+    }
+
+    /// Dispatch `k_steer_fout_masked` (`~0.008 ms`) ONLY when a direction is loaded and at least one verify slot has scale != 0.
+    pub(crate) fn encode_think_steer_fout(&self, e: &Enc, t: usize, fout_f32_off: u32, fout_h_off: u32, tok_base: u32) {
+        let scales = self.think_steer_scales.get();
+        if !scales[..t.min(8)].iter().any(|&s| s.abs() > 1e-6) {
+            return;
+        }
+        let borrow = self.think_steer.borrow();
+        let Some(ref dir_buf) = *borrow else { return; };
+        let cfg = self.think_steer_cfg.get();
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SteerFoutArgs {
+            fout_off: u32,
+            fouth_off: u32,
+            e: u32,
+            t: u32,
+            tok_base: u32,
+            end_msg_id: u32,
+            text_id: u32,
+            pad0: u32,
+            scales: [f32; 8],
+        }
+        let sa = SteerFoutArgs {
+            fout_off: fout_f32_off, fouth_off: fout_h_off, e: E as u32, t: t as u32,
+            tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
+        };
+        let n = (t * E) as u32;
+        e.pso(&self.gpu.pso("k_steer_fout_masked"));
+        e.buf(dir_buf, 0, 8);
+        e.bytes(&sa, 5);
+        e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
+        e.barrier();
+    }
+
+    /// Install or clear an opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort/Density-Circuit residual steering vector (`len == E` F32).
+    pub fn set_think_steer_l17_dir(&self, dir: Option<&[f32]>, all_passes: bool) {
+        self.think_steer_l17_all_pass.set(all_passes);
+        let Some(v) = dir else {
+            *self.think_steer_l17.borrow_mut() = None;
+            return;
+        };
+        assert_eq!(v.len(), E, "think_steer_l17_dir must have length E={E}");
+        let buf = self.gpu.buffer(E * 4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), buf.contents().as_ptr() as *mut f32, E);
+        }
+        *self.think_steer_l17.borrow_mut() = Some(buf);
+    }
+
+    /// Dispatch in-place F32 `k_steer_fout_masked` (`fouth_off = 0`, `~0.008 ms`) on `L17` loop-exit residual `cur_off`!
+    pub(crate) fn encode_think_steer_l17(&self, e: &Enc, t: usize, cur_off: u32, is_final_pass: bool, tok_base: u32) {
+        if !is_final_pass && !self.think_steer_l17_all_pass.get() {
+            return;
+        }
+        let scales = self.think_steer_scales.get();
+        if !scales[..t.min(8)].iter().any(|&s| s.abs() > 1e-6) {
+            return;
+        }
+        let borrow = self.think_steer_l17.borrow();
+        let Some(ref dir_buf) = *borrow else { return; };
+        let cfg = self.think_steer_cfg.get();
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SteerFoutArgs {
+            fout_off: u32,
+            fouth_off: u32,
+            e: u32,
+            t: u32,
+            tok_base: u32,
+            end_msg_id: u32,
+            text_id: u32,
+            pad0: u32,
+            scales: [f32; 8],
+        }
+        let sa = SteerFoutArgs {
+            fout_off: cur_off, fouth_off: 0, e: E as u32, t: t as u32,
+            tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
+        };
+        let n = (t * E) as u32;
+        e.pso(&self.gpu.pso("k_steer_fout_masked"));
+        e.buf(dir_buf, 0, 8);
+        e.bytes(&sa, 5);
+        e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
+        e.barrier();
     }
 
     pub fn set_moe_down_q4(&self, on: bool) {
@@ -3845,6 +3966,10 @@ impl Engine {
                 let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
                 cur = self.layer_verify_dense(e, p0, t, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vb);
             }
+            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                e.buf(&self.toks, 0, 6);
+            }
+            self.encode_think_steer_l17(e, t, b.vec(cur), pass == n_pass - 1, p0 as u32);
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if let Some(ref h) = *self.ws_harvest.borrow() {
                 if pass < 3 {
@@ -3922,6 +4047,10 @@ impl Engine {
             self.go(e, C_OMIX, "k_buf_copy_f32", &bc, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
         }
         cap_tap(e, b.ver_fout, 3); // visit 48 (final normalized output)
+        if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+            e.buf(&self.toks, 0, 6);
+        }
+        self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
 
         // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
         if loopcd_logits_ready && self.output.ty == T_Q6_K {

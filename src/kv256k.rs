@@ -4828,6 +4828,10 @@ impl<'a> Kv256kPool<'a> {
                 let slot_pass = if n_pass == 2 && pass == 1 && self.eng.use_pass2_slot_for_2p.get() { 2 } else { pass };
                 cur = run_ver_layer(slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, None);
             }
+            if self.eng.think_steer_cfg.get().scale.abs() > 1e-6 {
+                e.buf(&self.toks[0], 0, 6);
+            }
+            self.eng.encode_think_steer_l17(e, t, da.vec(cur), pass == n_pass - 1, 0);
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if need_p0_ref == Some(pass) {
                 ref_bank = Some(bank);
@@ -4891,6 +4895,10 @@ impl<'a> Kv256kPool<'a> {
             self.eng.encode_replaceme_out_bridge(e, t, da.ver_fout, da.ver_fout_h, true);
         }
         cap_tap(da.ver_fout, 3); // visit 48
+        if self.eng.think_steer_cfg.get().scale.abs() > 1e-6 {
+            e.buf(&self.toks[0], 0, 6);
+        }
+        self.eng.encode_think_steer_fout(e, t, da.ver_fout, da.ver_fout_h, 0);
 
         // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
         if loopcd_logits_ready && self.eng.output.ty == crate::gguf::T_Q6_K {

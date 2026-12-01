@@ -1954,6 +1954,15 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 
     let auto_k = n_spec == 0;
     let fixed_k = n_spec.clamp(1, DS_MAX_SPEC);
+    let ts_cfg = eng.think_steer_cfg.get();
+    let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
+    let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
+    let set_ts = |in_th: bool| {
+        if ts_on {
+            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+        }
+    };
+    set_ts(in_think);
     let mut adapt = AdaptiveK::new(false, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
     eng.reserve(p0 + max_new_toks + 16, true);
@@ -2014,12 +2023,17 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
             out.push(tok);
             emit_count += 1;
             last_emitted = tok;
+            if ts_on {
+                if tok == ts_cfg.think_id { in_think = true; }
+                else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+            }
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
                 stop = true;
                 break;
             }
         }
+        set_ts(in_think && !stop);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
@@ -2235,6 +2249,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
             cur_used_sam = false;
         }
     }
+    if ts_on { eng.think_steer_scales.set([0.0; 8]); }
     stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
     (out, stats)
 }
@@ -2270,6 +2285,15 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
     let mut adapt = AdaptiveK::new(true, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
     let eng = pool.eng;
+    let ts_cfg = eng.think_steer_cfg.get();
+    let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
+    let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
+    let set_ts = |in_th: bool| {
+        if ts_on {
+            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+        }
+    };
+    set_ts(in_think);
 
     let try_sam = |sam: &Option<&mut DualSamDrafter>, max_k: usize, rem: usize| -> Option<DraftProposal> {
         let s = sam.as_deref()?;
@@ -2327,12 +2351,17 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
             out.push(tok);
             emit_count += 1;
             last_emitted = tok;
+            if ts_on {
+                if tok == ts_cfg.think_id { in_think = true; }
+                else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+            }
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
                 stop = true;
                 break;
             }
         }
+        set_ts(in_think && !stop);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
@@ -2401,6 +2430,7 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
             cur_used_sam = false;
         }
     }
+    if ts_on { eng.think_steer_scales.set([0.0; 8]); }
     stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
     Ok((out, stats))
 }
@@ -2560,6 +2590,7 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
             cur_top64 = pool.read_verify_topk(tr.n_nodes);
         }
     }
+    pool.eng.think_steer_scales.set([0.0; 8]);
     stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
     Ok((out, stats))
 }

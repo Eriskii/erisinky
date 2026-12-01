@@ -7197,3 +7197,44 @@ kernel void k_harvest_moe_sq(device const float * A [[buffer(2)]],
         EXP_MASS[(ulong) a.ip * NEXP + tid] += m;
     }
 }
+
+struct SteerFoutArgs {
+    uint fout_off;
+    uint fouth_off;
+    uint e;
+    uint t;
+    uint tok_base;
+    uint end_msg_id; // if non-zero, auto-disables steering on-GPU at/after <|end_message|> in speculative batch!
+    uint text_id;    // if non-zero, auto-disables steering on-GPU at/after <|content_text|> in speculative batch!
+    uint pad0;
+    float scales[8]; // exact per-slot steering scale (`0.0f` = untouched, guarantees 100% T=1 == T=4..8 parity!)
+};
+
+// Mechanistic Thinking-Only Effort/Density-Circuit Steering (`~0.008 ms`, ZERO dispatch when inactive or all scales == 0):
+// Steers `L17` residual (when `fouth_off == 0`) or `ver_fout_h` (when `fouth_off != 0`) strictly for verify slots
+// inside `<|content_thinking|>`, checking `TOKS [[buffer(6)]]` on-GPU so `<|end_message|>` / `<|content_text|>`
+// and all subsequent prose/code tokens stay 100.000% untouched even inside fused zero-sync speculative batches!
+kernel void k_steer_fout_masked(device float * A [[buffer(2)]],
+                                device const uint * TOKS [[buffer(6)]],
+                                device const float * DIR [[buffer(8)]],
+                                constant SteerFoutArgs & a [[buffer(5)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint total = a.t * a.e;
+    if (gid >= total) return;
+    const uint ti = gid / a.e;
+    const float sc = a.scales[ti];
+    if (sc == 0.0f) return;
+    if (a.end_msg_id != 0u || a.text_id != 0u) {
+        for (uint j = 0u; j <= ti; j++) {
+            const uint tk = TOKS[a.tok_base + j];
+            if ((a.end_msg_id != 0u && tk == a.end_msg_id) || (a.text_id != 0u && tk == a.text_id)) return;
+        }
+    }
+    const uint c = gid - ti * a.e;
+    const float v = A[a.fout_off + gid] + sc * DIR[c];
+    if (a.fouth_off == 0u) {
+        A[a.fout_off + gid] = v;
+    } else {
+        ((device half *) (A + a.fouth_off))[gid] = half(v);
+    }
+}

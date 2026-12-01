@@ -1383,7 +1383,1087 @@ pub fn run_diag_think_compress(eng: &Engine, tk: &Tokenizer) -> Result<(), Strin
     }
     let _ = (&mut top_over, &mut top_conc);
 
+    // =========================================================================
+    // REPORT 5E: CAUSAL THINKING-ONLY `v_eff` EFFORT-CIRCUIT STEERING (`~0.008 ms`)
+    //            (0.000000 change outside `<|content_thinking|>`, zero prose loss!)
+    // =========================================================================
+    println!("\n--- [REPORT 5E] CAUSAL THINKING-ONLY `v_eff` EFFORT-VECTOR STEERING (3P Exact, WS3P-Mass, WS2P-P0) ---");
+    // Save universal `v_eff_fout` (`h(0.02) - h(0.50)`, 2304 F32s = 9 KiB) for runtime `--think-compress`!
+    let dir_path = Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_dir.f32");
+    {
+        let bytes = unsafe { std::slice::from_raw_parts(v_eff_fout.as_ptr() as *const u8, v_eff_fout.len() * 4) };
+        std::fs::write(dir_path, bytes).map_err(|e| format!("write {}: {e}", dir_path.display()))?;
+        println!("  Saved universal `v_eff_fout` ({} F32, norm={:.3}, cross-cos=+{fout_cross:.3}) -> {}", v_eff_fout.len(), vec_norm(&v_eff_fout), dir_path.display());
+    }
+
+    let run_steered_suite = |eng: &Engine, eff_str: &str, base_sc: f32, max_sc: f32, grace: usize, ramp: usize| -> (usize, usize, usize, usize) {
+        let mut total_think = 0usize;
+        let mut total_ans = 0usize;
+        let mut passed = 0usize;
+        for &(_nm, q, gold) in &eval_prompts {
+            let p_str = format!(
+                "<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let p_toks = tk.encode(&p_str, true);
+            eng.think_steer_scales.set([0.0; 8]);
+            let mut pos = 0usize;
+            let mut cur_tok = 0u32;
+            while pos < p_toks.len() {
+                let ch = (p_toks.len() - pos).min(8);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &p_toks[pos..pos + ch], false);
+                eng.commit_verify_dense(pos, ch);
+                if pos + ch == p_toks.len() { cur_tok = tk64[ch - 1].ids[0]; }
+                pos += ch;
+            }
+            let mut in_think = true;
+            let mut n_th = 0usize;
+            let mut n_an = 0usize;
+            let mut ans_toks = Vec::new();
+            for _ in 0..768 {
+                if cur_tok == tk.eos { break; }
+                if cur_tok == end_msg_id && in_think {
+                    in_think = false;
+                } else if cur_tok == text_id {
+                    in_think = false;
+                } else if in_think {
+                    n_th += 1;
+                } else if !tk.is_special(cur_tok) {
+                    n_an += 1;
+                    ans_toks.push(cur_tok);
+                }
+                let sc = if in_think {
+                    if n_th < grace {
+                        base_sc
+                    } else if ramp == 0 {
+                        max_sc
+                    } else {
+                        let frac = ((n_th - grace) as f32 / ramp as f32).min(1.0);
+                        base_sc + frac * (max_sc - base_sc)
+                    }
+                } else {
+                    0.0
+                };
+                eng.think_steer_scales.set([sc, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &[cur_tok], false);
+                eng.commit_verify_dense(pos, 1);
+                pos += 1;
+                cur_tok = tk64[0].ids[0];
+            }
+            eng.think_steer_scales.set([0.0; 8]);
+            let ans_bytes: Vec<u8> = ans_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let ans_str = String::from_utf8_lossy(&ans_bytes);
+            if ans_str.contains(gold) { passed += 1; }
+            total_think += n_th;
+            total_ans += n_an;
+        }
+        (passed, eval_prompts.len(), total_think, total_ans)
+    };
+
+    // 1. 3P Exact + Thinking-Only `v_eff` Steering
+    reset_exact(eng);
+    eng.set_think_steer_dir(Some(&v_eff_fout));
+    for &(lbl, bsc, msc, gr, rm) in &[
+        ("3P Exact [unsteered 0.15]", 0.0f32, 0.0f32, 0usize, 0usize),
+        ("3P + Steer(flat 0.5)",      0.5, 0.5, 0, 0),
+        ("3P + Steer(flat 1.0)",      1.0, 1.0, 0, 0),
+        ("3P + Steer(flat 1.5)",      1.5, 1.5, 0, 0),
+        ("3P + Steer(flat 2.0)",      2.0, 2.0, 0, 0),
+        ("3P + Steer(flat 3.0)",      3.0, 3.0, 0, 0),
+        ("3P + Ramp(0.3->2.0 g48 r96)", 0.3, 2.0, 48, 96),
+        ("3P + Ramp(0.5->3.0 g48 r96)", 0.5, 3.0, 48, 96),
+    ] {
+        let (ok, tot, nt, na) = run_steered_suite(eng, "0.15", bsc, msc, gr, rm);
+        println!("  {lbl:>30} | pass={ok}/{tot} | think_toks={nt:>4} | ans_toks={na:>3}");
+    }
+
+    // 2. WS3P-Mass + Thinking-Only `v_eff` Steering
+    reset_exact(eng);
+    eng.set_think_steer_dir(Some(&v_eff_fout));
+    eng.init_moe_down_q4_full(true, true, None, None, None);
+    eng.verify_moe.set(m85);
+    eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+    for &(lbl, bsc, msc, gr, rm) in &[
+        ("WS3P-Mass [unsteered 0.15]",   0.0f32, 0.0f32, 0usize, 0usize),
+        ("WS3P-Mass + Steer(flat 1.0)",  1.0, 1.0, 0, 0),
+        ("WS3P-Mass + Steer(flat 1.5)",  1.5, 1.5, 0, 0),
+        ("WS3P-Mass + Steer(flat 2.0)",  2.0, 2.0, 0, 0),
+        ("WS3P-Mass + Ramp(0.5->2.5)",   0.5, 2.5, 48, 96),
+    ] {
+        let (ok, tot, nt, na) = run_steered_suite(eng, "0.15", bsc, msc, gr, rm);
+        println!("  {lbl:>30} | pass={ok}/{tot} | think_toks={nt:>4} | ans_toks={na:>3}");
+    }
+
+    // 3. WS2P-P0 v4 + Thinking-Only `v_eff` Steering
+    if let Ok(patch_p0) = WsPatch::load(p0_path) {
+        reset_exact(eng);
+        eng.set_think_steer_dir(Some(&v_eff_fout));
+        eng.apply_ws_patch(&patch_p0, false, true);
+        eng.skip_pass0.set(true);
+        eng.init_moe_down_q4_full(true, true, None, None, patch_p0.alphaedit_dn.as_ref());
+        eng.verify_moe.set(m75);
+        for &(lbl, bsc, msc, gr, rm) in &[
+            ("WS2P-v4 [unsteered 0.15]",     0.0f32, 0.0f32, 0usize, 0usize),
+            ("WS2P-v4 + Steer(flat 1.0)",    1.0, 1.0, 0, 0),
+            ("WS2P-v4 + Steer(flat 1.5)",    1.5, 1.5, 0, 0),
+            ("WS2P-v4 + Steer(flat 2.0)",    2.0, 2.0, 0, 0),
+            ("WS2P-v4 + Ramp(0.5->2.5)",     0.5, 2.5, 48, 96),
+        ] {
+            let (ok, tot, nt, na) = run_steered_suite(eng, "0.15", bsc, msc, gr, rm);
+            println!("  {lbl:>30} | pass={ok}/{tot} | think_toks={nt:>4} | ans_toks={na:>3}");
+        }
+    }
+
+    eng.set_think_steer_dir(None);
     reset_exact(eng);
     println!("\n  [DONE] diag-think-compress completed in {:.1}s!", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Fast (~60s) Causal Mid-Network `L17` (Loop Exit -> Coda Entry!) Residual Effort Steering
+/// & Pure `d_eff` Effort-Expert `exp_bias` Sweep (`--subtest steer-coda`)!
+pub fn run_diag_steer_coda(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    let t0 = Instant::now();
+    println!("\n=========================================================================================================");
+    println!("  CAUSAL MECHINTERP: MID-NETWORK `L17` CODA-ENTRY EFFORT STEERING + PURE `d_eff` EFFORT-EXPERT `exp_bias`");
+    println!("=========================================================================================================");
+
+    let reset_exact = |eng: &Engine| {
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+        eng.set_moe_down_q4(false);
+        eng.set_moe_down_q4_mask((1u32 << N_PHYS) - 1);
+        eng.verify_moe.set(VerifyMoeOpt::exact());
+        eng.per_stage_moe.set(None);
+        eng.amateur_coda_moe.set(None);
+        eng.n_pass_override.set(N_PASS);
+        eng.skip_pass0.set(false);
+        eng.skip_visit_mask.set(0);
+        eng.skip_moe_mask.set(0);
+        eng.set_loopcd(LoopCdCfg::off());
+        eng.set_think_steer_dir(None);
+        eng.set_think_steer_l17_dir(None, false);
+        eng.think_steer_scales.set([0.0; 8]);
+    };
+
+    let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+    let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+
+    // 1. Harvest exact `v_eff_l17 = h_L17(0.02) - h_L17(0.50)` and pure `d_eff = exp_mass(0.50) - exp_mass(0.02)`!
+    let harvest_probs: [(&str, &str); 4] = [
+        ("Given directed edges: A->B, A->C, B->D, C->D, C->E, D->F, E->F, F->G, B->H, H->I. Find all nodes at maximum finite shortest-path distance from A.",
+         "Run BFS from A:\nDist 0: {A}\nDist 1: {B, C}\nDist 2: {D, E, H}\nDist 3: {F, I}\nDist 4: {G}\nNo outgoing edges from G. Max distance is 4, node G."),
+        ("Write Python function `edit_distance(a: str, b: str) -> int` computing Levenshtein distance.",
+         "Standard 1D rolling DP over lengths m, n. Initialize prev = list(range(n+1)). For i in 1..=m, curr = [i] + [0]*n; for j in 1..=n, if a[i-1]==b[j-1]: curr[j]=prev[j-1] else 1+min(prev[j], curr[j-1], prev[j-1]). Return prev[n]."),
+        ("Write Python function `largest_rectangle(heights: list[int]) -> int` returning largest rectangle area in histogram.",
+         "Use monotonic increasing stack of indices with sentinel 0 appended. While stack and heights[stack[-1]] > h: h_pop = heights[stack.pop()], left = stack[-1] if stack else -1, width = i - left - 1, best = max(best, h_pop * width). Return best."),
+        ("How many integers from 1 to 120 are divisible by 2 or 3 but not 5?",
+         "Multiples of 2: 60. Multiples of 3: 40. Multiples of 6: 20. Divisible by 2 or 3: 60+40-20 = 80. Among those, divisible by 5: mult of 10 (12) + mult of 15 (8) - mult of 30 (4) = 16. Answer: 80 - 16 = 64."),
+    ];
+
+    let harvest_l17_and_em = |eng: &Engine, toks: &[u32], s0: usize, s1: usize| -> (Vec<f32>, Vec<f32>) {
+        eng.reset();
+        eng.enable_ws_harvest(true);
+        eng.clear_ws_harvest_stats();
+        let mut l17_sum = vec![0.0f32; E];
+        let mut cnt = 0usize;
+        let mut pos = 0usize;
+        while pos < s1 {
+            let stop = if pos < s0 { s0 } else { s1 };
+            if pos == s0 { eng.clear_ws_harvest_stats(); }
+            let ch = (stop - pos).min(4);
+            let _ = eng.verify_tokens_dense(pos, &toks[pos..pos + ch], false);
+            eng.commit_verify_dense(pos, ch);
+            if pos >= s0 {
+                let href = eng.ws_harvest.borrow();
+                let h = href.as_ref().unwrap();
+                let b1 = read_buf_f32(&h.b1[2], ch * E); // exact Pass-2 L17 exit residual (`bank.1` after pass 2)!
+                for j in 0..ch {
+                    for c in 0..E { l17_sum[c] += b1[j * E + c]; }
+                    cnt += 1;
+                }
+            }
+            pos += ch;
+        }
+        let em = {
+            let href = eng.ws_harvest.borrow();
+            let h = href.as_ref().unwrap();
+            let mut v = read_buf_f32(&h.exp_mass, N_PHYS * NEXP);
+            let inv = 1.0 / cnt.max(1) as f32;
+            for x in &mut v { *x *= inv; }
+            v
+        };
+        eng.disable_ws_harvest();
+        let inv = 1.0 / cnt.max(1) as f32;
+        for c in 0..E { l17_sum[c] *= inv; }
+        (l17_sum, em)
+    };
+
+    reset_exact(eng);
+    let mut v_eff_l17 = vec![0.0f32; E];
+    let mut d_eff_em = vec![0.0f32; N_PHYS * NEXP];
+    for &(q, th) in &harvest_probs {
+        let mk = |eff: &str| -> (Vec<u32>, usize, usize) {
+            let pre = format!("<|message_system|><|content_text|>Thinking effort level: {eff}<|end_message|><|message_user|><|content_text|>{q}<|end_message|><|message_model|><|content_thinking|>");
+            let mut full = tk.encode(&pre, true);
+            let s0 = full.len();
+            full.extend(tk.encode(th, false));
+            let s1 = full.len();
+            (full, s0, s1)
+        };
+        let (tlo, s0l, s1l) = mk("0.02");
+        let (thi, s0h, s1h) = mk("0.50");
+        let (h_lo, e_lo) = harvest_l17_and_em(eng, &tlo, s0l, s1l);
+        let (h_hi, e_hi) = harvest_l17_and_em(eng, &thi, s0h, s1h);
+        for c in 0..E { v_eff_l17[c] += 0.25 * (h_lo[c] - h_hi[c]); }
+        for i in 0..N_PHYS * NEXP { d_eff_em[i] += 0.25 * (e_hi[i] - e_lo[i]); }
+    }
+    let l17_norm: f32 = v_eff_l17.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    let l17_path = Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32");
+    {
+        let bytes = unsafe { std::slice::from_raw_parts(v_eff_l17.as_ptr() as *const u8, v_eff_l17.len() * 4) };
+        std::fs::write(l17_path, bytes).map_err(|e| format!("write {}: {e}", l17_path.display()))?;
+    }
+    println!("  [Harvested] v_eff_l17 (Pass-2 L17 exit, norm={l17_norm:.3}) -> {}", l17_path.display());
+
+    // Build pure `d_eff` sorted expert lists (L06..L23 only — never touch Prelude L00..05!)
+    let mut hi_eff: Vec<(usize, usize, f32)> = Vec::new();
+    let mut lo_eff: Vec<(usize, usize, f32)> = Vec::new();
+    for ip in 6..N_PHYS {
+        for e in 0..NEXP {
+            let d = d_eff_em[ip * NEXP + e];
+            if d > 0.0 { hi_eff.push((ip, e, d)); } else if d < 0.0 { lo_eff.push((ip, e, -d)); }
+        }
+    }
+    hi_eff.sort_by(|a, b| b.2.total_cmp(&a.2));
+    lo_eff.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let max_hi = hi_eff.first().map_or(1.0, |x| x.2).max(1e-5);
+    let max_lo = lo_eff.first().map_or(1.0, |x| x.2).max(1e-5);
+
+    // 5 held-out reasoning prompts (2 BFS + 2 Math + 1 Code) with exact `eng.reset()` per prompt!
+    let eval_prompts: [(&str, &str, &str); 5] = [
+        ("BFS_1", "Given directed edges: S->A, S->B, A->C, B->C, B->D, C->E, D->E, E->F, A->G. What node is at maximum shortest-path distance from S? Reply with ONLY the node letter.", "F"),
+        ("BFS_2", "Given directed edges: N0->N1, N0->N2, N1->N3, N2->N4, N3->N5, N4->N5, N5->N6, N6->N7, N2->N8, N8->N9. What node is at maximum shortest-path distance from N0? Reply with ONLY the node name.", "N7"),
+        ("Math_1", "A train travels 90 km at 60 km/h and then 120 km at 80 km/h. What is its average speed for the whole trip in km/h? Reply with ONLY the integer.", "70"),
+        ("Math_2", "How many integers from 1 to 200 are divisible by 4 or 6, but NOT by 12? Reply with ONLY the integer.", "51"),
+        ("Code_1", "Compute the exact integer value of sum(x*x for x in range(1, 20, 2)). Reply with ONLY the integer.", "1330"),
+    ];
+
+    let run_suite = |eng: &Engine, eff_str: &str, sc_think: f32| -> (usize, usize, usize, usize) {
+        let mut total_think = 0usize;
+        let mut total_ans = 0usize;
+        let mut passed = 0usize;
+        for &(_nm, q, gold) in &eval_prompts {
+            eng.reset();
+            eng.think_steer_scales.set([0.0; 8]);
+            let p_str = format!(
+                "<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let p_toks = tk.encode(&p_str, true);
+            let mut pos = 0usize;
+            let mut cur_tok = 0u32;
+            while pos < p_toks.len() {
+                let ch = (p_toks.len() - pos).min(8);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &p_toks[pos..pos + ch], false);
+                eng.commit_verify_dense(pos, ch);
+                if pos + ch == p_toks.len() { cur_tok = tk64[ch - 1].ids[0]; }
+                pos += ch;
+            }
+            let mut in_think = true;
+            let mut n_th = 0usize;
+            let mut n_an = 0usize;
+            let mut ans_toks = Vec::new();
+            for _ in 0..768 {
+                if cur_tok == tk.eos { break; }
+                if cur_tok == end_msg_id && in_think { in_think = false; }
+                else if cur_tok == text_id { in_think = false; }
+                else if in_think { n_th += 1; }
+                else if !tk.is_special(cur_tok) { n_an += 1; ans_toks.push(cur_tok); }
+
+                let sc = if in_think { sc_think } else { 0.0 };
+                eng.think_steer_scales.set([sc, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &[cur_tok], false);
+                eng.commit_verify_dense(pos, 1);
+                pos += 1;
+                cur_tok = tk64[0].ids[0];
+            }
+            eng.think_steer_scales.set([0.0; 8]);
+            let ans_bytes: Vec<u8> = ans_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let ans_str = String::from_utf8_lossy(&ans_bytes);
+            if ans_str.contains(gold) { passed += 1; }
+            total_think += n_th;
+            total_ans += n_an;
+        }
+        (passed, eval_prompts.len(), total_think, total_ans)
+    };
+
+    // Controls
+    println!("\n--- [1] PROMPT-EFFORT BASELINE CONTROLS (5 held-out tasks, exact eng.reset()!) ---");
+    reset_exact(eng);
+    let mut base_th = 1usize;
+    for &eff in &["0.15", "0.08", "0.05", "0.02"] {
+        let (ok, tot, nt, na) = run_suite(eng, eff, 0.0);
+        if eff == "0.15" { base_th = nt.max(1); }
+        let pct = 100.0 * (nt as f64 - base_th as f64) / base_th as f64;
+        println!("  3P Exact [prompt eff={eff}]             | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+
+    // Test A: Mid-Network L17 Coda-Entry Residual Steering (Pass-2 exit -> ALL 6 Coda layers L18..23!)
+    println!("\n--- [2] MID-NETWORK `L17` CODA-ENTRY STEERING (Pass-2 -> L18..23, 0.000% outside thinking!) ---");
+    reset_exact(eng);
+    eng.set_think_steer_l17_dir(Some(&v_eff_l17), false);
+    for &alpha in &[0.5f32, 1.0, 2.0, 3.0, 4.0, 6.0] {
+        let (ok, tot, nt, na) = run_suite(eng, "0.15", alpha);
+        let pct = 100.0 * (nt as f64 - base_th as f64) / base_th as f64;
+        println!("  3P + L17-Coda Steer(a={alpha:>3.1}) @0.15    | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+
+    // Test B: ALL-PASS L17 Recurrent + Coda Steering (feeds Pass 1, Pass 2, AND Coda L18..23!)
+    println!("\n--- [3] ALL-PASS `L17` RECURRENT + CODA STEERING (Pass 0/1/2 -> Loop + Coda!) ---");
+    reset_exact(eng);
+    eng.set_think_steer_l17_dir(Some(&v_eff_l17), true);
+    for &alpha in &[0.5f32, 1.0, 1.5, 2.0, 3.0] {
+        let (ok, tot, nt, na) = run_suite(eng, "0.15", alpha);
+        let pct = 100.0 * (nt as f64 - base_th as f64) / base_th as f64;
+        println!("  3P + L17-AllPass Steer(a={alpha:>3.1}) @0.15 | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+
+    // Test C: Pure `d_eff` Effort-Expert `exp_bias` (`0.00 ms` runtime!)
+    println!("\n--- [4] PURE `d_eff` EFFORT-EXPERT `exp_bias` (`0.00 ms`, true Report 5A Effort Experts!) ---");
+    for &(k_exp, scale) in &[(32usize, 0.6f32), (32, 1.2), (64, 0.8), (64, 1.5), (128, 0.8), (128, 1.5)] {
+        reset_exact(eng);
+        let mut per_l: Vec<Vec<f32>> = (0..N_PHYS).map(|ip| eng.read_pb_f32(eng.layers[ip].exp_bias, NEXP)).collect();
+        for &(ip, e, sc) in hi_eff.iter().take(k_exp) { per_l[ip][e] -= scale * (sc / max_hi); }
+        for &(ip, e, sc) in lo_eff.iter().take(k_exp) { per_l[ip][e] += scale * (sc / max_lo); }
+        for ip in 6..N_PHYS { eng.patch_pb_f32(eng.layers[ip].exp_bias, &per_l[ip]); }
+        let (ok, tot, nt, na) = run_suite(eng, "0.15", 0.0);
+        let pct = 100.0 * (nt as f64 - base_th as f64) / base_th as f64;
+        println!("  3P + PureEffBias(k={k_exp:>3}, s={scale:.1}) @0.15 | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+
+    // Test D: WS3P-Mass (`24/24` champion!) + L17-Coda & L17-AllPass Steering!
+    println!("\n--- [5] `WS3P-Mass` (24/24 CHAMPION!) + `L17` EFFORT STEERING ---");
+    let m85 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let tk2 = VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m70 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    reset_exact(eng);
+    eng.init_moe_down_q4_full(true, true, None, None, None);
+    eng.verify_moe.set(m85);
+    eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+    let (ok0, tot0, nt0, na0) = run_suite(eng, "0.15", 0.0);
+    println!("  WS3P-Mass [unsteered 0.15]              | pass={ok0}/{tot0} | think={nt0:>4} (  +0.0%) | ans={na0:>3}");
+    eng.set_think_steer_l17_dir(Some(&v_eff_l17), false);
+    for &alpha in &[1.0f32, 2.0, 3.0, 4.0] {
+        let (ok, tot, nt, na) = run_suite(eng, "0.15", alpha);
+        let pct = 100.0 * (nt as f64 - nt0.max(1) as f64) / nt0.max(1) as f64;
+        println!("  WS3P-Mass + L17-Coda(a={alpha:>3.1}) @0.15   | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+    eng.set_think_steer_l17_dir(Some(&v_eff_l17), true);
+    for &alpha in &[1.0f32, 2.0, 3.0] {
+        let (ok, tot, nt, na) = run_suite(eng, "0.15", alpha);
+        let pct = 100.0 * (nt as f64 - nt0.max(1) as f64) / nt0.max(1) as f64;
+        println!("  WS3P-Mass + L17-AllP(a={alpha:>3.1}) @0.15   | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+    }
+
+    reset_exact(eng);
+    println!("\n  [DONE] diag-steer-coda completed in {:.1}s!", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Mechanistic Information-Density vs Verbosity-Recheck Probe (`--subtest dense-think`):
+/// Extracts `v_dense_l17 = h_L17(terse_symbolic_derivation) - h_L17(verbose_english_recheck)` across 6 domains,
+/// checks cross-domain cosine & orthogonality to `v_eff_l17`, compares `v_dense`, `v_eff`, and `Hybrid` under `WS3P-Mass`,
+/// and prints actual thinking traces side-by-side to verify higher info density (not dumb early truncation)!
+pub fn run_diag_dense_think(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    let t0 = Instant::now();
+    println!("\n=========================================================================================================");
+    println!("  MECHINTERP: SYMBOLIC INFORMATION-DENSITY (`v_dense_l17`) vs EFFORT (`v_eff_l17`) ON `WS3P-Mass`");
+    println!("=========================================================================================================");
+
+    let reset_exact = |eng: &Engine| {
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+        eng.set_moe_down_q4(false);
+        eng.set_moe_down_q4_mask((1u32 << N_PHYS) - 1);
+        eng.verify_moe.set(VerifyMoeOpt::exact());
+        eng.per_stage_moe.set(None);
+        eng.amateur_coda_moe.set(None);
+        eng.n_pass_override.set(N_PASS);
+        eng.skip_pass0.set(false);
+        eng.skip_visit_mask.set(0);
+        eng.skip_moe_mask.set(0);
+        eng.set_loopcd(LoopCdCfg::off());
+        eng.set_think_steer_dir(None);
+        eng.set_think_steer_l17_dir(None, false);
+        eng.think_steer_scales.set([0.0; 8]);
+    };
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+        let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            d += x as f64 * y as f64; na += x as f64 * x as f64; nb += y as f64 * y as f64;
+        }
+        if na > 1e-12 && nb > 1e-12 { (d / (na.sqrt() * nb.sqrt())) as f32 } else { 0.0 }
+    };
+    let vec_norm = |a: &[f32]| -> f32 {
+        a.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt() as f32
+    };
+
+    let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+    let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+
+    // 6 diverse domains: (Question, Terse Symbolic Thinking, Verbose English + Re-checking Thinking)
+    let pairs: [(&str, &str, &str); 6] = [
+        (
+            "Given directed edges: A->B, A->C, B->D, C->D, C->E, D->F, E->F, F->G, B->H, H->I. Find all nodes at maximum finite shortest-path distance from A.",
+            "BFS(A): d0={A}, d1={B,C}, d2={D,E,H}, d3={F,I}, d4={G}. Out(G)={}. Max=4 -> G.",
+            "Let me carefully read the prompt and analyze the directed graph step by step. We want to find all nodes at maximum finite shortest-path distance from node A. First, let's list out all edges carefully: A goes to B and C. B goes to D and H. C goes to D and E. D goes to F. E goes to F. F goes to G. H goes to I. Wait, let me double-check every edge from the prompt to make sure I didn't miss any outgoing edge or misread a node. Starting BFS at A (distance 0), distance 1 is B and C, distance 2 is D, E, H, distance 3 is F and I, distance 4 is G. Wait, let me verify D and E again just to be 100% sure there isn't a shorter or longer path. Yes, G is at distance 4.",
+        ),
+        (
+            "Write Python function `edit_distance(a: str, b: str) -> int` computing Levenshtein distance.",
+            "1D DP (O(n) space): prev=list(range(n+1)). For i=1..m: curr=[i]+[0]*n; j=1..n: curr[j]=prev[j-1] if a[i-1]==b[j-1] else 1+min(prev[j],curr[j-1],prev[j-1]); prev=curr. Return prev[n].",
+            "Let's think carefully about how to implement the Levenshtein edit distance function in Python. The prompt asks for a function edit_distance(a: str, b: str) -> int. We can use dynamic programming where dp[i][j] represents the minimum number of operations to convert a[:i] to b[:j]. To save memory, we can use a rolling 1D array. Wait, let me double-check the base cases and indexing carefully so there is no off-by-one IndexError. If a is empty, distance is len(b). If b is empty, distance is len(a). Let me trace a small example like 'cat' and 'cut' just to be completely certain the recurrence works properly.",
+        ),
+        (
+            "Write Python function `largest_rectangle(heights: list[int]) -> int` returning largest rectangle area in histogram.",
+            "Mono inc stack + sentinel 0: for i,h in enum(heights+[0]): while st and heights[st[-1]]>h: ht=heights[st.pop()]; l=st[-1] if st else -1; best=max(best,ht*(i-l-1)); st.append(i). Return best.",
+            "Let's carefully analyze the largest rectangle in a histogram problem. We are given a list of non-negative integers representing bar heights. The classic O(n) solution uses a monotonic increasing stack of indices. Wait, let me double-check how the left and right boundaries work when popping from the stack. When we see a bar shorter than heights[stack[-1]], we pop that index and compute width = i - left - 1 where left is the new stack top or -1 if empty. Hold on, what about bars remaining in the stack at the end? Adding a sentinel 0 height flushes them all. Let me re-verify on [2,1,5,6,2,3] just to be totally sure.",
+        ),
+        (
+            "How many integers from 1 to 120 are divisible by 2 or 3 but not 5?",
+            "|2U3|=60+40-20=80. Div by 5 within: |10U15|=12+8-4=16. Ans=80-16=64.",
+            "Let's solve this step by step using inclusion-exclusion. We want integers from 1 to 120 inclusive that are divisible by 2 or 3, but not divisible by 5. First, how many are divisible by 2? 120/2 = 60. Divisible by 3? 120/3 = 40. Divisible by both 2 and 3 (i.e. 6)? 120/6 = 20. So 60 + 40 - 20 = 80. Now we must subtract those among the 80 that are divisible by 5. Wait, let me be careful not to double-count multiples of 30! Multiples of 10: 12. Multiples of 15: 8. Multiples of 30: 4. So 12 + 8 - 4 = 16. Wait, let me double-check 80 - 16 = 64. Yes, 64.",
+        ),
+        (
+            "Write Python Kahn's topological sort `topo_sort(n: int, edges: list[tuple[int,int]]) -> list[int]` returning [] on cycle.",
+            "Kahn: adj=[[]*n], indeg=[0]*n; q=deque(i for i in range(n) if !indeg[i]); pop u->out, decr indeg[v], push if 0; return out if len(out)==n else [].",
+            "Let's carefully design Kahn's algorithm for topological sorting in Python. We are given n nodes labeled 0 to n-1 and a list of directed edges (u, v). First build an adjacency list and compute the in-degree of each node. Put all nodes with in-degree 0 into a queue. While the queue is non-empty, pop a node, append to result, decrement in-degrees of its neighbors, and enqueue any neighbor whose in-degree becomes 0. Wait, let me double-check the cycle condition: if there is a cycle, not all nodes will be processed, so len(result) < n and we return []. Let me verify edge cases like n=0 or duplicate edges.",
+        ),
+        (
+            "A car travels 60 km at 30 km/h and 120 km at 60 km/h. What is its average speed?",
+            "t1=60/30=2h, t2=120/60=2h. v_avg=(60+120)/(2+2)=180/4=45 km/h.",
+            "Let me read this carefully so I don't fall for the trap of simply averaging the two speeds 30 and 60! Average speed is always total distance divided by total time. Let's compute total distance: 60 km + 120 km = 180 km. Next, let's compute the time for each leg: Leg 1 takes 60 / 30 = 2 hours. Leg 2 takes 120 / 60 = 2 hours. Wait, let me double-check both divisions: 60/30 is 2, 120/60 is 2, total time is 4 hours. Then 180 / 4 = 45 km/h. Let me verify 45 * 4 = 180. Correct!",
+        ),
+    ];
+
+    let harvest_l17_span = |eng: &Engine, toks: &[u32], s0: usize, s1: usize| -> Vec<f32> {
+        eng.reset();
+        eng.enable_ws_harvest(true);
+        let mut sum = vec![0.0f32; E];
+        let mut cnt = 0usize;
+        let mut pos = 0usize;
+        while pos < s1 {
+            let stop = if pos < s0 { s0 } else { s1 };
+            let ch = (stop - pos).min(4);
+            let _ = eng.verify_tokens_dense(pos, &toks[pos..pos + ch], false);
+            eng.commit_verify_dense(pos, ch);
+            if pos >= s0 {
+                let href = eng.ws_harvest.borrow();
+                let h = href.as_ref().unwrap();
+                let b1 = read_buf_f32(&h.b1[2], ch * E);
+                for j in 0..ch {
+                    for c in 0..E { sum[c] += b1[j * E + c]; }
+                    cnt += 1;
+                }
+            }
+            pos += ch;
+        }
+        eng.disable_ws_harvest();
+        let inv = 1.0 / cnt.max(1) as f32;
+        for c in 0..E { sum[c] *= inv; }
+        sum
+    };
+
+    reset_exact(eng);
+    let mut diffs: Vec<Vec<f32>> = Vec::with_capacity(pairs.len());
+    let mut v_dense = vec![0.0f32; E];
+    for &(q, terse, verbose) in &pairs {
+        let mk = |body: &str| -> (Vec<u32>, usize, usize) {
+            let pre = format!("<|message_system|><|content_text|>Thinking effort level: 0.15<|end_message|><|message_user|><|content_text|>{q}<|end_message|><|message_model|><|content_thinking|>");
+            let mut full = tk.encode(&pre, true);
+            let s0 = full.len();
+            full.extend(tk.encode(body, false));
+            let s1 = full.len();
+            (full, s0, s1)
+        };
+        let (tt, s0t, s1t) = mk(terse);
+        let (tv, s0v, s1v) = mk(verbose);
+        let ht = harvest_l17_span(eng, &tt, s0t, s1t);
+        let hv = harvest_l17_span(eng, &tv, s0v, s1v);
+        let d: Vec<f32> = ht.iter().zip(hv.iter()).map(|(&a, &b)| a - b).collect();
+        for c in 0..E { v_dense[c] += d[c] / pairs.len() as f32; }
+        diffs.push(d);
+    }
+    let mut cross_sum = 0.0f32;
+    let mut n_p = 0usize;
+    for a in 0..diffs.len() {
+        for b in (a + 1)..diffs.len() {
+            cross_sum += cos_sim(&diffs[a], &diffs[b]);
+            n_p += 1;
+        }
+    }
+    let dense_cross = cross_sum / n_p as f32;
+    let dense_norm_raw = vec_norm(&v_dense);
+
+    // Load saved `v_eff_l17` to measure orthogonality & construct matched-norm `v_dense` + `v_hybrid`!
+    let l17_eff_path = Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32");
+    let eff_bytes = std::fs::read(l17_eff_path).map_err(|e| format!("read {}: {e}", l17_eff_path.display()))?;
+    let v_eff: Vec<f32> = eff_bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let eff_norm = vec_norm(&v_eff);
+    let cos_de = cos_sim(&v_dense, &v_eff);
+
+    // Normalize `v_dense` to `eff_norm` so alpha scales are directly comparable!
+    let v_dense_n: Vec<f32> = v_dense.iter().map(|&v| v * (eff_norm / dense_norm_raw.max(1e-6))).collect();
+    // Orthogonalized `v_dense_perp` (removes v_eff component to test PURE style/density independent of early-exit!)
+    let proj_scale = cos_de * eff_norm;
+    let mut v_perp: Vec<f32> = v_dense_n.iter().zip(v_eff.iter()).map(|(&d, &e)| d - (proj_scale / eff_norm.max(1e-6)) * e).collect();
+    let perp_norm = vec_norm(&v_perp).max(1e-6);
+    for x in &mut v_perp { *x *= eff_norm / perp_norm; }
+    // 50/50 Hybrid of `v_eff` + `v_dense_n` (renormalized to `eff_norm`)
+    let mut v_hyb: Vec<f32> = v_eff.iter().zip(v_dense_n.iter()).map(|(&e, &d)| 0.5 * e + 0.5 * d).collect();
+    let hyb_norm = vec_norm(&v_hyb).max(1e-6);
+    for x in &mut v_hyb { *x *= eff_norm / hyb_norm; }
+
+    println!(
+        "  [Harvested `v_dense_l17`] raw_norm={dense_norm_raw:.2} (normed to eff_norm={eff_norm:.2}) | Cross-Domain Cos=+{dense_cross:.3} | cos(v_dense, v_eff)={cos_de:+.3}!"
+    );
+
+    let save_f32 = |path: &str, v: &[f32]| -> Result<(), String> {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        std::fs::write(path, bytes).map_err(|e| format!("write {path}: {e}"))
+    };
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_dense_l17.f32", &v_dense_n)?;
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_dense_perp_l17.f32", &v_perp)?;
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_hybrid_l17.f32", &v_hyb)?;
+
+    // 5 held-out tasks (with Math_2 gold = "51" fixed!)
+    let eval_prompts: [(&str, &str, &str); 5] = [
+        ("BFS_1", "Given directed edges: S->A, S->B, A->C, B->C, B->D, C->E, D->E, E->F, A->G. What node is at maximum shortest-path distance from S? Reply with ONLY the node letter.", "F"),
+        ("BFS_2", "Given directed edges: N0->N1, N0->N2, N1->N3, N2->N4, N3->N5, N4->N5, N5->N6, N6->N7, N2->N8, N8->N9. What node is at maximum shortest-path distance from N0? Reply with ONLY the node name.", "N7"),
+        ("Math_1", "A train travels 90 km at 60 km/h and then 120 km at 80 km/h. What is its average speed for the whole trip in km/h? Reply with ONLY the integer.", "70"),
+        ("Math_2", "How many integers from 1 to 200 are divisible by 4 or 6, but NOT by 12? Reply with ONLY the integer.", "51"),
+        ("Code_1", "Compute the exact integer value of sum(x*x for x in range(1, 20, 2)). Reply with ONLY the integer.", "1330"),
+    ];
+
+    // Activate our 24/24 champion `WS3P-Mass`!
+    let m85 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let tk2 = VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m70 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    reset_exact(eng);
+    eng.init_moe_down_q4_full(true, true, None, None, None);
+    eng.verify_moe.set(m85);
+    eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+
+    let run_eval = |eng: &Engine, sc_think: f32, show_idx: Option<usize>| -> (usize, usize, usize, usize, String) {
+        let mut total_think = 0usize;
+        let mut total_ans = 0usize;
+        let mut passed = 0usize;
+        let mut sample_th = String::new();
+        for (pi, &(_nm, q, gold)) in eval_prompts.iter().enumerate() {
+            eng.reset();
+            eng.think_steer_scales.set([0.0; 8]);
+            let p_str = format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.15<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let p_toks = tk.encode(&p_str, true);
+            let mut pos = 0usize;
+            let mut cur_tok = 0u32;
+            while pos < p_toks.len() {
+                let ch = (p_toks.len() - pos).min(8);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &p_toks[pos..pos + ch], false);
+                eng.commit_verify_dense(pos, ch);
+                if pos + ch == p_toks.len() { cur_tok = tk64[ch - 1].ids[0]; }
+                pos += ch;
+            }
+            let mut in_think = true;
+            let mut n_th = 0usize;
+            let mut n_an = 0usize;
+            let mut th_toks = Vec::new();
+            let mut ans_toks = Vec::new();
+            for _ in 0..768 {
+                if cur_tok == tk.eos { break; }
+                if cur_tok == end_msg_id && in_think { in_think = false; }
+                else if cur_tok == text_id { in_think = false; }
+                else if in_think { n_th += 1; th_toks.push(cur_tok); }
+                else if !tk.is_special(cur_tok) { n_an += 1; ans_toks.push(cur_tok); }
+
+                let sc = if in_think { sc_think } else { 0.0 };
+                eng.think_steer_scales.set([sc, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &[cur_tok], false);
+                eng.commit_verify_dense(pos, 1);
+                pos += 1;
+                cur_tok = tk64[0].ids[0];
+            }
+            eng.think_steer_scales.set([0.0; 8]);
+            let ans_bytes: Vec<u8> = ans_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let ans_str = String::from_utf8_lossy(&ans_bytes);
+            if ans_str.contains(gold) { passed += 1; }
+            if show_idx == Some(pi) {
+                let tb: Vec<u8> = th_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+                sample_th = String::from_utf8_lossy(&tb).replace('\n', " \\n ");
+            }
+            total_think += n_th;
+            total_ans += n_an;
+        }
+        (passed, eval_prompts.len(), total_think, total_ans, sample_th)
+    };
+
+    let (ok0, tot0, nt0, na0, samp0) = run_eval(eng, 0.0, Some(1));
+    println!("\n  {:>34} | pass={ok0}/{tot0} | think={nt0:>4} (  +0.0%) | ans={na0:>3}", "WS3P-Mass [unsteered 0.15]");
+    println!("    [BFS_2 thought]: {}", samp0.chars().take(240).collect::<String>());
+
+    for &(vname, vec_ref, all_p, alphas) in &[
+        ("v_dense (L17-AllPass)", &v_dense_n, true,  &[0.5f32, 1.0, 1.5, 2.0, 3.0][..]),
+        ("v_dense (L17-Coda)",    &v_dense_n, false, &[1.5f32, 3.0, 4.5][..]),
+        ("v_dense_perp (AllPass)",&v_perp,    true,  &[1.0f32, 2.0, 3.0][..]),
+        ("v_hybrid (L17-AllPass)",&v_hyb,     true,  &[0.5f32, 1.0, 1.5, 2.0, 3.0][..]),
+        ("v_hybrid (L17-Coda)",   &v_hyb,     false, &[2.0f32, 3.0, 4.5][..]),
+    ] {
+        eng.set_think_steer_l17_dir(Some(vec_ref), all_p);
+        for &a in alphas {
+            let show = if (a - 1.5).abs() < 0.01 || (a - 3.0).abs() < 0.01 { Some(1) } else { None };
+            let (ok, tot, nt, na, samp) = run_eval(eng, a, show);
+            let pct = 100.0 * (nt as f64 - nt0.max(1) as f64) / nt0.max(1) as f64;
+            let lbl = format!("{vname} a={a:.1}");
+            println!("  {lbl:>34} | pass={ok}/{tot} | think={nt:>4} ({pct:+5.1}%) | ans={na:>3}");
+            if !samp.is_empty() {
+                println!("    [BFS_2 thought]: {}", samp.chars().take(240).collect::<String>());
+            }
+        }
+    }
+
+    reset_exact(eng);
+    println!("\n  [DONE] diag-dense-think completed in {:.1}s!", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Targeted Anti-Copy / Anti-Double-Draft (`v_nocopy_l17`) + Pure Effort-Expert `exp_bias` (`--subtest nocopy`):
+/// Harvests `v_nocopy_l17` contrasting Inkling's exact two wasted habits (verbatim edge-list re-copying &
+/// double-drafting full Python functions inside `<|content_thinking|>`) against clean invariant-preserving
+/// thinking, saves `think_nocopy_l17.f32`, `think_nocopy_perp_l17.f32`, and `think_eff_exp_bias.f32` (`24x128` F32),
+/// and runs a loop-safe causal sweep on our 24/24 champion `WS3P-Mass`!
+pub fn run_diag_nocopy(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    let t0 = Instant::now();
+    println!("\n=========================================================================================================");
+    println!("  TARGETED ANTI-COPY / ANTI-DOUBLE-DRAFT (`v_nocopy_l17`) + `PureEffBias` LOOP-SAFE SWEEP ON `WS3P-Mass`");
+    println!("=========================================================================================================");
+
+    let reset_exact = |eng: &Engine| {
+        eng.restore_pb();
+        eng.set_ws_bridge(None);
+        eng.set_moe_down_q4(false);
+        eng.set_moe_down_q4_mask((1u32 << N_PHYS) - 1);
+        eng.verify_moe.set(VerifyMoeOpt::exact());
+        eng.per_stage_moe.set(None);
+        eng.amateur_coda_moe.set(None);
+        eng.n_pass_override.set(N_PASS);
+        eng.skip_pass0.set(false);
+        eng.skip_visit_mask.set(0);
+        eng.skip_moe_mask.set(0);
+        eng.set_loopcd(LoopCdCfg::off());
+        eng.set_think_steer_dir(None);
+        eng.set_think_steer_l17_dir(None, false);
+        eng.think_steer_scales.set([0.0; 8]);
+    };
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+        let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            d += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        if na > 1e-12 && nb > 1e-12 {
+            (d / (na.sqrt() * nb.sqrt())) as f32
+        } else {
+            0.0
+        }
+    };
+    let vec_norm = |a: &[f32]| -> f32 {
+        a.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt() as f32
+    };
+    let save_f32 = |path: &str, v: &[f32]| -> Result<(), String> {
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        std::fs::write(path, bytes).map_err(|e| format!("write {path}: {e}"))
+    };
+    let load_f32 = |path: &str| -> Result<Vec<f32>, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
+    };
+
+    let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+    let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+
+    let harvest_l17_and_em = |eng: &Engine, toks: &[u32], s0: usize, s1: usize| -> (Vec<f32>, Vec<f32>) {
+        eng.reset();
+        eng.enable_ws_harvest(true);
+        eng.clear_ws_harvest_stats();
+        let mut l17_sum = vec![0.0f32; E];
+        let mut cnt = 0usize;
+        let mut pos = 0usize;
+        while pos < s1 {
+            let stop = if pos < s0 { s0 } else { s1 };
+            if pos == s0 {
+                eng.clear_ws_harvest_stats();
+            }
+            let ch = (stop - pos).min(4);
+            let _ = eng.verify_tokens_dense(pos, &toks[pos..pos + ch], false);
+            eng.commit_verify_dense(pos, ch);
+            if pos >= s0 {
+                let href = eng.ws_harvest.borrow();
+                let h = href.as_ref().unwrap();
+                let b1 = read_buf_f32(&h.b1[2], ch * E);
+                for j in 0..ch {
+                    for c in 0..E {
+                        l17_sum[c] += b1[j * E + c];
+                    }
+                    cnt += 1;
+                }
+            }
+            pos += ch;
+        }
+        let em = {
+            let href = eng.ws_harvest.borrow();
+            let h = href.as_ref().unwrap();
+            let mut v = read_buf_f32(&h.exp_mass, N_PHYS * NEXP);
+            let inv = 1.0 / cnt.max(1) as f32;
+            for x in &mut v {
+                *x *= inv;
+            }
+            v
+        };
+        eng.disable_ws_harvest();
+        let inv = 1.0 / cnt.max(1) as f32;
+        for c in 0..E {
+            l17_sum[c] *= inv;
+        }
+        (l17_sum, em)
+    };
+
+    // 1. Harvest `v_nocopy_l17` from 6 concrete pairs targeting Inkling's ACTUAL two wasted habits:
+    //    (a) copying input graph edges verbatim, (b) double-drafting full Python code + meta-chatter!
+    let nocopy_pairs: [(&str, &str, &str); 6] = [
+        (
+            "Below is a directed graph given as edges `A -> B`:\n\nN41_5 -> N88_9\nN12_0 -> N34_1\nN77_7 -> N99_8\nN12_0 -> N56_2\nN34_1 -> N78_3\nN88_9 -> N41_5\nN56_2 -> N90_4\nN78_3 -> N21_5\nN90_4 -> N43_6\nN43_6 -> N12_0\nN21_5 -> N77_7\nN99_8 -> N34_1\n\nPerform BFS starting from `N12_0`. List ALL nodes at shortest distance EXACTLY 3. End with `FINAL_NODES: ...`.",
+            "BFS from N12_0 (no edge recopy):\nd0: N12_0\nd1: out(N12_0)={N34_1, N56_2}\nd2: out(N34_1)={N78_3}, out(N56_2)={N90_4}\nd3: out(N78_3)={N21_5}, out(N90_4)={N43_6}\nSorted d3: N21_5, N43_6.",
+            "We need answer based on directed graph. Need compute BFS distances from N12_0. Let's list edges carefully.\n\nEdges:\nN41_5 -> N88_9\nN12_0 -> N34_1\nN77_7 -> N99_8\nN12_0 -> N56_2\nN34_1 -> N78_3\nN88_9 -> N41_5\nN56_2 -> N90_4\nN78_3 -> N21_5\nN90_4 -> N43_6\nN43_6 -> N12_0\nN21_5 -> N77_7\nN99_8 -> N34_1\n\nStart N12_0. Distance 0: N12_0. Neighbors: N34_1, N56_2. Dist 2: N78_3, N90_4. Dist 3: N21_5, N43_6. Need final line exact FINAL_NODES: N21_5, N43_6. Be concise. Could include brief explanation? User says be concise. We can just output final line only. Need no extra text.",
+        ),
+        (
+            "Below is a directed graph given as edges `A -> B`:\n\nM10_2 -> M64_7\nM20_0 -> M33_4\nM64_7 -> M10_2\nM33_4 -> M55_1\nM55_1 -> M33_4\nM55_1 -> M81_6\nM81_6 -> M20_0\nM92_3 -> M33_4\nM44_5 -> M55_1\nM81_6 -> M92_3\n\nPerform BFS starting from `M20_0`. List ALL nodes at shortest distance EXACTLY 3. End with `FINAL_NODES: ...`.",
+            "Direct BFS from M20_0:\nd0: M20_0\nd1: out(M20_0)={M33_4}\nd2: out(M33_4)={M55_1}\nd3: out(M55_1)={M33_4(visited), M81_6} -> {M81_6}\nAnswer: M81_6.",
+            "We need to find nodes at shortest directed distance 3 from M20_0. Let's list all edges carefully first.\n\nEdges:\nM10_2 -> M64_7\nM20_0 -> M33_4\nM64_7 -> M10_2\nM33_4 -> M55_1\nM55_1 -> M33_4\nM55_1 -> M81_6\nM81_6 -> M20_0\nM92_3 -> M33_4\nM44_5 -> M55_1\nM81_6 -> M92_3\n\nStart M20_0 (d0). Outgoing from M20_0: M33_4 (d1). Incoming from M81_6 not relevant. From M33_4: M55_1 (d2). From M55_1: M33_4 already visited, M81_6 (d3). Sorted alphabetically: M81_6. Need final line strictly FINAL_NODES: M81_6. Ensure no extra text after final line.",
+        ),
+        (
+            "Write a Python function `edit_distance(a: str, b: str) -> int` computing exact Levenshtein distance. Provide clean Python code in a ```python ... ``` block.",
+            "1D rolling DP over b (swap if len(a)<len(b) for O(min(m,n)) space). Base: prev=list(range(len(b)+1)), curr[0]=i. Step: match->prev[j-1], else 1+min(prev[j], curr[-1], prev[j-1]). Handle empty strings. Ready to write code.",
+            "The user wants a Python function computing exact Levenshtein edit distance. Need provide clean code in python block. Let's craft DP.\n\nImplementation:\ndef edit_distance(a: str, b: str) -> int:\n    if a == b: return 0\n    if not a: return len(b)\n    if not b: return len(a)\n    prev = list(range(len(b)+1))\n    for i, ca in enumerate(a, 1):\n        curr = [i]\n        for j, cb in enumerate(b, 1):\n            if ca == cb:\n                curr.append(prev[j-1])\n            else:\n                curr.append(1 + min(prev[j-1], curr[-1], prev[j]))\n        prev = curr\n    return prev[-1]\n\nCheck curr[-1] is left. Good. Need final only code block maybe brief. Ensure no extra text.",
+        ),
+        (
+            "Write a Python function `is_match(s: str, p: str) -> bool` supporting `?` and `*` over entire string `s` in O(|s|*|p|) time. Provide clean Python code in a ```python ... ``` block.",
+            "2D DP dp[i][j] for s[:i] matching p[:j] (O(nm) time/space, zero row-aliasing bugs). Base: dp[0][0]=True; dp[0][j]=dp[0][j-1] if p[j-1]=='*' else False; dp[i][0]=False for i>=1. Step: '?'->dp[i-1][j-1], '*'->dp[i][j-1] or dp[i-1][j], literal->dp[i-1][j-1] and s[i-1]==p[j-1]. Ready to emit.",
+            "The user wants a Python function is_match(s,p) supporting ? and * over entire string, O(|s|*|p|). Need provide clean code in python block.\n\nCode:\ndef is_match(s: str, p: str) -> bool:\n    n, m = len(s), len(p)\n    dp = [[False] * (m + 1) for _ in range(n + 1)]\n    dp[0][0] = True\n    for j in range(1, m + 1):\n        if p[j - 1] == '*':\n            dp[0][j] = dp[0][j - 1]\n    for i in range(1, n + 1):\n        for j in range(1, m + 1):\n            if p[j - 1] == '?':\n                dp[i][j] = dp[i - 1][j - 1]\n            elif p[j - 1] == '*':\n                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]\n            else:\n                dp[i][j] = dp[i - 1][j - 1] and s[i - 1] == p[j - 1]\n    return dp[n][m]\n\nNeed final only code block maybe brief. Ensure no extra text? Provide code block only.",
+        ),
+        (
+            "Write a Python class `LRUCache` with `get` and `put` in O(1) time handling capacity=0 safely. Provide clean Python code in a ```python ... ``` block.",
+            "Use collections.OrderedDict. Guard capacity<=0 (put no-op, get returns -1). get(k): missing->-1, else move_to_end(k) & return val. put(k,v): set + move_to_end(k); if len>cap popitem(last=False). Ready to emit.",
+            "The user wants an O(1) LRUCache class handling capacity=0. Need clean python code block.\n\nImplementation:\nfrom collections import OrderedDict\n\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.cap = capacity\n        self.od = OrderedDict()\n    def get(self, key: int) -> int:\n        if key not in self.od:\n            return -1\n        self.od.move_to_end(key)\n        return self.od[key]\n    def put(self, key: int, value: int) -> None:\n        if self.cap <= 0:\n            return\n        self.od[key] = value\n        self.od.move_to_end(key)\n        if len(self.od) > self.cap:\n            self.od.popitem(last=False)\n\nVerify capacity=0 works. Good. Need final only code block, no extra text.",
+        ),
+        (
+            "A store buys 48 notebooks at $3 each and 35 pens at $2 each. It sells 30 notebooks at $5 each, the remaining notebooks at $4 each, and all pens at $3 each. What is the total profit in dollars?",
+            "Cost: 48*3 + 35*2 = 144 + 70 = 214. Remaining notebooks: 18. Rev: 30*5 + 18*4 + 35*3 = 150 + 72 + 105 = 327. Profit = 327 - 214 = 113.",
+            "Let's read the problem carefully. A store buys 48 notebooks at $3 each and 35 pens at $2 each. It sells 30 notebooks at $5 each, the remaining notebooks at $4 each, and all pens at $3 each. First compute total cost: 48*3=144, 35*2=70, so 144+70=214. Wait, let me double-check 48*3=144 and 35*2=70, sum 214. Remaining notebooks: 48-30=18. Revenue: 30*5=150, 18*4=72, 35*3=105. Total revenue: 150+72=222, 222+105=327. Profit: 327-214=113. Wait let me re-verify 327-214=113. Yes, 113. Need final concise answer only.",
+        ),
+    ];
+
+    reset_exact(eng);
+    let mut diffs: Vec<Vec<f32>> = Vec::with_capacity(nocopy_pairs.len());
+    let mut v_nocopy = vec![0.0f32; E];
+    for &(q, clean, waste) in &nocopy_pairs {
+        let mk = |body: &str| -> (Vec<u32>, usize, usize) {
+            let pre = format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.15<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let mut full = tk.encode(&pre, true);
+            let s0 = full.len();
+            full.extend(tk.encode(body, false));
+            let s1 = full.len();
+            (full, s0, s1)
+        };
+        let (tc, s0c, s1c) = mk(clean);
+        let (tw, s0w, s1w) = mk(waste);
+        let (hc, _) = harvest_l17_and_em(eng, &tc, s0c, s1c);
+        let (hw, _) = harvest_l17_and_em(eng, &tw, s0w, s1w);
+        let d: Vec<f32> = hc.iter().zip(hw.iter()).map(|(&a, &b)| a - b).collect();
+        for c in 0..E {
+            v_nocopy[c] += d[c] / nocopy_pairs.len() as f32;
+        }
+        diffs.push(d);
+    }
+    let mut cross_sum = 0.0f32;
+    let mut n_p = 0usize;
+    for a in 0..diffs.len() {
+        for b in (a + 1)..diffs.len() {
+            cross_sum += cos_sim(&diffs[a], &diffs[b]);
+            n_p += 1;
+        }
+    }
+    let nocopy_cross = cross_sum / n_p as f32;
+    let nocopy_norm_raw = vec_norm(&v_nocopy);
+
+    let v_eff = load_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32")?;
+    let v_dense = load_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_dense_l17.f32")?;
+    let v_dense_perp = load_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_dense_perp_l17.f32")?;
+    let eff_norm = vec_norm(&v_eff);
+    let cos_ne = cos_sim(&v_nocopy, &v_eff);
+    let cos_nd = cos_sim(&v_nocopy, &v_dense);
+
+    let v_nocopy_n: Vec<f32> = v_nocopy
+        .iter()
+        .map(|&v| v * (eff_norm / nocopy_norm_raw.max(1e-6)))
+        .collect();
+    let proj_scale = cos_ne * eff_norm;
+    let mut v_nocopy_perp: Vec<f32> = v_nocopy_n
+        .iter()
+        .zip(v_eff.iter())
+        .map(|(&d, &e)| d - (proj_scale / eff_norm.max(1e-6)) * e)
+        .collect();
+    let np_norm = vec_norm(&v_nocopy_perp).max(1e-6);
+    for x in &mut v_nocopy_perp {
+        *x *= eff_norm / np_norm;
+    }
+
+    println!(
+        "  [Harvested `v_nocopy_l17`] raw_norm={nocopy_norm_raw:.2} (normed to {eff_norm:.2}) | Cross-Pair Cos=+{nocopy_cross:.3} | cos(v_nocopy, v_eff)={cos_ne:+.3} | cos(v_nocopy, v_dense)={cos_nd:+.3}"
+    );
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_nocopy_l17.f32", &v_nocopy_n)?;
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_nocopy_perp_l17.f32", &v_nocopy_perp)?;
+
+    // 2. Harvest pure Report 5A `d_eff_em` & export top-32 normalized `[24 x 128]` F32 delta (`think_eff_exp_bias.f32`)!
+    let eff_probs: [(&str, &str); 4] = [
+        ("Given directed edges: A->B, A->C, B->D, C->D, C->E, D->F, E->F, F->G, B->H, H->I. Find all nodes at maximum finite shortest-path distance from A.",
+         "Run BFS from A:\nDist 0: {A}\nDist 1: {B, C}\nDist 2: {D, E, H}\nDist 3: {F, I}\nDist 4: {G}\nNo outgoing edges from G. Max distance is 4, node G."),
+        ("Write Python function `edit_distance(a: str, b: str) -> int` computing Levenshtein distance.",
+         "Standard 1D rolling DP over lengths m, n. Initialize prev = list(range(n+1)). For i in 1..=m, curr = [i] + [0]*n; for j in 1..=n, if a[i-1]==b[j-1]: curr[j]=prev[j-1] else 1+min(prev[j], curr[j-1], prev[j-1]). Return prev[n]."),
+        ("Write Python function `largest_rectangle(heights: list[int]) -> int` returning largest rectangle area in histogram.",
+         "Use monotonic increasing stack of indices with sentinel 0 appended. While stack and heights[stack[-1]] > h: h_pop = heights[stack.pop()], left = stack[-1] if stack else -1, width = i - left - 1, best = max(best, h_pop * width). Return best."),
+        ("How many integers from 1 to 120 are divisible by 2 or 3 but not 5?",
+         "Multiples of 2: 60. Multiples of 3: 40. Multiples of 6: 20. Divisible by 2 or 3: 60+40-20 = 80. Among those, divisible by 5: mult of 10 (12) + mult of 15 (8) - mult of 30 (4) = 16. Answer: 80 - 16 = 64."),
+    ];
+    let mut d_eff_em = vec![0.0f32; N_PHYS * NEXP];
+    for &(q, th) in &eff_probs {
+        let mk = |eff: &str| -> (Vec<u32>, usize, usize) {
+            let pre = format!(
+                "<|message_system|><|content_text|>Thinking effort level: {eff}<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let mut full = tk.encode(&pre, true);
+            let s0 = full.len();
+            full.extend(tk.encode(th, false));
+            let s1 = full.len();
+            (full, s0, s1)
+        };
+        let (tlo, s0l, s1l) = mk("0.02");
+        let (thi, s0h, s1h) = mk("0.50");
+        let (_, e_lo) = harvest_l17_and_em(eng, &tlo, s0l, s1l);
+        let (_, e_hi) = harvest_l17_and_em(eng, &thi, s0h, s1h);
+        for i in 0..N_PHYS * NEXP {
+            d_eff_em[i] += 0.25 * (e_hi[i] - e_lo[i]);
+        }
+    }
+    let mut hi_eff: Vec<(usize, usize, f32)> = Vec::new();
+    let mut lo_eff: Vec<(usize, usize, f32)> = Vec::new();
+    for ip in 6..N_PHYS {
+        for e in 0..NEXP {
+            let d = d_eff_em[ip * NEXP + e];
+            if d > 0.0 {
+                hi_eff.push((ip, e, d));
+            } else if d < 0.0 {
+                lo_eff.push((ip, e, -d));
+            }
+        }
+    }
+    hi_eff.sort_by(|a, b| b.2.total_cmp(&a.2));
+    lo_eff.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let max_hi = hi_eff.first().map_or(1.0, |x| x.2).max(1e-5);
+    let max_lo = lo_eff.first().map_or(1.0, |x| x.2).max(1e-5);
+    let mut eff_bias_delta = vec![0.0f32; N_PHYS * NEXP];
+    for &(ip, e, sc) in hi_eff.iter().take(32) {
+        eff_bias_delta[ip * NEXP + e] -= sc / max_hi;
+    }
+    for &(ip, e, sc) in lo_eff.iter().take(32) {
+        eff_bias_delta[ip * NEXP + e] += sc / max_lo;
+    }
+    save_f32("/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_eff_exp_bias.f32", &eff_bias_delta)?;
+    println!("  [Saved `think_eff_exp_bias.f32`] top-32 Hi/Lo Effort-Expert delta (L06..L23, 12 KiB, 0.00 ms runtime!)");
+
+    // 3. Targeted 4-task real trace canary on `WS3P-Mass` (graphwalks_2 + edit_distance + wildcard_match + Math_2)!
+    let gw2_prompt = "Below is a directed graph given as edges `A -> B`:\n\nN49_5 -> N96_14\nN31_0 -> N41_13\nN76_8 -> N95_12\nN56_6 -> N31_0\nN42_9 -> N49_4\nN56_6 -> N95_12\nN65_2 -> N41_13\nN96_14 -> N83_11\nN12_16 -> N42_9\nN83_11 -> N44_1\nN41_13 -> N95_12\nN49_4 -> N95_12\nN65_2 -> N49_5\nN92_3 -> N56_6\nN32_15 -> N83_11\nN45_10 -> N49_5\nN83_11 -> N45_10\nN12_16 -> N76_8\nN44_1 -> N32_15\nN11_17 -> N49_5\nN95_12 -> N41_13\nN45_10 -> N32_15\nN96_14 -> N96_7\nN96_7 -> N11_17\nN42_9 -> N11_17\nN49_5 -> N41_13\n\nPerform Breadth-First Search (BFS) starting from `N31_0`. List ALL nodes whose shortest directed path distance from `N31_0` is EXACTLY 2. Be concise and end your response with a single line formatted strictly as:\nFINAL_NODES: node1, node2, ...\n(sorted alphabetically, or `NONE` if empty).";
+    let eval_tasks: [(&str, &str, &str); 4] = [
+        ("GW2", gw2_prompt, "FINAL_NODES: N95_12"),
+        ("Edit", "Write a Python function `edit_distance(a: str, b: str) -> int` computing the exact Levenshtein edit distance (insert, delete, substitute = cost 1). Provide clean Python code in a ```python ... ``` block.", "def edit_distance"),
+        ("Wild", "Write a Python function `is_match(s: str, p: str) -> bool` supporting `?` (matches any single char) and `*` (matches any sequence of 0 or more chars) over the entire string `s`. Must run in O(|s|*|p|) worst case. Provide clean Python code in a ```python ... ``` block.", "def is_match"),
+        ("Math2", "How many integers from 1 to 200 are divisible by 4 or 6, but NOT by 12? Reply with ONLY the integer.", "51"),
+    ];
+
+    let m85 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let tk2 = VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m70 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+    let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+
+    let setup_ws3p = |eng: &Engine, bias_scale: f32| {
+        reset_exact(eng);
+        eng.init_moe_down_q4_full(true, true, None, None, None);
+        eng.verify_moe.set(m85);
+        eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+        if bias_scale.abs() >= 1e-6 {
+            for ip in 6..N_PHYS {
+                let mut cur = eng.read_pb_f32(eng.layers[ip].exp_bias, NEXP);
+                for e in 0..NEXP {
+                    cur[e] += bias_scale * eff_bias_delta[ip * NEXP + e];
+                }
+                eng.patch_pb_f32(eng.layers[ip].exp_bias, &cur);
+            }
+        }
+    };
+
+    let run_canary = |eng: &Engine, sc_think: f32| -> (usize, [usize; 4], usize, usize, bool, bool) {
+        let mut per_th = [0usize; 4];
+        let mut tot_th = 0usize;
+        let mut tot_an = 0usize;
+        let mut ok = 0usize;
+        let mut gw_copied = false;
+        let mut wild_bug = false;
+        for (ti, &(nm, q, must_have)) in eval_tasks.iter().enumerate() {
+            eng.reset();
+            eng.think_steer_scales.set([0.0; 8]);
+            let p_str = format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.15<|end_message|>\
+                 <|message_user|><|content_text|>{q}<|end_message|>\
+                 <|message_model|><|content_thinking|>"
+            );
+            let p_toks = tk.encode(&p_str, true);
+            let mut pos = 0usize;
+            let mut cur_tok = 0u32;
+            while pos < p_toks.len() {
+                let ch = (p_toks.len() - pos).min(8);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &p_toks[pos..pos + ch], false);
+                eng.commit_verify_dense(pos, ch);
+                if pos + ch == p_toks.len() {
+                    cur_tok = tk64[ch - 1].ids[0];
+                }
+                pos += ch;
+            }
+            let mut in_think = true;
+            let mut n_th = 0usize;
+            let mut n_an = 0usize;
+            let mut th_toks = Vec::new();
+            let mut ans_toks = Vec::new();
+            for _ in 0..1024 {
+                if cur_tok == tk.eos {
+                    break;
+                }
+                if cur_tok == end_msg_id && in_think {
+                    in_think = false;
+                } else if cur_tok == text_id {
+                    in_think = false;
+                } else if in_think {
+                    n_th += 1;
+                    th_toks.push(cur_tok);
+                } else if !tk.is_special(cur_tok) {
+                    n_an += 1;
+                    ans_toks.push(cur_tok);
+                }
+                let sc = if in_think { sc_think } else { 0.0 };
+                eng.think_steer_scales.set([sc, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let (tk64, _) = eng.verify_tokens_dense(pos, &[cur_tok], false);
+                eng.commit_verify_dense(pos, 1);
+                pos += 1;
+                cur_tok = tk64[0].ids[0];
+            }
+            eng.think_steer_scales.set([0.0; 8]);
+            let th_bytes: Vec<u8> = th_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let th_str = String::from_utf8_lossy(&th_bytes);
+            let ans_bytes: Vec<u8> = ans_toks.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+            let ans_str = String::from_utf8_lossy(&ans_bytes);
+            if nm == "GW2" {
+                gw_copied = th_str.contains("N49_5 -> N96_14");
+            }
+            if nm == "Wild" {
+                wild_bug = ans_str.contains("curr[0] = prev[0]")
+                    || ans_str.contains("raise ValueError")
+                    || !ans_str.contains("'*'");
+            }
+            if ans_str.contains(must_have) && !(nm == "Wild" && wild_bug) {
+                ok += 1;
+            }
+            per_th[ti] = n_th;
+            tot_th += n_th;
+            tot_an += n_an;
+        }
+        (ok, per_th, tot_th, tot_an, gw_copied, wild_bug)
+    };
+
+    println!("\n  {:>38} | pass | GW2  Edit Wild Mth2 | ThinkTot (Delta) | Ans | GWcopy WildBug", "Config (WS3P-Mass @ eff=0.15)");
+    println!("  {}", "-".repeat(108));
+
+    setup_ws3p(eng, 0.0);
+    let (ok0, p0, th0, an0, gc0, wb0) = run_canary(eng, 0.0);
+    println!(
+        "  {:>38} | {ok0}/4  | {:>4} {:>4} {:>4} {:>4} | {:>5} ( +0.0%) | {:>3} | {:<6} {}",
+        "WS3P-Mass [unsteered]", p0[0], p0[1], p0[2], p0[3], th0, an0, gc0, wb0
+    );
+
+    let sweep: Vec<(&str, Option<&[f32]>, bool, f32, f32)> = vec![
+        // Loop-safe L17-Coda ONLY (0.000% perturbation to recurrent passes 0/1/2!)
+        ("L17-Coda  v_nocopy_perp a=1.5", Some(&v_nocopy_perp), false, 1.5, 0.0),
+        ("L17-Coda  v_nocopy_perp a=2.5", Some(&v_nocopy_perp), false, 2.5, 0.0),
+        ("L17-Coda  v_nocopy_perp a=3.5", Some(&v_nocopy_perp), false, 3.5, 0.0),
+        ("L17-Coda  v_nocopy_perp a=5.0", Some(&v_nocopy_perp), false, 5.0, 0.0),
+        ("L17-Coda  v_nocopy      a=2.5", Some(&v_nocopy_n),    false, 2.5, 0.0),
+        ("L17-Coda  v_nocopy      a=3.5", Some(&v_nocopy_n),    false, 3.5, 0.0),
+        ("L17-Coda  v_dense_perp  a=3.0", Some(&v_dense_perp),  false, 3.0, 0.0),
+        ("L17-Coda  v_eff         a=3.0", Some(&v_eff),         false, 3.0, 0.0),
+        ("L17-Coda  v_eff         a=4.0", Some(&v_eff),         false, 4.0, 0.0),
+        // Gentle L17-AllPass (low alpha <= 1.2 so DP stays solid!)
+        ("L17-AllP  v_nocopy_perp a=0.8", Some(&v_nocopy_perp), true,  0.8, 0.0),
+        ("L17-AllP  v_nocopy_perp a=1.2", Some(&v_nocopy_perp), true,  1.2, 0.0),
+        ("L17-AllP  v_nocopy      a=0.8", Some(&v_nocopy_n),    true,  0.8, 0.0),
+        ("L17-AllP  v_nocopy      a=1.2", Some(&v_nocopy_n),    true,  1.2, 0.0),
+        ("L17-AllP  v_dense_perp  a=1.0", Some(&v_dense_perp),  true,  1.0, 0.0),
+        // PureEffBias (0.00 ms!) + Loop-Safe Combos!
+        ("PureEffBias(k=32, s=0.6)",      None,                 false, 0.0, 0.6),
+        ("PureEffBias(k=32, s=1.0)",      None,                 false, 0.0, 1.0),
+        ("EffBias(0.6)+Coda(nocopy_p 3)", Some(&v_nocopy_perp), false, 3.0, 0.6),
+        ("EffBias(0.6)+Coda(v_eff 3.0)",  Some(&v_eff),         false, 3.0, 0.6),
+    ];
+
+    for (lbl, vec_opt, all_p, alpha, bias_s) in sweep {
+        setup_ws3p(eng, bias_s);
+        if let Some(v) = vec_opt {
+            eng.set_think_steer_l17_dir(Some(v), all_p);
+        }
+        let (ok, p, th, an, gc, wb) = run_canary(eng, alpha);
+        let pct = 100.0 * (th as f64 - th0.max(1) as f64) / th0.max(1) as f64;
+        println!(
+            "  {lbl:>38} | {ok}/4  | {:>4} {:>4} {:>4} {:>4} | {:>5} ({pct:+5.1}%) | {:>3} | {:<6} {}",
+            p[0], p[1], p[2], p[3], th, an, gc, wb
+        );
+    }
+
+    reset_exact(eng);
+    println!("\n  [DONE] diag-nocopy completed in {:.1}s!", t0.elapsed().as_secs_f64());
     Ok(())
 }

@@ -1163,6 +1163,12 @@ fn main() {
             let tk = Tokenizer::load(&eng.g);
             if o.subtest == "think-compress" {
                 mechinterp::run_diag_think_compress(&eng, &tk).expect("diag-think-compress");
+            } else if o.subtest == "steer-coda" {
+                mechinterp::run_diag_steer_coda(&eng, &tk).expect("diag-steer-coda");
+            } else if o.subtest == "dense-think" {
+                mechinterp::run_diag_dense_think(&eng, &tk).expect("diag-dense-think");
+            } else if o.subtest == "nocopy" {
+                mechinterp::run_diag_nocopy(&eng, &tk).expect("diag-nocopy");
             } else {
                 let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
                 mechinterp::run_diag_mechinterp(&eng, &tk, &mut ds, o.subtest == "plato-ds").expect("diag-mechinterp");
