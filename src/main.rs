@@ -12,20 +12,46 @@ use std::io::{BufRead, Write};
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 const DEFAULT_DSPARK: &str = "/Users/eris/Documents/Programming/Projects/inkling-engine/models/mtp.safetensors";
+const DEFAULT_THINK_COMPRESS_DIR: &str = "/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32";
+
+fn resolve_model_asset(filenames: &[&str], legacy_abs: &str) -> String {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("models"));
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    dirs.push(std::path::PathBuf::from("models"));
+    dirs.push(std::path::PathBuf::from("../inkling-engine/models"));
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".inkling/models"));
+    }
+    for dir in dirs {
+        for name in filenames {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    legacy_abs.to_string()
+}
 
 const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 
 commands:
-  chat              interactive multi-turn chat (KV cache reused across turns)
-  run -p TEXT       one prompt, streamed
+  chat              interactive multi-turn chat (--fast ON by default; use --slow for exact baseline)
+  run -p TEXT       one prompt, streamed (--fast ON by default; use --slow for exact baseline)
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
+                    (for an OpenAI-compatible HTTP API endpoint, run `inkling-ikv serve --port 8080`)
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
-  bench             greedy prefill + decode benchmark (supports --spec / --dspark)
+  bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
@@ -38,11 +64,16 @@ commands:
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
+  --fast            flagship faster interp'd preset (DEFAULT ON for chat/run): DSpark + --turbo ws3p + L17-Coda 5.0
+  --slow, --no-fast disable --fast and run the unmodified exact 3-pass lossless Inkling 2 Mini baseline
   --spec            enable lossless DSpark + SAM speculative decoding (default models/mtp.safetensors)
   --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
   --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
   --dspark-bf16     keep DSpark draft linear weights in BF16 instead of Q8_32
-  --turbo MODE      opt-in Turbo speculative preset (implies --spec): safe | balanced | fast | max
+  --turbo MODE      Turbo preset (implies --spec): lossless | ws3p | ws2p | ws2p-clean | safe | balanced | fast | max
+  --think-compress F     Mechanistic Thinking-Only L17 compression scale (0.0 = off; default 5.0 under --fast)
+  --think-compress-dir P path to [2304] F32 L17 steering vector (default models/think_effort_l17.f32)
+  --think-compress-coda  inject L17 steering at Pass-2 -> Coda only (default ON under --fast)
   --spec-relax F    bounded-KL acceptance multiplier alpha >= 1.0 (default 1.0 = lossless)
   --spec-ears F     SAM-gated uncertainty-scaled stochastic EARS lambda (e.g. 2.0, default off)
   --spec-typical E,D  typical acceptance (eps,delta), e.g. 0.03,0.15 (default off = lossless)
@@ -99,6 +130,8 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, spec_k: usize, dspark_bf16: bool,
+    fast: bool, fast_explicit: bool, spec_explicit: bool,
+    think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
     moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
@@ -121,7 +154,9 @@ fn parse() -> (String, Opts) {
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
-                       dspark: DEFAULT_DSPARK.into(), dspark_on: false, spec_k: 0, dspark_bf16: false,
+                       dspark: resolve_model_asset(&["mtp.safetensors", "dspark-intuit-mtp.safetensors"], DEFAULT_DSPARK), dspark_on: false, spec_k: 0, dspark_bf16: false,
+                       fast: true, fast_explicit: false, spec_explicit: false,
+                       think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
                        moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
@@ -140,11 +175,16 @@ fn parse() -> (String, Opts) {
             "--subtest" => o.subtest = v(),
             "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
-            "--dspark" => { o.dspark = v(); o.dspark_on = true; }
-            "--spec" => o.dspark_on = true,
+            "--fast" => { o.fast = true; o.fast_explicit = true; }
+            "--slow" | "--no-fast" => { o.fast = false; o.fast_explicit = false; }
+            "--dspark" => { o.dspark = v(); o.dspark_on = true; o.spec_explicit = true; }
+            "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
             "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
             "--dspark-bf16" => o.dspark_bf16 = true,
-            "--turbo" => { o.turbo = v(); o.dspark_on = true; }
+            "--turbo" => { o.turbo = v(); o.dspark_on = true; o.spec_explicit = true; }
+            "--think-compress" => { o.think_compress = v().parse().expect("think-compress"); o.think_compress_set = true; }
+            "--think-compress-dir" => o.think_compress_dir = Some(v()),
+            "--think-compress-coda" => o.think_compress_coda = true,
             "--spec-relax" => o.spec_relax = Some(v().parse().expect("spec-relax")),
             "--spec-ears" => o.spec_ears = Some(v().parse().expect("spec-ears")),
             "--spec-typical" => {
@@ -162,8 +202,8 @@ fn parse() -> (String, Opts) {
             "--moe-renorm-damp" => o.moe_renorm_damp = Some(v().parse().expect("moe-renorm-damp")),
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
-            "--ws-patch" => o.ws_patch = v(),
-            "--n-pass" => o.n_pass = v().parse().expect("n-pass"),
+            "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
+            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.spec_explicit = true; }
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
             "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
@@ -293,7 +333,22 @@ fn apply_turbo_opts(
             default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
             preset_k = 3;
         }
-        "ws3p" => {
+        "ws3p" | "ws3p-exact" => {
+            // Flagship 3-Pass Batch-Invariant Stage-Mass: ALL 3 recurrent passes intact,
+            // Stage[m85, tk2(d50), m70, m75, m85] + QuaRot WHT32 dnQ4 + AdaptiveK + exact rejection sampling (dt=1.00).
+            let m85 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let tk2 = engine::VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            pol = spec::AcceptPolicy::exact();
+            dt = 1.00;
+            moe = m85;
+            eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+            preset_k = 0;
+        }
+        "ws3p-ears" => {
             pol = spec::AcceptPolicy::exact();
             dt = 0.55;
             moe.topk = 8;
@@ -365,10 +420,14 @@ fn apply_turbo_opts(
     eng.verify_moe.set(moe);
     if let Some(p) = pool { p.verify_moe = moe; }
     eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    let resolved_default_patch = default_ws_patch.map(|dp| {
+        let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
+        resolve_model_asset(&[fname], dp)
+    });
     let ws_patch_path = if !o.ws_patch.is_empty() {
         Some(o.ws_patch.as_str())
     } else {
-        default_ws_patch
+        resolved_default_patch.as_deref()
     };
     if let Some(pp) = ws_patch_path {
         let patch = ws_edit::WsPatch::load(std::path::Path::new(pp)).expect("load --ws-patch");
@@ -437,41 +496,110 @@ fn apply_loopcd_opts(o: &Opts, eng: &Engine) -> String {
     cfg.tag()
 }
 
+fn apply_fast_defaults(o: &mut Opts) {
+    if !o.fast {
+        return;
+    }
+    if !o.spec_explicit {
+        o.dspark_on = true;
+        o.turbo = "ws3p".to_string();
+    }
+    if !o.think_compress_set {
+        o.think_compress = 5.0;
+        o.think_compress_coda = true;
+    }
+}
+
+fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<String> {
+    if o.think_compress.abs() < 1e-6 {
+        return None;
+    }
+    let resolved = resolve_model_asset(&["think_effort_l17.f32"], DEFAULT_THINK_COMPRESS_DIR);
+    let path = o.think_compress_dir.as_deref().unwrap_or(&resolved);
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() == engine::E * 4 => {
+            let dir: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let think_id = tk.encode("<|content_thinking|>", true).last().copied().unwrap_or(0);
+            let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+            let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+            eng.set_think_steer_l17_dir(Some(&dir), !o.think_compress_coda);
+            eng.think_steer_cfg.set(engine::ThinkSteerCfg {
+                scale: o.think_compress,
+                think_id,
+                end_msg_id,
+                text_id,
+            });
+            eprintln!(
+                "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{path}`, 0.000% outside thinking)",
+                if o.think_compress_coda { "L17-Coda" } else { "L17-AllPass" },
+                o.think_compress
+            );
+            Some(if o.think_compress_coda {
+                format!("L17c({:.1})", o.think_compress)
+            } else {
+                format!("L17({:.1})", o.think_compress)
+            })
+        }
+        Ok(bytes) => {
+            eprintln!("[inkling] warning: think-compress dir `{path}` has {} bytes (expected {}); disabled", bytes.len(), engine::E * 4);
+            None
+        }
+        Err(e) => {
+            eprintln!("[inkling] warning: cannot read think-compress dir `{path}`: {e}; disabled");
+            None
+        }
+    }
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
+    let tc_tag = apply_think_compress_opts(o, &eng, &tk);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     if o.dspark_on {
-        let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
-        let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
-        if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
-        let mut rng = o.seed;
-        let t_pf = std::time::Instant::now();
-        let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, o.temp, o.top_p, o.top_k, &mut rng);
-        let pf_s = t_pf.elapsed().as_secs_f64();
-        let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
-        let mut sam = spec::DualSamDrafter::new(6, sam_k);
-        sam.add_static_tokens(&toks);
-        sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
-        let mut out = std::io::stdout();
-        let mut r = Renderer::new(!o.hide_thinking, o.raw);
-        let (gen, st) = dspark::generate_spec_dense(
-            &eng, &mut ds, Some(&mut sam), toks.len(), first, o.n, eff_k,
-            o.temp, o.top_p, o.top_k, &mut rng,
-            |t| { if !o.quiet { r.push(&tk, t, &mut out); } t != tk.eos },
-        );
-        r.end(&mut out);
-        eprintln!(
-            "\n[inkling+dspark:{tag}] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s | E[L]={:.2} (acc {:.1}%, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam_hits={})",
-            toks.len(), toks.len() as f64 / pf_s.max(1e-6), gen.len(), st.tok_per_sec(),
-            st.mean_accept_len(), st.accept_rate() * 100.0, st.draft_ms, st.verify_ms, st.ingest_ms, st.sam_hits
-        );
-        return;
+        match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
+            Ok(mut ds) => {
+                let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+                let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
+                if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
+                if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
+                let mut rng = o.seed;
+                if use_dn_q4 { eng.set_moe_down_q4(false); }
+                let t_pf = std::time::Instant::now();
+                let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, o.temp, o.top_p, o.top_k, &mut rng);
+                let pf_s = t_pf.elapsed().as_secs_f64();
+                if use_dn_q4 { eng.set_moe_down_q4(true); }
+                let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
+                let mut sam = spec::DualSamDrafter::new(6, sam_k);
+                sam.add_static_tokens(&toks);
+                sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
+                let mut out = std::io::stdout();
+                let mut r = Renderer::new(!o.hide_thinking, o.raw);
+                let (gen, st) = dspark::generate_spec_dense(
+                    &eng, &mut ds, Some(&mut sam), toks.len(), first, o.n, eff_k,
+                    o.temp, o.top_p, o.top_k, &mut rng,
+                    |t| { if !o.quiet { r.push(&tk, t, &mut out); } t != tk.eos },
+                );
+                r.end(&mut out);
+                eprintln!(
+                    "\n[inkling+dspark:{tag}] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s | E[L]={:.2} (acc {:.1}%, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam_hits={})",
+                    toks.len(), toks.len() as f64 / pf_s.max(1e-6), gen.len(), st.tok_per_sec(),
+                    st.mean_accept_len(), st.accept_rate() * 100.0, st.draft_ms, st.verify_ms, st.ingest_ms, st.sam_hits
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[inkling] DSpark drafter unavailable ({e}); continuing without speculative decoding (place mtp.safetensors in ./models/ or pass --dspark PATH)");
+            }
+        }
     }
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks);
@@ -490,18 +618,29 @@ fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
+    let tc_tag = apply_think_compress_opts(o, &eng, &tk);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let mut ds_opt = if o.dspark_on {
-        Some(dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark"))
+        match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
+            Ok(ds) => Some(ds),
+            Err(e) => {
+                eprintln!("[inkling] DSpark drafter unavailable ({e}); continuing without speculative decoding (place mtp.safetensors in ./models/ or pass --dspark PATH)");
+                None
+            }
+        }
     } else {
         None
     };
-    let (chat_spec_k, chat_tag) = if let Some(ds) = ds_opt.as_mut() {
+    let (chat_spec_k, mut chat_tag) = if let Some(ds) = ds_opt.as_mut() {
         apply_turbo_opts(o, &eng, ds, None)
     } else {
         (o.spec_k, String::new())
     };
+    let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
+    if let Some(ref tc) = tc_tag {
+        if chat_tag.is_empty() { chat_tag = tc.clone(); } else { chat_tag = format!("{chat_tag}+{tc}"); }
+    }
     let sam_k = if chat_spec_k == 0 { dspark::DS_MAX_SPEC } else { chat_spec_k };
     let mut sam = spec::DualSamDrafter::new(6, sam_k);
     let mut ds_pos = 0usize;
@@ -544,11 +683,13 @@ fn chat(o: &Opts) {
                 eprintln!("[context full: /reset]");
                 continue;
             }
+            if use_dn_q4 { eng.set_moe_down_q4(false); }
             let t_pf = std::time::Instant::now();
             let first = dspark::prefill_dense_append_with_dspark(
                 &eng, ds, ds_pos, &all, true, o.temp, o.top_p, o.top_k, &mut ds_rng,
             ).unwrap();
             let pf_s = t_pf.elapsed().as_secs_f64();
+            if use_dn_q4 { eng.set_moe_down_q4(true); }
             ds_pos += all.len();
             sam.add_static_tokens(&toks);
             sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
@@ -588,22 +729,29 @@ fn bench(o: &Opts) {
     let lcd_tag = apply_loopcd_opts(o, &eng);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
+    let tc_tag = apply_think_compress_opts(o, &eng, &tk);
     let n = if o.n_set { o.n } else { 128 };
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
         let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
+        if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
         if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
         let temp = if o.temp_set { o.temp } else { 0.0 };
         let mut rng = o.seed;
         // warm-up pass
+        if use_dn_q4 { eng.set_moe_down_q4(false); }
         let f_w = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks[..toks.len().min(64)], temp, o.top_p, o.top_k, &mut rng);
+        if use_dn_q4 { eng.set_moe_down_q4(true); }
         let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
         // timed pass
+        if use_dn_q4 { eng.set_moe_down_q4(false); }
         let t_pf = std::time::Instant::now();
         let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
         let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        if use_dn_q4 { eng.set_moe_down_q4(true); }
         let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
         let mut sam = spec::DualSamDrafter::new(6, sam_k);
         sam.add_static_tokens(&toks);
@@ -875,7 +1023,7 @@ fn vcost(o: &Opts) {
 }
 
 fn main() {
-    let (cmd, o) = parse();
+    let (cmd, mut o) = parse();
     match cmd.as_str() {
         "check" => check(&o),
         "debug" => debug(&o),
@@ -1087,13 +1235,24 @@ fn main() {
                          eng.kbench_down(n, nr * nsg, 32 * nsg, 8), eng.kbench_down(n, nr * nsg, 32 * nsg, 6));
             }
         }
-        "run" => run(&o),
-        "chat" => chat(&o),
+        "run" => {
+            apply_fast_defaults(&mut o);
+            run(&o);
+        }
+        "chat" => {
+            apply_fast_defaults(&mut o);
+            chat(&o);
+        }
         "multistream" => run_multistream(&o),
         "serve" => run_serve(&o),
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
-        "bench" => bench(&o),
+        "bench" => {
+            if o.fast_explicit {
+                apply_fast_defaults(&mut o);
+            }
+            bench(&o);
+        }
         "batch" => run_batch(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
