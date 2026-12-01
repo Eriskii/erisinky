@@ -1,6 +1,6 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{dspark, kv256k, kv_probe, kv_share, loopcd, mechinterp, metal, offload, persona, spec, webui, ws_calib, ws_edit};
+use inkling::{dspark, kv256k, kv_probe, kv_share, loopcd, mechinterp, metal, models, offload, persona, spec, webui, ws_calib, ws_edit};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -9,34 +9,7 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
-const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
-const DEFAULT_DSPARK: &str = "/Users/eris/Documents/Programming/Projects/inkling-engine/models/mtp.safetensors";
-const DEFAULT_THINK_COMPRESS_DIR: &str = "/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32";
-
-fn resolve_model_asset(filenames: &[&str], legacy_abs: &str) -> String {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("models"));
-            dirs.push(parent.to_path_buf());
-        }
-    }
-    dirs.push(std::path::PathBuf::from("models"));
-    dirs.push(std::path::PathBuf::from("../inkling-engine/models"));
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(std::path::PathBuf::from(home).join(".inkling/models"));
-    }
-    for dir in dirs {
-        for name in filenames {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return cand.to_string_lossy().to_string();
-            }
-        }
-    }
-    legacy_abs.to_string()
-}
 
 const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
 
@@ -45,6 +18,8 @@ usage: inkling <command> [options]
 commands:
   chat              interactive multi-turn chat (--fast ON by default; use --slow for exact baseline)
   run -p TEXT       one prompt, streamed (--fast ON by default; use --slow for exact baseline)
+  download          pre-download Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB) & mtp.safetensors (606 MiB) into ~/.inkling/models/
+  setup             alias for `download`
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
                     (for an OpenAI-compatible HTTP API endpoint, run `inkling-ikv serve --port 8080`)
@@ -61,6 +36,12 @@ commands:
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
+
+models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
+  Base GGUF:  Inkling-2-Mini-Q4_K_M.gguf  (16.3 GiB; also auto-detected in LM Studio cache & ./models/)
+  DSpark MTP: mtp.safetensors             (606 MiB; required for --fast/--spec, auto-downloaded on first run)
+  L17 vector: built into the binary       (override with --think-compress-dir PATH or models/think_effort_l17.f32)
+  Env vars:   INKLING_MODELS_DIR=<dir>    custom model folder | INKLING_NO_AUTO_DOWNLOAD=1 disable auto-download
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
@@ -122,14 +103,14 @@ options:
   --raw             do not apply the chat template; print special tokens";
 
 struct Opts {
-    model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
+    model: String, model_set: bool, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
     batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
-    dspark: String, dspark_on: bool, spec_k: usize, dspark_bf16: bool,
+    dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool,
     fast: bool, fast_explicit: bool, spec_explicit: bool,
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
@@ -142,8 +123,7 @@ struct Opts {
 fn parse() -> (String, Opts) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
+    let mut o = Opts { model: String::new(), model_set: false, prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
                        batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
@@ -154,7 +134,7 @@ fn parse() -> (String, Opts) {
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
-                       dspark: resolve_model_asset(&["mtp.safetensors", "dspark-intuit-mtp.safetensors"], DEFAULT_DSPARK), dspark_on: false, spec_k: 0, dspark_bf16: false,
+                       dspark: String::new(), dspark_on: false, dspark_set: false, spec_k: 0, dspark_bf16: false,
                        fast: true, fast_explicit: false, spec_explicit: false,
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
@@ -165,7 +145,7 @@ fn parse() -> (String, Opts) {
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
-            "-m" | "--model" => o.model = v(),
+            "-m" | "--model" => { o.model = v(); o.model_set = true; }
             "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
             "--eris" => o.eris = v(),
             "--ziz" => o.ziz = v(),
@@ -177,7 +157,7 @@ fn parse() -> (String, Opts) {
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
             "--fast" => { o.fast = true; o.fast_explicit = true; }
             "--slow" | "--no-fast" => { o.fast = false; o.fast_explicit = false; }
-            "--dspark" => { o.dspark = v(); o.dspark_on = true; o.spec_explicit = true; }
+            "--dspark" => { o.dspark = v(); o.dspark_on = true; o.dspark_set = true; o.spec_explicit = true; }
             "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
             "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
             "--dspark-bf16" => o.dspark_bf16 = true,
@@ -422,7 +402,7 @@ fn apply_turbo_opts(
     eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
-        resolve_model_asset(&[fname], dp)
+        models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
     });
     let ws_patch_path = if !o.ws_patch.is_empty() {
         Some(o.ws_patch.as_str())
@@ -514,14 +494,8 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
     if o.think_compress.abs() < 1e-6 {
         return None;
     }
-    let resolved = resolve_model_asset(&["think_effort_l17.f32"], DEFAULT_THINK_COMPRESS_DIR);
-    let path = o.think_compress_dir.as_deref().unwrap_or(&resolved);
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.len() == engine::E * 4 => {
-            let dir: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+    match models::load_think_effort_l17(o.think_compress_dir.as_deref()) {
+        Ok((dir, src)) => {
             let think_id = tk.encode("<|content_thinking|>", true).last().copied().unwrap_or(0);
             let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
             let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
@@ -533,7 +507,7 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
                 text_id,
             });
             eprintln!(
-                "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{path}`, 0.000% outside thinking)",
+                "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{src}`, 0.000% outside thinking)",
                 if o.think_compress_coda { "L17-Coda" } else { "L17-AllPass" },
                 o.think_compress
             );
@@ -543,13 +517,27 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
                 format!("L17({:.1})", o.think_compress)
             })
         }
-        Ok(bytes) => {
-            eprintln!("[inkling] warning: think-compress dir `{path}` has {} bytes (expected {}); disabled", bytes.len(), engine::E * 4);
+        Err(e) => {
+            eprintln!("[inkling] warning: {e}; disabled");
             None
         }
+    }
+}
+
+fn ensure_dspark_if_enabled(o: &mut Opts) {
+    if !o.dspark_on {
+        return;
+    }
+    let explicit = if o.dspark_set { Some(o.dspark.as_str()) } else { None };
+    match models::ensure_dspark_model(explicit) {
+        Ok(p) => o.dspark = p,
+        Err(e) if o.dspark_set => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
         Err(e) => {
-            eprintln!("[inkling] warning: cannot read think-compress dir `{path}`: {e}; disabled");
-            None
+            eprintln!("[inkling] warning: {e}; continuing without speculative decoding");
+            o.dspark_on = false;
         }
     }
 }
@@ -1024,6 +1012,30 @@ fn vcost(o: &Opts) {
 
 fn main() {
     let (cmd, mut o) = parse();
+    if matches!(cmd.as_str(), "help" | "-h" | "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    if matches!(cmd.as_str(), "-V" | "--version" | "version") {
+        println!("inkling {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if matches!(cmd.as_str(), "download" | "setup") {
+        let model_path = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
+            .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
+        println!("base model: {model_path}");
+        if o.fast {
+            let dspark_path = models::ensure_dspark_model(if o.dspark_set { Some(o.dspark.as_str()) } else { None })
+                .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
+            println!("dspark mtp: {dspark_path}");
+        }
+        println!("l17 vector: built-in (override in {}/think_effort_l17.f32)", models::canonical_models_dir().display());
+        return;
+    }
+    if cmd != "lazytest" {
+        o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
+            .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
+    }
     match cmd.as_str() {
         "check" => check(&o),
         "debug" => debug(&o),
@@ -1237,10 +1249,12 @@ fn main() {
         }
         "run" => {
             apply_fast_defaults(&mut o);
+            ensure_dspark_if_enabled(&mut o);
             run(&o);
         }
         "chat" => {
             apply_fast_defaults(&mut o);
+            ensure_dspark_if_enabled(&mut o);
             chat(&o);
         }
         "multistream" => run_multistream(&o),
@@ -1251,6 +1265,7 @@ fn main() {
             if o.fast_explicit {
                 apply_fast_defaults(&mut o);
             }
+            ensure_dspark_if_enabled(&mut o);
             bench(&o);
         }
         "batch" => run_batch(&o),
@@ -1294,16 +1309,30 @@ fn main() {
         "fast-read-probe" => run_fast_read_probe(&o),
         "check-verify" => run_check_verify(&o),
         "bench-verify" => run_bench_verify(&o),
-        "check-spec" => run_check_spec(&o),
-        "bench-spec" => run_bench_spec(&o),
-        "bench-turbo" => run_bench_turbo(&o),
+        "check-spec" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            run_check_spec(&o);
+        }
+        "bench-spec" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            run_bench_spec(&o);
+        }
+        "bench-turbo" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            run_bench_turbo(&o);
+        }
         "check-loopcd" => run_check_loopcd(&o),
         "calibrate-loopcd" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
             let eng = Engine::load(&o.model, o.ctx.max(2048));
             let tk = Tokenizer::load(&eng.g);
             let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
-            let out_dir = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models");
-            ws_calib::run_calibrate_loopcd(&eng, &tk, &mut ds, out_dir).expect("calibrate-loopcd");
+            let out_dir = models::canonical_models_dir();
+            ws_calib::run_calibrate_loopcd(&eng, &tk, &mut ds, &out_dir).expect("calibrate-loopcd");
         }
         "probe-fast" => {
             let eng = Engine::load(&o.model, o.ctx.max(2048));
@@ -1311,11 +1340,13 @@ fn main() {
             ws_calib::run_probe_fast(&eng, &tk).expect("probe-fast");
         }
         "calibrate-p0" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
             let eng = Engine::load(&o.model, o.ctx.max(2048));
             let tk = Tokenizer::load(&eng.g);
             let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
-            let out_dir = std::path::Path::new("/Users/eris/Documents/Programming/Projects/inkling-engine/models");
-            ws_calib::run_calibrate_ws2p_p0(&eng, &tk, &mut ds, out_dir).expect("calibrate-p0");
+            let out_dir = models::canonical_models_dir();
+            ws_calib::run_calibrate_ws2p_p0(&eng, &tk, &mut ds, &out_dir).expect("calibrate-p0");
         }
         "diag-mechinterp" => {
             let eng = Engine::load(&o.model, o.ctx.max(2048));
@@ -1329,6 +1360,8 @@ fn main() {
             } else if o.subtest == "nocopy" {
                 mechinterp::run_diag_nocopy(&eng, &tk).expect("diag-nocopy");
             } else {
+                o.dspark_on = true;
+                ensure_dspark_if_enabled(&mut o);
                 let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx.max(2048), !o.dspark_bf16).expect("load dspark");
                 mechinterp::run_diag_mechinterp(&eng, &tk, &mut ds, o.subtest == "plato-ds").expect("diag-mechinterp");
             }

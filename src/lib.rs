@@ -7,6 +7,7 @@ pub mod kv_share;
 pub mod loopcd;
 pub mod mechinterp;
 pub mod metal;
+pub mod models;
 pub mod multistream;
 pub mod offload;
 pub mod persona;
