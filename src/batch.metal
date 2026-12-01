@@ -52,6 +52,7 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
     threadgroup uint off[NEXP], toff[NTC_B][NEXP];
     threadgroup atomic_uint fill[NEXP];
     threadgroup uchar sel_e[2048];
+    threadgroup uint s_tot;
     if (tid < NEXP) {
         atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed);
         atomic_store_explicit(&fill[tid], 0, memory_order_relaxed);
@@ -61,7 +62,7 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
     for (uint i = tid; i < n; i += 1024) {
         const uint e = (uint) A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
         if (i < 2048u) sel_e[i] = (uchar) e;
-        atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
+        if (e < NEXP) atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
@@ -75,16 +76,21 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
             ts[2] += (n128 == 0 && r == 2) ? 1 : 0;
             ts[3] += (n128 == 0 && r == 1) ? 1 : 0;
         }
+        s_tot = s;
         device uint * ind = (device uint *) (A + a.ind_off);
         for (int c = 0; c < NTC_B; c++) {
             ind[c * 4 + 0] = ts[c]; ind[c * 4 + 1] = a.gu_y[c]; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = ts[c];
             ind[(NTC_B + c) * 4 + 0] = ts[c]; ind[(NTC_B + c) * 4 + 1] = a.dn_y[c]; ind[(NTC_B + c) * 4 + 2] = 1; ind[(NTC_B + c) * 4 + 3] = ts[c];
         }
+        ind[2 * NTC_B * 4] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * perm = (device uint *) (A + a.perm_off);
     device uint * inv = (device uint *) (A + a.inv_off);
     if (n <= 2048u) {
+        for (uint i = tid; i < n; i += 1024) {
+            if ((uint) sel_e[i] >= NEXP) inv[i] = 0xFFFFFFFFu;
+        }
         if (tid < NEXP) {
             uint slot = off[tid];
             for (uint i = 0u; i < n; i++) {
@@ -101,12 +107,17 @@ kernel void k_moe_route4(device float * A [[buffer(2)]], constant Route4Args & a
         for (uint i = tid; i < n; i += 1024) {
             const uint t = i / TOPK, k = i % TOPK;
             const uint e = (uint) A[a.sel_off + t * 16 + k];
-            const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
-            perm[slot] = t;
-            inv[i] = slot;
-            A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
+            if (e < NEXP) {
+                const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
+                perm[slot] = t;
+                inv[i] = slot;
+                A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
+            } else {
+                inv[i] = 0xFFFFFFFFu;
+            }
         }
     }
+    for (uint slot = s_tot + tid; slot < n; slot += 1024) perm[slot] = 0xFFFFFFFFu;
     if (tid < NEXP) {
         const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed), n128 = c / 128, r = c % 128;
         device uint * t8 = (device uint *) (A + a.tiles_off[0]) + toff[0][tid] * 4;
@@ -217,7 +228,28 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 8) {
+            if (a.wtype == 2) {
+                device const uchar * bp = rowp + (ulong) ib * 18ul;
+                const float d = float(*(device const half *) bp);
+                const ushort4 qa = ushort4(((device const packed_ushort4 *) (bp + 2))[0]);
+                const ushort4 qb = ushort4(((device const packed_ushort4 *) (bp + 2))[1]);
+                const uint4 vv = uint4(uint(qa.x) | (uint(qa.y) << 16), uint(qa.z) | (uint(qa.w) << 16),
+                                       uint(qb.x) | (uint(qb.y) << 16), uint(qb.z) | (uint(qb.w) << 16));
+                float4 wv[8];
+                wv[0] = float4(char4(as_type<uchar4>(vv.x & 0x0F0F0F0Fu)) - char4(8));
+                wv[1] = float4(char4(as_type<uchar4>(vv.y & 0x0F0F0F0Fu)) - char4(8));
+                wv[2] = float4(char4(as_type<uchar4>(vv.z & 0x0F0F0F0Fu)) - char4(8));
+                wv[3] = float4(char4(as_type<uchar4>(vv.w & 0x0F0F0F0Fu)) - char4(8));
+                wv[4] = float4(char4(as_type<uchar4>((vv.x >> 4) & 0x0F0F0F0Fu)) - char4(8));
+                wv[5] = float4(char4(as_type<uchar4>((vv.y >> 4) & 0x0F0F0F0Fu)) - char4(8));
+                wv[6] = float4(char4(as_type<uchar4>((vv.z >> 4) & 0x0F0F0F0Fu)) - char4(8));
+                wv[7] = float4(char4(as_type<uchar4>((vv.w >> 4) & 0x0F0F0F0Fu)) - char4(8));
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s * d;
+                }
+            } else if (a.wtype == 8) {
                 device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
                 const float d = float(bq->d);
                 device const packed_char4 * q = (device const packed_char4 *) bq->qs;
@@ -334,7 +366,10 @@ kernel void k_moe_comb_post_b(device const uchar * PB [[buffer(1)]], device floa
     device const uint * inv = (device const uint *) (A + a.inv_off) + t * TOPK;
     device const half * yd = (device const half *) (A + a.yd_off);
     float4 y = 0;
-    for (int k = 0; k < TOPK; k++) y += float4(*(device const half4 *) (yd + (ulong) inv[k] * E + c));
+    for (int k = 0; k < TOPK; k++) {
+        const uint slot = inv[k];
+        if (slot != 0xFFFFFFFFu) y += float4(*(device const half4 *) (yd + (ulong) slot * E + c));
+    }
     const uint tap0 = META[a.seq_pos_off + t] % 3u;
     const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
     const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
@@ -1646,4 +1681,410 @@ kernel void k_out_mix_gather(device const uchar * PB [[buffer(1)]], device float
         for (uint i = 0; i < nS; i++) o += al[i] * ((device const float4 *) (A + a.s_off[i] + toff))[k];
         out[k] = half4(o * rw * nw[k]);
     }
+}
+
+// ---- M5 neural-accelerator FP16 Warm-Start Pass-0 Bridge (`WS2P-P0`) for arbitrary batch size B:
+// out[t, r] = pre[t, r] + (W_f16[r, :] . xh[t, :]) + bias[r].
+// Grid: (ceil(B / (16 * NSG)), E / 64, 1), TG = 32 * NSG.
+struct P0BridgeSgArgs { uint pre_off, xh_off, out_off, B; };
+template <int NSG>
+kernel void k_p0_bridge_sg(device const half * W [[buffer(0)]], device const float * BIAS [[buffer(1)]],
+                           device float * A [[buffer(2)]], constant P0BridgeSgArgs & a [[buffer(5)]],
+                           uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sa[2][HB_M * HB_K];
+    const uint r0 = tgq.y * HB_M, t0 = (tgq.x * NSG + sg) * 16, B = a.B;
+    const bool on = t0 < B;
+    const int nt = on ? min(16, (int) (B - t0)) : 0;
+    auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(HB_K, HB_M));
+    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(HB_K, HB_M));
+    auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (on ? t0 : 0) * E, dextents<int32_t, 2>(E, nt), array<int, 2>({1, E}));
+    SGOP(mm);
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
+    const bool wact = tid < 128;
+    const uint widx = tid * 16, rr = widx / HB_K, kk = widx % HB_K;
+    device const half * wr = W + (ulong) (r0 + rr) * E + kk;
+    half4 wv[4];
+    if (wact) {
+        device const half4 * wp = (device const half4 *) wr;
+        for (int i = 0; i < 4; i++) wv[i] = wp[i];
+        for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint buf = 0;
+    for (uint k0 = 0; k0 < E; k0 += HB_K) {
+        const bool more = k0 + HB_K < E;
+        if (more && wact) {
+            device const half4 * wp = (device const half4 *) (wr + k0 + HB_K);
+            for (int i = 0; i < 4; i++) wv[i] = wp[i];
+        }
+        if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
+        if (more && wact) {
+            for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1] + widx))[i] = wv[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1;
+    }
+    if (!on) return;
+    for (short q = 0; q < 8; ++q) {
+        const auto ix = cT.get_multidimensional_index(4 * q);
+        const uint r = r0 + ix[0], t = t0 + ix[1];
+        if (r < (uint) E && t < B) {
+            const float4 y = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+            const float4 x = *(device const float4 *) (A + a.pre_off + (ulong) t * E + r);
+            const float4 b = *(device const float4 *) (BIAS + r);
+            *(device float4 *) (A + a.out_off + (ulong) t * E + r) = x + y + b;
+        }
+    }
+}
+template [[host_name("k_p0_bridge_sg8")]] kernel void k_p0_bridge_sg<8>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
+template [[host_name("k_p0_bridge_sg4")]] kernel void k_p0_bridge_sg<4>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
+
+// ---- Batched Mechanistic Thinking-Only L17-Coda Residual Steering (~0.01 ms; zero dispatch when off).
+// For regular 2-step pipelined batched decode, TOKS[ti] guards <|content_thinking|> / <|end_message|> / <|content_text|>
+// on-GPU so prose tokens are NEVER steered even across pipelined steps. For speculative batches, pass ids = 0
+// and precompute exact per-token scales[0..T] in META[scales_off..].
+struct SteerBatchArgs {
+    uint cur_off, scales_off, T, dim;
+    uint think_id, end_msg_id, text_id, pad0;
+    float default_scale, pad1, pad2, pad3;
+};
+kernel void k_steer_batch_f32(device float * A [[buffer(2)]],
+                              device const uint * TOKS [[buffer(6)]],
+                              device const uint * META [[buffer(7)]],
+                              device const float * DIR [[buffer(8)]],
+                              constant SteerBatchArgs & a [[buffer(5)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = a.T * a.dim;
+    if (gid >= total) return;
+    const uint ti = gid / a.dim;
+    float sc = as_type<float>(META[a.scales_off + ti]);
+    if (a.think_id != 0u || a.end_msg_id != 0u || a.text_id != 0u) {
+        const uint tk = TOKS[ti];
+        if (a.think_id != 0u && tk == a.think_id) sc = a.default_scale;
+        if ((a.end_msg_id != 0u && tk == a.end_msg_id) || (a.text_id != 0u && tk == a.text_id)) sc = 0.0f;
+    }
+    if (sc == 0.0f) return;
+    const uint c = gid - ti * a.dim;
+    A[a.cur_off + gid] += sc * DIR[c];
+}
+
+// ---- Batched Speculative Verify: stash raw pre-conv inputs [B * W][dim] -> STASH[slot][s][j][CS_NCH]
+// Grid: (dim / 256, B * W, 1), TG = 256.
+struct SpecCsStashArgs { uint x_off, ldx, dim, slot, max_batch, max_w, W, ch_base; };
+kernel void k_spec_cs_stash(device const float * A [[buffer(2)]],
+                            device float * STASH [[buffer(8)]],
+                            constant SpecCsStashArgs & a [[buffer(5)]],
+                            uint2 tgp [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c = tgp.x * 256u + tid;
+    if (c >= a.dim) return;
+    const uint t = tgp.y;
+    const uint s = t / a.W;
+    const uint j = t - s * a.W;
+    const ulong dst = ((((ulong) a.slot * a.max_batch + s) * a.max_w + j) * (ulong) CS_NCH) + (ulong) a.ch_base + c;
+    STASH[dst] = A[a.x_off + (ulong) t * a.ldx + c];
+}
+
+// ---- Batched Speculative Verify: commit variable per-stream accepted lengths n_acc[s] in 1..=W
+// across ALL 48 layer slots & ALL 4 conv branches in ONE single kernel dispatch (~0.15 ms)!
+// Grid: (CS_NCH / 256, B, N_SLOT=48), TG = 256.
+struct SpecCsCommitArgs { uint max_batch, max_w, seq_p0_off, seq_nacc_off, seq_cs_off, cs_max_batch, pad0, pad1; };
+kernel void k_spec_cs_commit(device float * CS [[buffer(4)]],
+                             device const uint * META [[buffer(7)]],
+                             device const float * STASH [[buffer(8)]],
+                             constant SpecCsCommitArgs & a [[buffer(5)]],
+                             uint3 tgp [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+    const uint c_all = tgp.x * 256u + tid;
+    if (c_all >= (uint) CS_NCH) return;
+    const uint s = tgp.y, slot = tgp.z;
+    const uint p0 = META[a.seq_p0_off + s];
+    const uint len = META[a.seq_nacc_off + s];
+    if (len == 0u) return;
+    const uint cs_slot = META[a.seq_cs_off + s];
+
+    uint branch, dim, c;
+    if (c_all < (uint) (NKV * HD)) {
+        branch = 0u; dim = (uint) (NKV * HD); c = c_all;
+    } else if (c_all < (uint) (2 * NKV * HD)) {
+        branch = 1u; dim = (uint) (NKV * HD); c = c_all - (uint) (NKV * HD);
+    } else if (c_all < (uint) (2 * NKV * HD + E)) {
+        branch = 2u; dim = (uint) E; c = c_all - (uint) (2 * NKV * HD);
+    } else {
+        branch = 3u; dim = (uint) E; c = c_all - (uint) (2 * NKV * HD + E);
+    }
+
+    device float * hb = CS + cs_branch_base(slot, branch, a.cs_max_batch) + (ulong) cs_slot * (3ul * dim);
+    const uint ot0 = p0 % 3u, ot1 = (ot0 == 2u) ? 0u : (ot0 + 1u), ot2 = (ot1 == 2u) ? 0u : (ot1 + 1u);
+    const float oldh[3] = { hb[(ulong) ot0 * dim + c], hb[(ulong) ot1 * dim + c], hb[(ulong) ot2 * dim + c] };
+    float v[3];
+    for (int j = 0; j < 3; j++) {
+        const int idx = int(len) + j;
+        if (idx >= 3) {
+            const uint sj = (uint) (idx - 3);
+            const ulong src = ((((ulong) slot * a.max_batch + s) * a.max_w + sj) * (ulong) CS_NCH) + c_all;
+            v[j] = STASH[src];
+        } else {
+            v[j] = oldh[idx];
+        }
+    }
+    const uint nt0 = (p0 + len) % 3u, nt1 = (nt0 == 2u) ? 0u : (nt0 + 1u), nt2 = (nt1 == 2u) ? 0u : (nt1 + 1u);
+    hb[(ulong) nt0 * dim + c] = v[0];
+    hb[(ulong) nt1 * dim + c] = v[1];
+    hb[(ulong) nt2 * dim + c] = v[2];
+}
+
+// ============================================================================
+// Fused Batched Speculative Verify Kernels (Zero extra stash dispatches/barriers + 3x-less-KV GQA attention!)
+// ============================================================================
+struct SpecKvPrepArgs {
+    uint T, pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
+    uint tok_pos_off, tok_seq_off, seq_start_off, seq_p0_off, seq_cs_off, pt_off;
+    uint layer_slot, max_batch;
+    uint q_off, k_off, v_off, r_off; int kdyn_off, vdyn_off;
+    uint qp_off, rp_off, kconv_t_w, vconv_t_w, qclip_w, relclip_w;
+    float log_alpha, log_floor;
+    uint W, scratch_max_b, scratch_max_w, pad0;
+};
+kernel void k_spec_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
+                            device float * CS [[buffer(4)]], constant SpecKvPrepArgs & a [[buffer(5)]],
+                            device const uint * META [[buffer(7)]], device float * STASH [[buffer(8)]],
+                            uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[4][8];
+    const uint t = tgp.x, g = tgp.y;
+    const uint pos = META[a.tok_pos_off + t];
+    const uint s = META[a.tok_seq_off + t];
+    const int lpos = int(t - META[a.seq_start_off + s]);
+    const uint p0 = META[a.seq_p0_off + s];
+    const uint tap0 = p0 % 3u, tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u), tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+    const uint taps[3] = { tap0, tap1, tap2 };
+    const float tau = a.is_swa ? 1.0f : (1.0f + a.log_alpha * log(max(1.0f, float(pos + 1u) / a.log_floor)));
+    device const float * qclip = (device const float *) (PB + a.qclip_w);
+    float q[3];
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        const half qh = ((device const half *) (A + a.q_off))[(ulong) t * (NH * HD) + H * HD + tid];
+        q[h] = float(qh) * qclip[H * HD + tid];
+    }
+    const uint seq_cs = META[a.seq_cs_off + s];
+    const uint c = g * HD + tid;
+    const uint dim = NKV * HD;
+    const ulong st_row = ((((ulong) a.layer_slot * a.scratch_max_b + s) * a.scratch_max_w + (uint) lpos) * (ulong) CS_NCH);
+    float kv[2];
+    const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
+    for (int which = 0; which < 2; which++) {
+        const uint xo = which == 0 ? a.k_off : a.v_off;
+        device const float * hb = CS + cs_branch_base(a.layer_slot, which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+        device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
+        float x[4];
+        for (int j = 0; j < 4; j++) {
+            const int lt = lpos - 3 + j;
+            x[j] = lt >= 0 ? A[xo + (ulong) (int(t) - 3 + j) * dim + c] : hb[(ulong) taps[3 + lt] * dim + c];
+        }
+        // Fused stash of raw pre-conv K / V directly from register x[3]!
+        STASH[st_row + (ulong) (which == 0 ? 0u : dim) + c] = x[3];
+        float acc = w[0 * dim + c] * x[0] + w[1 * dim + c] * x[1] + w[2 * dim + c] * x[2] + w[3 * dim + c] * x[3];
+        const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
+        if (dyn >= 0) { device const float * tp = A + dyn + (ulong) t * 32 + g * 4; acc += tp[0] * x[3] + tp[1] * x[2] + tp[2] * x[1] + tp[3] * x[0]; }
+        kv[which] = (x[3] + acc) * scl;
+    }
+    float r = 0;
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        r = A[a.r_off + (ulong) t * (NH * NREL) + H * NREL + i] * ((device const float *) (PB + a.relclip_w))[H * NREL + i];
+    }
+    float rn = r * r;
+    rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
+    {
+        const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
+        const float s3 = simd_sum(kv[0] * kv[0]), s4 = simd_sum(kv[1] * kv[1]);
+        const float s5 = simd_max(fabs(kv[0])), s6 = simd_max(fabs(kv[1]));
+        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot[5];
+    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+    // Write qp/rp in GQA-packed [s][g][lpos * 3 + h_loc][HD/NREL] layout for 3x-less-KV k_spec_attn_gqa_h!
+    const ulong sg_base = ((ulong) s * NKV + g) * (3ul * a.W) + (ulong) lpos * 3ul;
+    for (int h = 0; h < 3; h++) {
+        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
+        ((device half *) (A + a.qp_off))[(sg_base + (ulong) h) * HD + tid] = half(q[h] * f);
+    }
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16;
+        A[a.rp_off + (sg_base + (ulong) h) * NREL + i] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
+    }
+    const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
+    const float k = kv[0] * kf, v = kv[1] * vf;
+    device const uint * pt = META + a.pt_off + (ulong) s * a.pt_stride;
+    const uint bidx = a.is_swa ? ((pos / KV_BLK) % a.pt_mod) : (pos / KV_BLK);
+    const uint boff = pos % KV_BLK;
+    const uint pid = pt[bidx];
+    const ulong kb = paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0) + (ulong) boff * HD;
+    const ulong vb = paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1) + (ulong) boff * HD;
+#ifdef KV8
+    const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+    const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+    KV[kb + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
+    KV[vb + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
+#else
+    KV[kb + tid] = half(k);
+    KV[vb + tid] = half(v);
+#endif
+}
+
+// GQA-Packed Speculative Verify Attention: packs all 3 Q heads x W tokens (3*W <= 24 <= AQ=32) per KV group
+// into ONE M5 tensor-core tile -> 3x LESS KV cache reads and 3x fewer threadgroups!
+// Grid: (B, NKV, 1), TG = 256.
+struct SpecAttnGqaArgs {
+    uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
+    uint pt_off, seq_p0_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, W, pad0, pad1;
+};
+kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
+                              constant SpecAttnGqaArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
+                              uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ss[AQ * AKP];
+    threadgroup float G[AQ * AGP];
+    threadgroup half sp[AQ * AKP];
+    threadgroup float sr[AQ];
+    const uint s = tgp.x, g = tgp.y;
+    const uint nq = a.W, nrows = 3u * nq;
+    const uint t0 = s * nq;
+    const uint pfirst = META[a.seq_p0_off + s];
+    const uint plast = pfirst + nq - 1u;
+    const uint window = a.is_swa ? (uint) EXT : 0u;
+    const ulong sg_base = ((ulong) s * NKV + g) * nrows;
+    auto tq = tensor((device half *) (A + a.qp_off) + sg_base * HD, dextents<int32_t, 2>(HD, (int) nrows), array<int, 2>({1, HD}));
+    auto tr = tensor(A + a.rp_off + sg_base * NREL, dextents<int32_t, 2>(NREL, (int) nrows), array<int, 2>({1, NREL}));
+    auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(AKP, AQ));
+    auto tg = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(G, dextents<int32_t, 2>(AGP, AQ));
+    auto tp = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp, dextents<int32_t, 2>(AKP, AQ));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(AQ, AKP, HD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_qk;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(AQ, AGP, NREL, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_g;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(AQ, HD, AKP, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+                              execution_simdgroups<8>> mm_pv;
+    device const uint * pt = META + a.pt_off + (ulong) s * a.pt_stride;
+    auto tv0 = tensor(KV, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
+    for (short i = 0; i < 16; ++i) co[i] = 0.0f;
+    ushort cd[4], cr[4];
+    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    float M[4], S[4];
+    for (short jj = 0; jj < 4; jj++) {
+        const uint r = jj * 8 + sg;
+        if (r < nrows) {
+            const uint j = r / 3u;
+            const uint h = g * 3u + (r - j * 3u);
+            M[jj] = A[a.sink_off + (ulong) (t0 + j) * NH + h];
+        } else {
+            M[jj] = 0.0f;
+        }
+        S[jj] = 2980.9579870417283f;
+    }
+    device const float * relb = (device const float *) (PB + a.relbias_w);
+    uint kstart = (window > 0 && pfirst + 1u > window) ? (pfirst + 1u - window) : 0u;
+    kstart = kstart / AKP * AKP;
+    for (uint kc = kstart; kc <= plast; kc += AKP) {
+        const uint bidx = a.is_swa ? ((kc / KV_BLK) % a.pt_mod) : (kc / KV_BLK);
+        const uint pid = pt[bidx];
+        device kv_t * kblk = KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0);
+        device kv_t * vblk = KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1);
+        auto tk = tensor(kblk, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
+        { auto cs = mm_qk.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>(); mm_qk.run(tq, tk, cs); cs.store(ts); }
+        const int D0 = int(pfirst) - int(kc);
+        const int dlo = max(D0 - (AKP - 1), 0);
+        const bool bias = (dlo < EXT);
+        if (bias) {
+            auto tb = tensor((device float *) relb + dlo * NREL, dextents<int32_t, 2>(NREL, AGP), array<int, 2>({1, NREL}));
+            auto cg = mm_g.template get_destination_cooperative_tensor<decltype(tr), decltype(tb), float>(); mm_g.run(tr, tb, cg); cg.store(tg);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef KV8
+        const float ks0 = kv_vscale(kblk + (ulong) lane * HD);
+        const float vs0 = kv_vscale(vblk + (ulong) lane * HD);
+#endif
+        for (short jj = 0; jj < 4; jj++) {
+            const uint r = jj * 8 + sg;
+#ifdef KV8
+            float s0 = ss[r * AKP + lane] * ks0;
+#else
+            float s0 = ss[r * AKP + lane];
+#endif
+            const uint j = r / 3u;
+            const int d0 = D0 + int(j) - int(lane);
+            if (bias && d0 >= 0 && d0 < EXT) s0 += G[r * AGP + clamp(d0 - dlo, 0, AGP - 1)];
+            if (!(r < nrows && d0 >= 0 && (window == 0 || d0 < (int) window))) s0 = -INFINITY;
+            const float m = simd_max(max(M[jj], s0));
+            const float ms = exp(M[jj] - m);
+            M[jj] = m;
+            const half p0 = half(exp(s0 - m + 8.0f));
+#ifdef KV8
+            sp[r * AKP + lane] = half(float(p0) * vs0);
+#else
+            sp[r * AKP + lane] = p0;
+#endif
+            S[jj] = S[jj] * ms + simd_sum(float(p0));
+            if (lane == 0) sr[r] = ms;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
+            co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
+            co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
+            co[8] *= r2; co[9] *= r2; co[10] *= r2; co[11] *= r2;
+            co[12] *= r3; co[13] *= r3; co[14] *= r3; co[15] *= r3;
+        }
+        auto tv = tensor(vblk, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
+        mm_pv.run(tp, tv, co);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half * out = (device half *) (A + a.out_off);
+    for (short q = 0; q < 4; ++q) {
+        const uint row = cr[q];
+        if (row < nrows) {
+            const uint j = row / 3u;
+            const uint h = g * 3u + (row - j * 3u);
+            const ulong o = (ulong) (t0 + j) * (NH * HD) + h * HD + cd[q];
+            const float4 gt = float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o));
+            const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
+            *(device half4 *) (out + o) = half4(v);
+        }
+    }
+}
+
+// Fused Post-Conv + Speculative CS Stash (eliminates 96 separate k_spec_cs_stash dispatches + 96 barriers!)
+struct SpecPostConvArgs {
+    uint y_off, ldy, res_off, out_off, layer_slot, branch, max_batch, convw_t_off;
+    uint has_res, seq_start_off, seq_p0_off, tok_seq_off, seq_cs_off, T, scratch_max_b, scratch_max_w;
+    uint ch_base, pad0, pad1, pad2;
+};
+kernel void k_spec_postconv_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device float * CS [[buffer(4)]],
+                              constant SpecPostConvArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
+                              device float * STASH [[buffer(8)]],
+                              uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint t = tgp.y, c = tgp.x * 256 + tid;
+    const uint s = META[a.tok_seq_off + t];
+    const int lpos = int(t - META[a.seq_start_off + s]);
+    const uint p0 = META[a.seq_p0_off + s];
+    const uint tap0 = p0 % 3u;
+    const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
+    const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+    device const float * hb = CS + cs_branch_base(a.layer_slot, a.branch, a.max_batch) + (ulong) META[a.seq_cs_off + s] * (3ul * E);
+    device const float * w = (device const float *) (PB + a.convw_t_off);
+    const uint taps[3] = { tap0, tap1, tap2 };
+    float x[4];
+    for (int j = 0; j < 4; j++) {
+        const int lt = lpos - 3 + j;
+        x[j] = lt >= 0 ? A[a.y_off + (ulong) (int(t) - 3 + j) * a.ldy + c] : hb[(ulong) taps[3 + lt] * E + c];
+    }
+    const ulong dst_st = ((((ulong) a.layer_slot * a.scratch_max_b + s) * a.scratch_max_w + (uint) lpos) * (ulong) CS_NCH) + (ulong) a.ch_base + c;
+    STASH[dst_st] = x[3];
+    const float o = (x[3] + w[0 * E + c] * x[0] + w[1 * E + c] * x[1] + w[2 * E + c] * x[2] + w[3 * E + c] * x[3]) * 0.4472135954999579f;
+    A[a.out_off + (ulong) t * E + c] = (a.has_res ? A[a.res_off + (ulong) t * E + c] : 0.0f) + o;
 }

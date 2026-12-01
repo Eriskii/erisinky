@@ -31,6 +31,24 @@ inline void deq16_q4k(device const uchar * row, uint k0, thread half * out) {
 
 inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * out) {
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
+    if (wtype == 2) {           // Q4_0: (nibble - 8) * d; qs is 2-byte aligned (18 B / 32 weights)
+        device const uchar * bp = row + (k0 / 32) * 18u;
+        const half d = *(device const half *) bp;
+        const bool hi = (k0 % 32) != 0;
+        const ushort4 qa = ushort4(((device const packed_ushort4 *) (bp + 2))[0]);
+        const ushort4 qb = ushort4(((device const packed_ushort4 *) (bp + 2))[1]);
+        const uint4 v = uint4(uint(qa.x) | (uint(qa.y) << 16), uint(qa.z) | (uint(qa.w) << 16),
+                              uint(qb.x) | (uint(qb.y) << 16), uint(qb.z) | (uint(qb.w) << 16));
+        const uint sh = hi ? 4 : 0;
+        thread half4 * o = (thread half4 *) out;
+        for (int i = 0; i < 4; i++) {
+            const uint u = (v[i] >> sh) & 0x0F0F0F0Fu;
+            const uint lo = (u & 0xFFu) | ((u & 0xFF00u) << 8);
+            const uint hiw = ((u >> 16) & 0xFFu) | ((u >> 8) & 0xFF0000u);
+            o[i] = (half4(as_type<half2>(lo | 0x64006400u), as_type<half2>(hiw | 0x64006400u)) - half4(1032.0h)) * d;
+        }
+        return;
+    }
     if (wtype == 8) {           // Q8_0: int8 * d. |q| <= 127 is exact in half, so the half product is the correctly rounded w
         device const block_q8_0 * b = (device const block_q8_0 *) row + k0 / 32;
         const half d = b->d;
@@ -266,9 +284,46 @@ kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[b
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
+    if (a.pad0 == 0u) {
+        if (lane < TOPK) {
+            A[a.sel_off + t * 16 + lane] = (float) myid;
+            A[a.sel_off + t * 16 + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        }
+        return;
+    }
+    // Optional batch-invariant MoE pruning (pad0) & decoupled geometric renorm (pad1), matching k_router_topk_route_verify!
+    const uint moe_topk = a.pad0 & 0xFFu;
+    const uint moe_pin_k = (a.pad0 >> 16) & 0xFFu;
+    const uint moe_mass_pct = (a.pad0 >> 24) & 0xFFu;
+    const uint k_cap = (moe_topk > 0u) ? min(moe_topk, (uint) TOPK) : (uint) TOPK;
+    const uint renorm_k2 = a.pad1 & 0xFFu;
+    const uint renorm_damp_pct = (a.pad1 >> 8) & 0xFFu;
+    const float renorm_alpha = min(float(renorm_damp_pct) * 0.01f, 1.0f);
+    const int k_ref_end = (renorm_damp_pct > 0u && renorm_k2 > (uint) TOPK) ? (int) min(renorm_k2, 16u) : TOPK;
+    float wsum_ref = wsum;
+    for (int k = TOPK; k < k_ref_end; k++) {
+        float bv = sel[0]; int bi = 0;
+        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        const float mv = simd_max(bv);
+        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
+        const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
+        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+        wsum_ref += pw;
+    }
+    bool kept = (lane < k_cap);
+    if (moe_mass_pct > 0u) {
+        const uint min_k = (moe_pin_k > 0u) ? min(moe_pin_k, k_cap) : min(4u, k_cap);
+        const float cum = simd_prefix_inclusive_sum(lane < k_cap ? myw : 0.0f);
+        const float thr = (float(moe_mass_pct) * 0.01f) * wsum;
+        kept = (lane < k_cap) && (lane < min_k || (cum - myw) < thr);
+    }
+    const float wsum_eff = simd_sum(kept ? myw : 0.0f);
+    const float wsum_denom = (renorm_damp_pct > 0u && wsum_eff > 1e-20f)
+        ? (pow(wsum_eff, 1.0f - renorm_alpha) * pow(max(wsum_ref, wsum_eff), renorm_alpha))
+        : wsum_eff;
     if (lane < TOPK) {
-        A[a.sel_off + t * 16 + lane] = (float) myid;
-        A[a.sel_off + t * 16 + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        A[a.sel_off + t * 16 + lane] = kept ? (float) myid : 255.0f;
+        A[a.sel_off + t * 16 + TOPK + lane] = kept ? (myw / (wsum_denom + 1e-20f) * a.wscale) : 0.0f;
     }
 }
 
@@ -379,7 +434,10 @@ kernel void k_moe_comb_h(device float * A [[buffer(2)]], constant MoeCombArgs & 
     device const uint * inv = (device const uint *) (A + a.inv_off) + t * TOPK;
     device const half * yd = (device const half *) (A + a.yd_off);
     float4 y = 0;
-    for (int k = 0; k < TOPK; k++) y += float4(*(device const half4 *) (yd + (ulong) inv[k] * E + c));
+    for (int k = 0; k < TOPK; k++) {
+        const uint slot = inv[k];
+        if (slot != 0xFFFFFFFFu) y += float4(*(device const half4 *) (yd + (ulong) slot * E + c));
+    }
     *(device float4 *) (A + a.out_off + t * E + c) = y;
 }
 
@@ -1113,6 +1171,7 @@ kernel void k_tohalf(device float * A [[buffer(2)]], constant ToHalfArgs & a [[b
     const uint r = tgp.y, c = (tgp.x * 256 + tid) * 4;
     if (c >= a.K) return;
     const uint sr = (a.gather & 1) ? ((device const uint *) (A + a.perm_off))[r] : r;
+    if (sr == 0xFFFFFFFFu) return;
     device half4 * dst = (device half4 *) ((device half *) (A + a.dst_off) + (ulong) r * a.dst_stride + c);
     if (a.gather & 2) *dst = *(device const half4 *) ((device const half *) (A + a.src_off) + (ulong) sr * a.src_stride + c);   // half source
     else *dst = half4(*(device const float4 *) (A + a.src_off + (ulong) sr * a.src_stride + c));

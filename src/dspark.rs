@@ -72,6 +72,27 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_topk_merge",
     "k_ds_topk_merge_sample",
     "k_ds_topk_merge_sample_tree",
+    "k_ds_mix_rmsnorm_batch",
+    "k_ds_ctx_kv_store_batch",
+    "k_ds_broadcast_kv",
+    "k_ds_embed_block_batch",
+    "k_ds_lin_q4_sg8",
+    "k_ds_lin_q4_sg4",
+    "k_ds_gate_up_silu_q4_sg8",
+    "k_ds_gate_up_silu_q4_sg4",
+    "k_ds_qk_norm_rope_batch",
+    "k_ds_attn_batch",
+    "k_ds_attn_combine_batch",
+    "k_ds_gather_slices",
+    "k_ds_markov_context_batch",
+    "k_ds_markov_ctx_sg8",
+    "k_ds_markov_ctx_sg4",
+    "k_ds_markov_gate_step_batch",
+    "k_ds_markov_argmax_q8_sg4",
+    "k_ds_argmax_batch",
+    "k_ds_markov_slice_q8_sg4",
+    "k_ds_topk_merge_batch",
+    "k_ds_sample_topk_batch",
 ];
 
 // ----------------------------------------------------------------------------- Minimal Zero-Dep SafeTensors Reader
@@ -2616,6 +2637,957 @@ pub fn sample_full_logits(logits: &[f32], softcap: f32, temp: f32, top_p: f32, t
     for (j, &(id, v)) in top.iter().enumerate() { tk.ids[j] = id; tk.vals[j] = v; }
     let probs = filtered_target_dist(&tk, temp, top_p, eff_k, softcap);
     sample_dist(&probs, rng)
+}
+
+// =============================================================================
+// High-Throughput M5 Neural-Accelerator Batched DSpark (`B = 1..64 x K = 1..5`)
+// =============================================================================
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsMixBatchArgs { a0: f32, a1: f32, a2: f32, a3: f32, tap_stride: u32, n_rows: u32, out_off: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsCtxStoreBatchArgs { n_rows: u32, cap: u32, k_in_off: u32, v_in_off: u32, stream_off: u32, pos_off: u32, pad0: u32, pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsBcastKvArgs { p_len: u32, cap: u32, b: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsEmbedBatchArgs { emb_lo: u32, emb_hi: u32, emb_row_bytes: u32, tok_norm_off: u32, b: u32, block_size: u32, pad0: u32, pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsRopeBatchArgs { block_size: u32, n_heads: u32, b: u32, in_off: u32, p0_off: u32, pad0: u32, pad1: u32, pad2: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsAttnBatchArgs {
+    b: u32, cap: u32, nsplit: u32, block_size: u32,
+    q_off: u32, k_off: u32, v_off: u32, out_off: u32,
+    p0_off: u32, w0_off: u32, slot_map_off: u32, pad1: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsGatherSlicesArgs { b: u32, n_spec: u32, src_off: u32, dst_off: u32, slot_map_off: u32, frnn_src_off: u32, frnn_dst_off: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsMarkovCtxSgArgs { t: u32, n_spec: u32, x_off: u32, col_off: u32, add_frnn: u32, pad0: u32, pad1: u32, pad2: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsMarkovGateBatchArgs { b: u32, n_spec: u32, step: u32, reset_state: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsMarkovSgArgs { b: u32, n_vocab: u32, n_spec: u32, step: u32, nvch: u32, vstart: u32, vcount: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsArgmaxBatchArgs { b: u32, nvch: u32, n_spec: u32, step: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsTopkMergeBatchArgs { b: u32, n_spec: u32, step: u32, vstart: u32, vcount: u32, top_k: u32, first_slice: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DsSampleBatchArgs { b: u32, n_spec: u32, step: u32, top_k: u32, temp: f32, top_p: f32, softcap: f32, slot_map_off: u32 }
+
+const DS_BATCH_VSLICE: usize = 16384;
+const DS_BATCH_VCHUNK: usize = 1024;
+const DS_BATCH_MAX_SPLIT: usize = 4;
+
+pub struct BatchDSpark {
+    pub max_b: usize,
+    pub max_spec: usize,
+    pub caps: [usize; DS_LAYERS],
+    kv_pool: [Buf; DS_LAYERS],
+    act_h: Buf,
+    res_f: Buf,
+    attn_part: Buf,
+    base_logits: Buf,
+    ctx_frnn: Buf,
+    ctx_rnn: Buf,
+    m_state: Buf,
+    m_latent_h: Buf,
+    part_am: Buf,
+    slice_buf: Buf,
+    topk_buf: Buf,
+    draft_out: Buf,
+    prev_tok: Buf,
+    anchors: Buf,
+    rng_buf: Buf,
+    meta_u32: Buf,
+    draft_meta_u32: Buf,
+    off_xnorm: usize,
+    off_q: usize,
+    off_k: usize,
+    off_v: usize,
+    off_aout: usize,
+    off_oout: usize,
+    off_silu: usize,
+    off_mlp: usize,
+    off_sl_h: usize,
+    off_frnn: usize,
+    off_frnn_act: usize,
+    off_ctx_mix: usize,
+    off_ctx_k: usize,
+    off_ctx_v: usize,
+    ctx_chunk_cap: usize,
+    first_pos: Vec<usize>,
+    ingested_pos: Vec<usize>,
+    pub total_vram_bytes: usize,
+}
+
+impl BatchDSpark {
+    pub fn new(eng: &Engine, max_b: usize, max_spec: usize, max_ctx: usize) -> Self {
+        let max_b = max_b.max(1);
+        let max_spec = max_spec.clamp(1, DS_MAX_SPEC);
+        let global_cap = max_ctx.clamp(256, 2048);
+        let caps = [DS_LOCAL_WIN.min(max_ctx.max(256)), global_cap, DS_LOCAL_WIN.min(max_ctx.max(256))];
+        let mut total_vram = 0usize;
+        let kv_pool = std::array::from_fn(|li| {
+            let b = eng.gpu.buffer(max_b * 2 * NKV * caps[li] * HD * 2);
+            total_vram += b.length();
+            b
+        });
+
+        let t_blk = max_b * DS_BLOCK;
+        let t_sl = max_b * max_spec;
+        let ctx_chunk_cap = (max_b * (max_spec + 1)).max(256);
+        let mut h_off = 0usize;
+        let mut take_h = |n: usize| -> usize { let r = h_off; h_off += n.div_ceil(128) * 128; r };
+        let off_xnorm = take_h(t_blk * E);
+        let off_q = take_h(t_blk * NH * HD);
+        let off_k = take_h(t_blk * NKV * HD);
+        let off_v = take_h(t_blk * NKV * HD);
+        let off_aout = take_h(t_blk * NH * HD);
+        let off_oout = take_h(t_blk * E);
+        let off_silu = take_h(t_blk * DS_FF);
+        let off_mlp = take_h(t_blk * E);
+        let off_sl_h = take_h(t_sl * E);
+        let off_frnn = take_h(max_b * E);
+        let off_frnn_act = take_h(max_b * E);
+        let off_ctx_mix = take_h(ctx_chunk_cap * E);
+        let off_ctx_k = take_h(ctx_chunk_cap * NKV * HD);
+        let off_ctx_v = take_h(ctx_chunk_cap * NKV * HD);
+        let act_h = eng.gpu.buffer(h_off * 2);
+
+        let res_f = eng.gpu.buffer(t_blk * E * 4);
+        let attn_part = eng.gpu.buffer(t_blk * NH * DS_BATCH_MAX_SPLIT * (HD + 2) * 4);
+        let base_logits = eng.gpu.buffer(t_sl * eng.n_vocab * 2);
+        let ctx_frnn = eng.gpu.buffer(max_b * 3 * DS_RANK * 4);
+        let ctx_rnn = eng.gpu.buffer(t_sl * 3 * DS_RANK * 4);
+        let m_state = eng.gpu.buffer(max_b * DS_RANK * 4);
+        let m_latent_h = eng.gpu.buffer(max_b * DS_RANK * 2);
+        let nvch = eng.n_vocab.div_ceil(DS_BATCH_VCHUNK);
+        let part_am = eng.gpu.buffer(max_b * nvch * 2 * 4);
+        let slice_buf = eng.gpu.buffer(max_b * DS_BATCH_VSLICE * 4);
+        let topk_buf = eng.gpu.buffer(t_sl * 128 * 4);
+        let draft_out = eng.gpu.buffer(t_sl.max(16) * 4);
+        let prev_tok = eng.gpu.buffer(max_b.max(16) * 4);
+        let anchors = eng.gpu.buffer(max_b.max(16) * 4);
+        let rng_buf = eng.gpu.buffer(max_b.max(16) * 8);
+        let meta_u32 = eng.gpu.buffer((ctx_chunk_cap * 3 + max_b * 4 + 256) * 4);
+        let draft_meta_u32 = eng.gpu.buffer((max_b.div_ceil(16) * 80 + 256) * 4);
+        for b in [
+            &act_h, &res_f, &attn_part, &base_logits, &ctx_frnn, &ctx_rnn, &m_state, &m_latent_h,
+            &part_am, &slice_buf, &topk_buf, &draft_out, &prev_tok, &anchors, &rng_buf, &meta_u32, &draft_meta_u32,
+        ] {
+            total_vram += b.length();
+        }
+        Self {
+            max_b, max_spec, caps, kv_pool, act_h, res_f, attn_part, base_logits, ctx_frnn, ctx_rnn,
+            m_state, m_latent_h, part_am, slice_buf, topk_buf, draft_out, prev_tok, anchors, rng_buf, meta_u32, draft_meta_u32,
+            off_xnorm, off_q, off_k, off_v, off_aout, off_oout, off_silu, off_mlp, off_sl_h, off_frnn, off_frnn_act,
+            off_ctx_mix, off_ctx_k, off_ctx_v, ctx_chunk_cap,
+            first_pos: vec![usize::MAX; max_b],
+            ingested_pos: vec![0; max_b],
+            total_vram_bytes: total_vram,
+        }
+    }
+
+    pub fn init_rng(&self, seed: u64, b_len: usize) {
+        let p = self.rng_buf.contents().as_ptr() as *mut u64;
+        for i in 0..b_len {
+            let s = seed.wrapping_add((i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)) ^ 0x9E37_79B9_7F4A_7C15;
+            unsafe { *p.add(i) = s; }
+        }
+    }
+
+    fn enc_lin_q4_sg(
+        ds: &DSpark, e: &Enc, w: &DsLinear, x_buf: &Buf, x_off: usize, ldx: usize,
+        out_buf: &Buf, out_off: usize, ldo: usize, t: usize,
+    ) {
+        let DsLinear::Q4 { qs, sc, n, k } = w else { panic!("BatchDSpark requires Q4_32 DSpark weights (use_q8=true)"); };
+        let la = DsLinArgs {
+            n: *n as u32, k: *k as u32, t: t as u32,
+            x_off: x_off as u32, out_off: out_off as u32,
+            ldx: ldx as u32, ldo: ldo as u32, out_f32: 0,
+        };
+        if t > 64 {
+            e.pso(&ds.psos["k_ds_lin_q4_sg8"]);
+            e.buf(qs, 0, 0); e.buf(sc, 0, 1); e.buf(x_buf, 0, 2); e.buf(out_buf, 0, 3);
+            e.bytes(&la, 5);
+            e.dispatch((t.div_ceil(128), n.div_ceil(64), 1), 256);
+        } else {
+            e.pso(&ds.psos["k_ds_lin_q4_sg4"]);
+            e.buf(qs, 0, 0); e.buf(sc, 0, 1); e.buf(x_buf, 0, 2); e.buf(out_buf, 0, 3);
+            e.bytes(&la, 5);
+            e.dispatch((1, n.div_ceil(64), 1), 128);
+        }
+    }
+
+    /// Encode single-chunk ingestion (`rows.len() <= ctx_chunk_cap`) into an existing encoder (0 sync!).
+    pub fn encode_ingest_chunk(
+        &mut self,
+        e: &Enc,
+        ds: &DSpark,
+        taps: &Buf,
+        tap_stride: usize,
+        rows: &[(usize, usize, usize)],
+        frnn_rows: &[(usize, usize)],
+    ) {
+        if rows.is_empty() { return; }
+        let ch = rows.len();
+        assert!(ch <= self.ctx_chunk_cap);
+        for &(_, sb, pos) in rows {
+            if self.first_pos[sb] == usize::MAX || pos < self.first_pos[sb] { self.first_pos[sb] = pos; }
+            if pos + 1 > self.ingested_pos[sb] { self.ingested_pos[sb] = pos + 1; }
+        }
+        let o_row = 0usize;
+        let o_stream = ch.div_ceil(16) * 16;
+        let o_pos = o_stream + ch.div_ceil(16) * 16;
+        let o_frnn_row = o_pos + ch.div_ceil(16) * 16;
+        let mp = self.meta_u32.contents().as_ptr() as *mut u32;
+        unsafe {
+            for (i, &(tr, sb, pos)) in rows.iter().enumerate() {
+                *mp.add(o_row + i) = tr as u32;
+                *mp.add(o_stream + i) = sb as u32;
+                *mp.add(o_pos + i) = pos as u32;
+            }
+            if !frnn_rows.is_empty() {
+                let b_cnt = frnn_rows.iter().map(|&(_, sb)| sb + 1).max().unwrap_or(0);
+                for i in 0..b_cnt { *mp.add(o_frnn_row + i) = 0; }
+                for &(tr, sb) in frnn_rows {
+                    *mp.add(o_frnn_row + sb) = tr as u32;
+                }
+            }
+        }
+        for (li, layer) in ds.layers.iter().enumerate() {
+            let fa = ds.fuse_alpha[li];
+            let ma = DsMixBatchArgs {
+                a0: fa[0], a1: fa[1], a2: fa[2], a3: fa[3],
+                tap_stride: tap_stride as u32, n_rows: ch as u32, out_off: self.off_ctx_mix as u32, pad0: 0,
+            };
+            e.pso(&ds.psos["k_ds_mix_rmsnorm_batch"]);
+            e.buf(taps, 0, 0);
+            e.buf(&layer.dflare_norm, 0, 1);
+            e.buf(&self.act_h, 0, 2);
+            e.buf(&self.meta_u32, o_row * 4, 3);
+            e.bytes(&ma, 5);
+            e.dispatch((ch, 1, 1), 256);
+            e.barrier();
+
+            Self::enc_lin_q4_sg(ds, e, &layer.k_proj_ctx, &self.act_h, self.off_ctx_mix, E, &self.act_h, self.off_ctx_k, NKV * HD, ch);
+            Self::enc_lin_q4_sg(ds, e, &layer.v_proj_ctx, &self.act_h, self.off_ctx_mix, E, &self.act_h, self.off_ctx_v, NKV * HD, ch);
+            e.barrier();
+
+            let sa = DsCtxStoreBatchArgs {
+                n_rows: ch as u32, cap: self.caps[li] as u32,
+                k_in_off: self.off_ctx_k as u32, v_in_off: self.off_ctx_v as u32,
+                stream_off: o_stream as u32, pos_off: o_pos as u32, pad0: 0, pad1: 0,
+            };
+            e.pso(&ds.psos["k_ds_ctx_kv_store_batch"]);
+            e.buf(&self.act_h, 0, 0);
+            e.buf(&layer.k_norm_ctx, 0, 1);
+            e.buf(&self.kv_pool[li], 0, 2);
+            e.buf(&self.meta_u32, 0, 3);
+            e.bytes(&sa, 5);
+            e.dispatch((ch, NKV, 1), 64);
+            e.barrier();
+        }
+        if !frnn_rows.is_empty() {
+            let b_cnt = frnn_rows.iter().map(|&(_, sb)| sb + 1).max().unwrap_or(0);
+            let fa = ds.fuse_alpha[3];
+            let ma = DsMixBatchArgs {
+                a0: fa[0], a1: fa[1], a2: fa[2], a3: fa[3],
+                tap_stride: tap_stride as u32, n_rows: b_cnt as u32, out_off: self.off_frnn as u32, pad0: 0,
+            };
+            e.pso(&ds.psos["k_ds_mix_rmsnorm_batch"]);
+            e.buf(taps, 0, 0);
+            e.buf(&ds.markov_dflare_norm, 0, 1);
+            e.buf(&self.act_h, 0, 2);
+            e.buf(&self.meta_u32, o_frnn_row * 4, 3);
+            e.bytes(&ma, 5);
+            e.dispatch((b_cnt, 1, 1), 256);
+            e.barrier();
+        }
+    }
+
+    /// Ingest arbitrary `(tap_row, stream_b, pos)` accepted tokens into `kv_pool[0..3]` AND optionally update `frnn[b]`.
+    pub fn ingest_rows(
+        &mut self,
+        eng: &Engine,
+        ds: &DSpark,
+        taps: &Buf,
+        tap_stride: usize,
+        rows: &[(usize, usize, usize)],
+        frnn_rows: &[(usize, usize)],
+    ) -> f64 {
+        let mut total_ms = 0.0f64;
+        let mut done = 0usize;
+        while done < rows.len() {
+            let ch = (rows.len() - done).min(self.ctx_chunk_cap);
+            let slice = &rows[done..done + ch];
+            let is_last = done + ch == rows.len();
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.encode_ingest_chunk(&e, ds, taps, tap_stride, slice, if is_last { frnn_rows } else { &[] });
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            total_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            done += ch;
+        }
+        total_ms
+    }
+
+    /// Replicate stream 0's ingested prefix KV + `frnn[0]` into streams `1..b_len` in 1 CB!
+    pub fn broadcast_prefix_kv(&mut self, eng: &Engine, ds: &DSpark, p_len: usize, b_len: usize) {
+        for b in 1..b_len {
+            self.first_pos[b] = self.first_pos[0];
+            self.ingested_pos[b] = self.ingested_pos[0];
+        }
+        if b_len <= 1 || p_len == 0 { return; }
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        for li in 0..DS_LAYERS {
+            let ba = DsBcastKvArgs { p_len: p_len as u32, cap: self.caps[li] as u32, b: b_len as u32, pad0: 0 };
+            e.pso(&ds.psos["k_ds_broadcast_kv"]);
+            e.buf(&self.kv_pool[li], 0, 0);
+            e.bytes(&ba, 5);
+            e.dispatch((p_len.min(self.caps[li]), NKV, b_len), 128);
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        // Copy frnn[0] -> frnn[1..b_len]
+        unsafe {
+            let base = (self.act_h.contents().as_ptr() as *mut u16).add(self.off_frnn);
+            for b in 1..b_len {
+                std::ptr::copy_nonoverlapping(base, base.add(b * E), E);
+            }
+        }
+    }
+
+    /// Encode `n_spec`-token M5 neural-accelerator draft for `active_ids` into an existing command encoder (0 sync!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_batch(
+        &mut self,
+        e: &Enc,
+        eng: &Engine,
+        ds: &DSpark,
+        active_ids: &[usize],
+        p0s: &[usize],
+        anchor_toks: &[u32],
+        n_spec: usize,
+        temp: f32,
+        top_p: f32,
+        top_k: usize,
+    ) {
+        let b_len = active_ids.len();
+        assert!(b_len >= 1 && b_len <= self.max_b && p0s.len() == b_len && anchor_toks.len() == b_len);
+        assert!(ds.use_q4 && ds.fold_q8 && ds.lm_q4.is_some(), "BatchDSpark requires default DSpark Q4 backbone + Q8 Markov head");
+        let n_spec = n_spec.clamp(1, self.max_spec);
+        let t_blk = b_len * DS_BLOCK;
+        let t_sl = b_len * n_spec;
+        let nv = eng.n_vocab;
+
+        // Upload anchors, initial prev_tok = anchors, p0s, per-layer w0s, and slot_map into draft_meta_u32
+        let stride = b_len.div_ceil(16) * 16;
+        let o_p0 = 0usize;
+        let o_w0_l = [stride, stride * 2, stride * 3];
+        let o_slot_map = stride * 4;
+        let mp = self.draft_meta_u32.contents().as_ptr() as *mut u32;
+        let ap = self.anchors.contents().as_ptr() as *mut u32;
+        let pp = self.prev_tok.contents().as_ptr() as *mut u32;
+        let mut max_ctx_l = [0usize; DS_LAYERS];
+        unsafe {
+            for (b, &orig_b) in active_ids.iter().enumerate() {
+                *ap.add(b) = anchor_toks[b];
+                *pp.add(b) = anchor_toks[b];
+                *mp.add(o_p0 + b) = p0s[b] as u32;
+                *mp.add(o_slot_map + b) = orig_b as u32;
+                for li in 0..DS_LAYERS {
+                    let p0 = p0s[b];
+                    let base_w0 = p0.saturating_sub(self.caps[li]);
+                    let w0 = if self.first_pos[orig_b] == usize::MAX { p0 } else { base_w0.max(self.first_pos[orig_b]).min(p0) };
+                    *mp.add(o_w0_l[li] + b) = w0 as u32;
+                    max_ctx_l[li] = max_ctx_l[li].max(p0 - w0);
+                }
+            }
+        }
+
+        // 1. Batched 8-token block embed for all active B streams
+        let eb = DsEmbedBatchArgs {
+            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32,
+            emb_row_bytes: eng.tok_embd.row_bytes, tok_norm_off: eng.tok_norm,
+            b: b_len as u32, block_size: DS_BLOCK as u32, pad0: 0, pad1: 0,
+        };
+        e.pso(&ds.psos["k_ds_embed_block_batch"]);
+        e.buf(&eng.w, 0, 0);
+        e.buf(&eng.pb, 0, 1);
+        e.buf(&ds.mask_embed, 0, 2);
+        e.buf(&ds.layers[0].input_layernorm, 0, 3);
+        e.buf(&self.res_f, 0, 4);
+        e.bytes(&eb, 5);
+        e.buf(&self.act_h, self.off_xnorm * 2, 6);
+        e.buf(&self.anchors, 0, 7);
+        e.dispatch((DS_BLOCK, b_len, 1), 256);
+        e.barrier();
+
+        // 2. 3 Dense DSpark Transformer Layers (ALL Q4_32 via M5 neural-accelerator matmul2d!)
+        for (li, layer) in ds.layers.iter().enumerate() {
+            Self::enc_lin_q4_sg(ds, e, &layer.q_proj, &self.act_h, self.off_xnorm, E, &self.act_h, self.off_q, NH * HD, t_blk);
+            Self::enc_lin_q4_sg(ds, e, &layer.k_proj, &self.act_h, self.off_xnorm, E, &self.act_h, self.off_k, NKV * HD, t_blk);
+            Self::enc_lin_q4_sg(ds, e, &layer.v_proj, &self.act_h, self.off_xnorm, E, &self.act_h, self.off_v, NKV * HD, t_blk);
+            e.barrier();
+
+            let rq = DsRopeBatchArgs { block_size: DS_BLOCK as u32, n_heads: NH as u32, b: b_len as u32, in_off: self.off_q as u32, p0_off: o_p0 as u32, pad0: 0, pad1: 0, pad2: 0 };
+            e.pso(&ds.psos["k_ds_qk_norm_rope_batch"]);
+            e.buf(&self.act_h, 0, 0);
+            e.buf(&layer.q_norm, 0, 1);
+            e.buf(&self.draft_meta_u32, 0, 2);
+            e.bytes(&rq, 5);
+            e.dispatch((DS_BLOCK, NH, b_len), 64);
+
+            let rk = DsRopeBatchArgs { block_size: DS_BLOCK as u32, n_heads: NKV as u32, b: b_len as u32, in_off: self.off_k as u32, p0_off: o_p0 as u32, pad0: 0, pad1: 0, pad2: 0 };
+            e.buf(&layer.k_norm, 0, 1);
+            e.bytes(&rk, 5);
+            e.dispatch((DS_BLOCK, NKV, b_len), 64);
+            e.barrier();
+
+            let nsplit = if b_len >= 8 && max_ctx_l[li] <= 512 { 1 } else { (max_ctx_l[li] + DS_BLOCK).div_ceil(512).clamp(1, DS_BATCH_MAX_SPLIT) };
+            let aa = DsAttnBatchArgs {
+                b: b_len as u32, cap: self.caps[li] as u32, nsplit: nsplit as u32, block_size: DS_BLOCK as u32,
+                q_off: self.off_q as u32, k_off: self.off_k as u32, v_off: self.off_v as u32, out_off: self.off_aout as u32,
+                p0_off: o_p0 as u32, w0_off: o_w0_l[li] as u32, slot_map_off: o_slot_map as u32, pad1: 0,
+            };
+            e.pso(&ds.psos["k_ds_attn_batch"]);
+            e.buf(&self.act_h, 0, 0);
+            e.buf(&self.kv_pool[li], 0, 1);
+            e.buf(&self.attn_part, 0, 2);
+            e.buf(&self.draft_meta_u32, 0, 3);
+            e.bytes(&aa, 5);
+            e.dispatch((nsplit, NH, b_len), 128);
+            e.barrier();
+            if nsplit > 1 {
+                e.pso(&ds.psos["k_ds_attn_combine_batch"]);
+                e.buf(&self.act_h, 0, 0);
+                e.buf(&self.attn_part, 0, 2);
+                e.bytes(&aa, 5);
+                e.dispatch((DS_BLOCK, NH, b_len), 128);
+                e.barrier();
+            }
+
+            Self::enc_lin_q4_sg(ds, e, &layer.o_proj, &self.act_h, self.off_aout, NH * HD, &self.act_h, self.off_oout, E, t_blk);
+            e.barrier();
+
+            let na = DsNormArgs { t: t_blk as u32, x_off: self.off_oout as u32, out_off: self.off_xnorm as u32, pad0: 0 };
+            e.pso(&ds.psos["k_ds_add_rmsnorm"]);
+            e.buf(&self.act_h, 0, 0); e.buf(&self.res_f, 0, 1); e.buf(&layer.post_attention_layernorm, 0, 2); e.buf(&self.act_h, 0, 3);
+            e.bytes(&na, 5);
+            e.dispatch((t_blk, 1, 1), 256);
+            e.barrier();
+
+            let (DsLinear::Q4 { qs: gqs, sc: gsc, n: gn, k: gk }, DsLinear::Q4 { qs: uqs, sc: usc, .. }) =
+                (&layer.gate_proj, &layer.up_proj) else { unreachable!() };
+            let ga = DsLinArgs {
+                n: *gn as u32, k: *gk as u32, t: t_blk as u32,
+                x_off: self.off_xnorm as u32, out_off: self.off_silu as u32,
+                ldx: E as u32, ldo: DS_FF as u32, out_f32: 0,
+            };
+            if t_blk > 64 {
+                e.pso(&ds.psos["k_ds_gate_up_silu_q4_sg8"]);
+                e.buf(gqs, 0, 0); e.buf(gsc, 0, 1); e.buf(uqs, 0, 2); e.buf(usc, 0, 3);
+                e.buf(&self.act_h, 0, 4); e.bytes(&ga, 5); e.buf(&self.act_h, 0, 6);
+                e.dispatch((t_blk.div_ceil(128), DS_FF / 32, 1), 256);
+            } else {
+                e.pso(&ds.psos["k_ds_gate_up_silu_q4_sg4"]);
+                e.buf(gqs, 0, 0); e.buf(gsc, 0, 1); e.buf(uqs, 0, 2); e.buf(usc, 0, 3);
+                e.buf(&self.act_h, 0, 4); e.bytes(&ga, 5); e.buf(&self.act_h, 0, 6);
+                e.dispatch((1, DS_FF / 32, 1), 128);
+            }
+            e.barrier();
+
+            Self::enc_lin_q4_sg(ds, e, &layer.down_proj, &self.act_h, self.off_silu, DS_FF, &self.act_h, self.off_mlp, E, t_blk);
+            e.barrier();
+
+            let next_norm = if li + 1 < DS_LAYERS { &ds.layers[li + 1].input_layernorm } else { &ds.final_norm };
+            let na2 = DsNormArgs { t: t_blk as u32, x_off: self.off_mlp as u32, out_off: self.off_xnorm as u32, pad0: 0 };
+            e.pso(&ds.psos["k_ds_add_rmsnorm"]);
+            e.buf(&self.act_h, 0, 0); e.buf(&self.res_f, 0, 1); e.buf(next_norm, 0, 2); e.buf(&self.act_h, 0, 3);
+            e.bytes(&na2, 5);
+            e.dispatch((t_blk, 1, 1), 256);
+            e.barrier();
+        }
+
+        // 3. Gather slices 1..=n_spec -> contiguous sl_h[B_act * n_spec, E] + compact frnn[orig_b] -> frnn_act[b]
+        let gs = DsGatherSlicesArgs {
+            b: b_len as u32, n_spec: n_spec as u32, src_off: self.off_xnorm as u32, dst_off: self.off_sl_h as u32,
+            slot_map_off: o_slot_map as u32, frnn_src_off: self.off_frnn as u32, frnn_dst_off: self.off_frnn_act as u32, pad0: 0,
+        };
+        e.pso(&ds.psos["k_ds_gather_slices"]);
+        e.buf(&self.act_h, 0, 0);
+        e.buf(&self.draft_meta_u32, 0, 1);
+        e.bytes(&gs, 5);
+        e.dispatch((E / 256, t_sl, 1), 256);
+        e.barrier();
+
+        // 4. Batched base_logits (lm_q4 Q4_32 tensor GEMM) + M5 tensor-core BF16 Markov context (~250x faster!)
+        let (ref lqs, ref lsc) = ds.lm_q4.as_ref().unwrap();
+        let lm_lin = DsLinArgs {
+            n: nv as u32, k: eng.output.k, t: t_sl as u32,
+            x_off: self.off_sl_h as u32, out_off: 0, ldx: E as u32, ldo: nv as u32, out_f32: 0,
+        };
+        if t_sl > 64 {
+            e.pso(&ds.psos["k_ds_lin_q4_sg8"]);
+            e.buf(lqs, 0, 0); e.buf(lsc, 0, 1); e.buf(&self.act_h, 0, 2); e.buf(&self.base_logits, 0, 3);
+            e.bytes(&lm_lin, 5);
+            e.dispatch((t_sl.div_ceil(128), nv.div_ceil(64), 1), 256);
+        } else {
+            e.pso(&ds.psos["k_ds_lin_q4_sg4"]);
+            e.buf(lqs, 0, 0); e.buf(lsc, 0, 1); e.buf(&self.act_h, 0, 2); e.buf(&self.base_logits, 0, 3);
+            e.bytes(&lm_lin, 5);
+            e.dispatch((1, nv.div_ceil(64), 1), 128);
+        }
+        // Pass 1: FRNN_CTX[B_act, 768] = frnn_act @ W_f^T + RNN_B
+        let mc1 = DsMarkovCtxSgArgs {
+            t: b_len as u32, n_spec: n_spec as u32, x_off: self.off_frnn_act as u32,
+            col_off: (2 * DS_RANK + E) as u32, add_frnn: 0, pad0: 0, pad1: 0, pad2: 0,
+        };
+        if b_len > 64 {
+            e.pso(&ds.psos["k_ds_markov_ctx_sg8"]);
+            e.buf(&ds.rnn_proj_w, 0, 0); e.buf(&ds.rnn_proj_b, 0, 1); e.buf(&self.act_h, 0, 2);
+            e.buf(&self.ctx_frnn, 0, 3); e.buf(&self.ctx_frnn, 0, 4); e.bytes(&mc1, 5);
+            e.dispatch((b_len.div_ceil(128), (3 * DS_RANK) / 64, 1), 256);
+        } else {
+            e.pso(&ds.psos["k_ds_markov_ctx_sg4"]);
+            e.buf(&ds.rnn_proj_w, 0, 0); e.buf(&ds.rnn_proj_b, 0, 1); e.buf(&self.act_h, 0, 2);
+            e.buf(&self.ctx_frnn, 0, 3); e.buf(&self.ctx_frnn, 0, 4); e.bytes(&mc1, 5);
+            e.dispatch((1, (3 * DS_RANK) / 64, 1), 128);
+        }
+        e.barrier();
+        // Pass 2: CTX_RNN[T_sl, 768] = sl_h @ W_h^T + FRNN_CTX[t / n_spec]
+        let mc2 = DsMarkovCtxSgArgs {
+            t: t_sl as u32, n_spec: n_spec as u32, x_off: self.off_sl_h as u32,
+            col_off: (2 * DS_RANK) as u32, add_frnn: 1, pad0: 0, pad1: 0, pad2: 0,
+        };
+        if t_sl > 64 {
+            e.pso(&ds.psos["k_ds_markov_ctx_sg8"]);
+            e.buf(&ds.rnn_proj_w, 0, 0); e.buf(&ds.rnn_proj_b, 0, 1); e.buf(&self.act_h, 0, 2);
+            e.buf(&self.ctx_frnn, 0, 3); e.buf(&self.ctx_rnn, 0, 4); e.bytes(&mc2, 5);
+            e.dispatch((t_sl.div_ceil(128), (3 * DS_RANK) / 64, 1), 256);
+        } else {
+            e.pso(&ds.psos["k_ds_markov_ctx_sg4"]);
+            e.buf(&ds.rnn_proj_w, 0, 0); e.buf(&ds.rnn_proj_b, 0, 1); e.buf(&self.act_h, 0, 2);
+            e.buf(&self.ctx_frnn, 0, 3); e.buf(&self.ctx_rnn, 0, 4); e.bytes(&mc2, 5);
+            e.dispatch((1, (3 * DS_RANK) / 64, 1), 128);
+        }
+        e.barrier();
+
+        // 5. Sequential Markov head rollout for step = 0..n_spec across ALL active B streams (100% GPU-resident!)
+        let greedy = temp <= 0.0;
+        let nvch = nv.div_ceil(DS_BATCH_VCHUNK);
+        let eff_top_k = top_k.clamp(1, 64);
+        let eff_top_p = if ds.draft_top_p > 0.0 { ds.draft_top_p } else { top_p };
+        for step in 0..n_spec {
+            let ga = DsMarkovGateBatchArgs { b: b_len as u32, n_spec: n_spec as u32, step: step as u32, reset_state: u32::from(step == 0) };
+            e.pso(&ds.psos["k_ds_markov_gate_step_batch"]);
+            e.buf(&ds.rnn_step_w, 0, 0); e.buf(&ds.markov_w1, 0, 1); e.buf(&self.ctx_rnn, 0, 2);
+            e.buf(&self.m_state, 0, 3); e.buf(&self.m_latent_h, 0, 4); e.bytes(&ga, 5); e.buf(&self.prev_tok, 0, 6);
+            e.dispatch((b_len, 1, 1), 256);
+            e.barrier();
+
+            if greedy {
+                let ma = DsMarkovSgArgs { b: b_len as u32, n_vocab: nv as u32, n_spec: n_spec as u32, step: step as u32, nvch: nvch as u32, vstart: 0, vcount: 0, pad0: 0 };
+                e.pso(&ds.psos["k_ds_markov_argmax_q8_sg4"]);
+                e.buf(&ds.fold_qs, 0, 0); e.buf(&ds.fold_sc, 0, 1); e.buf(&ds.fold_bias, 0, 2);
+                e.buf(&self.base_logits, 0, 3); e.buf(&self.m_latent_h, 0, 4); e.bytes(&ma, 5); e.buf(&self.part_am, 0, 6);
+                e.dispatch((b_len.div_ceil(64), nvch, 1), 128);
+                e.barrier();
+
+                let aa = DsArgmaxBatchArgs { b: b_len as u32, nvch: nvch as u32, n_spec: n_spec as u32, step: step as u32 };
+                e.pso(&ds.psos["k_ds_argmax_batch"]);
+                e.buf(&self.part_am, 0, 0); e.buf(&self.draft_out, 0, 1); e.buf(&self.prev_tok, 0, 2);
+                e.bytes(&aa, 5);
+                e.dispatch((b_len, 1, 1), 128);
+                e.barrier();
+            } else {
+                let mut vstart = 0usize;
+                let mut first = true;
+                while vstart < nv {
+                    let vcount = (nv - vstart).min(DS_BATCH_VSLICE);
+                    let ma = DsMarkovSgArgs {
+                        b: b_len as u32, n_vocab: nv as u32, n_spec: n_spec as u32, step: step as u32,
+                        nvch: 0, vstart: vstart as u32, vcount: vcount as u32, pad0: 0,
+                    };
+                    e.pso(&ds.psos["k_ds_markov_slice_q8_sg4"]);
+                    e.buf(&ds.fold_qs, 0, 0); e.buf(&ds.fold_sc, 0, 1); e.buf(&ds.fold_bias, 0, 2);
+                    e.buf(&self.base_logits, 0, 3); e.buf(&self.m_latent_h, 0, 4); e.bytes(&ma, 5); e.buf(&self.slice_buf, 0, 6);
+                    e.dispatch((b_len.div_ceil(64), vcount.div_ceil(64), 1), 128);
+                    e.barrier();
+
+                    let tm = DsTopkMergeBatchArgs {
+                        b: b_len as u32, n_spec: n_spec as u32, step: step as u32,
+                        vstart: vstart as u32, vcount: vcount as u32, top_k: eff_top_k as u32,
+                        first_slice: u32::from(first), pad0: 0,
+                    };
+                    e.pso(&ds.psos["k_ds_topk_merge_batch"]);
+                    e.buf(&self.slice_buf, 0, 0); e.buf(&self.topk_buf, 0, 1); e.bytes(&tm, 5);
+                    e.dispatch((b_len, 1, 1), 256);
+                    e.barrier();
+                    vstart += vcount;
+                    first = false;
+                }
+                let step_t = (temp * ds.draft_temp_scale * ds.step_temp[step]).max(1e-4);
+                let sa = DsSampleBatchArgs {
+                    b: b_len as u32, n_spec: n_spec as u32, step: step as u32, top_k: eff_top_k as u32,
+                    temp: step_t, top_p: eff_top_p, softcap: eng.softcap, slot_map_off: o_slot_map as u32,
+                };
+                e.pso(&ds.psos["k_ds_sample_topk_batch"]);
+                e.buf(&self.topk_buf, 0, 0); e.buf(&self.draft_out, 0, 1); e.buf(&self.prev_tok, 0, 2);
+                e.buf(&self.rng_buf, 0, 3); e.buf(&self.draft_meta_u32, 0, 4); e.bytes(&sa, 5);
+                e.dispatch((b_len, 1, 1), 64);
+                e.barrier();
+            }
+        }
+    }
+
+    pub fn read_draft_proposals(
+        &self, eng: &Engine, ds: &DSpark, b_len: usize, n_spec: usize, temp: f32, top_p: f32, top_k: usize,
+    ) -> Vec<DraftProposal> {
+        let greedy = temp <= 0.0;
+        let eff_top_k = top_k.clamp(1, 64);
+        let eff_top_p = if ds.draft_top_p > 0.0 { ds.draft_top_p } else { top_p };
+        let dp = self.draft_out.contents().as_ptr() as *const u32;
+        let tkp = self.topk_buf.contents().as_ptr() as *const f32;
+        let mut proposals = Vec::with_capacity(b_len);
+        for b in 0..b_len {
+            let mut tokens = Vec::with_capacity(n_spec);
+            let mut dists = Vec::with_capacity(n_spec);
+            for step in 0..n_spec {
+                let idx = b * n_spec + step;
+                let tok = unsafe { *dp.add(idx) };
+                tokens.push(tok);
+                if greedy {
+                    dists.push(vec![(tok, 1.0f32)]);
+                } else {
+                    let mut tk = TopKLogits::default();
+                    tk.k = eff_top_k;
+                    unsafe {
+                        let base = tkp.add(idx * 128);
+                        for j in 0..eff_top_k {
+                            tk.vals[j] = *base.add(j);
+                            tk.ids[j] = (*base.add(64 + j)).to_bits();
+                        }
+                    }
+                    let step_t = (temp * ds.draft_temp_scale * ds.step_temp[step]).max(1e-4);
+                    dists.push(filtered_target_dist(&tk, step_t, eff_top_p, eff_top_k, eng.softcap));
+                }
+            }
+            proposals.push(DraftProposal { tokens, dists: if greedy { None } else { Some(dists) } });
+        }
+        proposals
+    }
+
+    /// Draft `n_spec` tokens for `active_ids` in ONE GPU command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_batch(
+        &mut self,
+        eng: &Engine,
+        ds: &DSpark,
+        active_ids: &[usize],
+        p0s: &[usize],
+        anchor_toks: &[u32],
+        n_spec: usize,
+        temp: f32,
+        top_p: f32,
+        top_k: usize,
+    ) -> (Vec<DraftProposal>, f64) {
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.encode_draft_batch(&e, eng, ds, active_ids, p0s, anchor_toks, n_spec, temp, top_p, top_k);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        let proposals = self.read_draft_proposals(eng, ds, active_ids.len(), n_spec.clamp(1, self.max_spec), temp, top_p, top_k);
+        (proposals, gpu_ms)
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct BatchSpecStats {
+    pub batch_size: usize,
+    pub spec_k: usize,
+    pub prompt_tokens: usize,
+    pub prompt_time_ms: f64,
+    pub gen_tokens: usize,
+    pub gen_time_ms: f64,
+    pub steps: usize,
+    pub active_stream_steps: usize,
+    pub drafted_tokens: usize,
+    pub accepted_tokens: usize,
+    pub draft_ms: f64,
+    pub ingest_ms: f64,
+    pub verify_ms: f64,
+    pub commit_ms: f64,
+    pub kv_bytes: usize,
+    pub cs_bytes: usize,
+    pub ds_bytes: usize,
+}
+
+impl BatchSpecStats {
+    pub fn agg_tps(&self) -> f64 {
+        if self.gen_time_ms <= 0.0 { 0.0 } else { self.gen_tokens as f64 / (self.gen_time_ms * 1e-3) }
+    }
+    pub fn per_seq_tps(&self) -> f64 {
+        self.agg_tps() / self.batch_size.max(1) as f64
+    }
+    pub fn mean_accept_len(&self) -> f64 {
+        if self.active_stream_steps == 0 {
+            1.0
+        } else {
+            (self.active_stream_steps + self.accepted_tokens) as f64 / self.active_stream_steps as f64
+        }
+    }
+    pub fn accept_rate(&self) -> f64 {
+        if self.drafted_tokens == 0 { 0.0 } else { self.accepted_tokens as f64 / self.drafted_tokens as f64 }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_spec_loop(
+    be: &mut crate::batch::BatchEngine<'_>,
+    ds: &DSpark,
+    bds: &mut BatchDSpark,
+    mut seqs: Vec<crate::batch::SeqSlot>,
+    max_new: usize,
+    spec_k: usize,
+    sample: Option<crate::batch::SampleCfg>,
+    eos: u32,
+    stop_on_eos: bool,
+    prompt_tokens: usize,
+    prompt_time_ms: f64,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    let eng = be.eng;
+    let b_len = seqs.len();
+    let k = spec_k.clamp(1, DS_MAX_SPEC);
+    let w = k + 1;
+    let (greedy, temp, top_p, top_k, seed) = match sample {
+        Some(sc) if !sc.greedy() => (false, sc.temp, sc.top_p, sc.top_k, sc.seed),
+        _ => (true, 0.0f32, 0.95f32, 64usize, 42u64),
+    };
+    bds.init_rng(seed.wrapping_add(0x517CC1B727220A95), b_len);
+    let mut ver_rngs: Vec<u64> = (0..b_len)
+        .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
+        .collect();
+    let mut scratch = be.alloc_spec_scratch(b_len, w);
+
+    let steer_cfg = eng.think_steer_cfg.get();
+    let mut stats = BatchSpecStats {
+        batch_size: b_len,
+        spec_k: k,
+        prompt_tokens,
+        prompt_time_ms,
+        gen_tokens: b_len, // first token already generated by prefill!
+        ..Default::default()
+    };
+    if stop_on_eos {
+        for s in seqs.iter_mut() {
+            if s.next_tok == eos || s.generated.len() >= max_new { s.done = true; }
+        }
+    }
+
+    let t_gen = Instant::now();
+    let mut active: Vec<usize> = (0..b_len)
+        .filter(|&b| !seqs[b].done && seqs[b].generated.len() < max_new && seqs[b].pos + w < be.max_ctx)
+        .collect();
+    let mut p0s: Vec<usize> = active.iter().map(|&si| seqs[si].pos).collect();
+    let mut anchors: Vec<u32> = active.iter().map(|&si| seqs[si].next_tok).collect();
+    let mut cand_toks: Vec<u32> = Vec::with_capacity(b_len * w);
+    let mut n_accs: Vec<usize> = Vec::with_capacity(b_len);
+
+    // Initial draft for step 0
+    let mut proposals = if !active.is_empty() {
+        let (p, d_ms) = bds.draft_batch(eng, ds, &active, &p0s, &anchors, k, temp, top_p, top_k);
+        stats.draft_ms += d_ms;
+        p
+    } else {
+        Vec::new()
+    };
+
+    while !active.is_empty() {
+        let cur_b = active.len();
+        // 1. Assemble packed verify block cand_toks[a * w + 0..w] for ONLY active streams!
+        cand_toks.clear();
+        for (a, &si) in active.iter().enumerate() {
+            cand_toks.push(seqs[si].next_tok);
+            for j in 0..k {
+                cand_toks.push(proposals[a].tokens[j]);
+            }
+        }
+
+        // 2. CB #1: Fused Batched Target Verify (WS3P + QuaRot WHT32 dnQ4 + L17-Coda + 3x-less-KV GQA + fused CS stash)
+        let (greedy_ids, top64_rows, v_ms) = be.verify_spec_batch(&mut scratch, &mut seqs, &active, &cand_toks, w, greedy, top_k);
+        stats.verify_ms += v_ms;
+        stats.steps += 1;
+        stats.active_stream_steps += cur_b;
+
+        // 3. Exact lossless per-stream rejection sampling + active-slot compaction!
+        n_accs.clear();
+        let mut ingest_list: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b * w);
+        let mut frnn_list: Vec<(usize, usize)> = Vec::with_capacity(cur_b);
+        let mut next_active: Vec<usize> = Vec::with_capacity(cur_b);
+        p0s.clear();
+        anchors.clear();
+        for (a, &si) in active.iter().enumerate() {
+            let (n_acc, next_tok) = if greedy {
+                let mut acc = k + 1;
+                let mut bonus = greedy_ids[a * w + k];
+                for j in 0..k {
+                    let t_best = greedy_ids[a * w + j];
+                    if proposals[a].tokens[j] != t_best {
+                        acc = j + 1;
+                        bonus = t_best;
+                        break;
+                    }
+                }
+                (acc, bonus)
+            } else {
+                let target_slice = &top64_rows[a * w..(a + 1) * w];
+                let out = verify_draft_topk_with_policy_masked(
+                    target_slice, &proposals[a], temp, top_p, top_k, eng.softcap,
+                    ds.accept_policy, 0, &mut ver_rngs[si],
+                );
+                (out.n_acc, out.next_token)
+            };
+
+            let rem = max_new.saturating_sub(seqs[si].generated.len());
+            let old_pos = seqs[si].pos;
+            stats.drafted_tokens += k;
+            stats.accepted_tokens += n_acc.saturating_sub(1);
+
+            let mut emitted_this = 0usize;
+            let mut hit_eos = false;
+            for j in 0..(n_acc - 1) {
+                if emitted_this >= rem { break; }
+                let tk = proposals[a].tokens[j];
+                seqs[si].generated.push(tk);
+                seqs[si].in_thinking = crate::batch::step_in_thinking(seqs[si].in_thinking, tk, steer_cfg);
+                emitted_this += 1;
+                if stop_on_eos && tk == eos { hit_eos = true; break; }
+            }
+            if !hit_eos && emitted_this < rem {
+                seqs[si].generated.push(next_tok);
+                seqs[si].in_thinking = crate::batch::step_in_thinking(seqs[si].in_thinking, next_tok, steer_cfg);
+                emitted_this += 1;
+                if stop_on_eos && next_tok == eos { hit_eos = true; }
+            }
+            stats.gen_tokens += emitted_this;
+            let eff_acc = emitted_this.min(n_acc).max(1);
+            n_accs.push(eff_acc);
+            seqs[si].pos = old_pos + eff_acc;
+            seqs[si].suf = seqs[si].pos;
+            seqs[si].next_tok = next_tok;
+            if hit_eos || seqs[si].generated.len() >= max_new || seqs[si].pos + w >= be.max_ctx {
+                seqs[si].done = true;
+            } else {
+                next_active.push(si);
+                p0s.push(seqs[si].pos);
+                anchors.push(seqs[si].next_tok);
+                for j in 0..eff_acc {
+                    ingest_list.push((a * w + j, si, old_pos + j));
+                }
+                frnn_list.push((a * w + eff_acc - 1, si));
+            }
+        }
+
+        // 4. CB #2 (FUSED!): commit_spec_cs + DSpark ingest_chunk + NEXT step's draft_batch in ONE single GPU CB!
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        be.encode_commit_spec_cs(&e, &scratch, cur_b, &n_accs);
+        if !ingest_list.is_empty() {
+            bds.encode_ingest_chunk(&e, ds, &scratch.taps, cur_b * w, &ingest_list, &frnn_list);
+        }
+        if !next_active.is_empty() {
+            bds.encode_draft_batch(&e, eng, ds, &next_active, &p0s, &anchors, k, temp, top_p, top_k);
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        if next_active.is_empty() {
+            stats.commit_ms += fused_ms;
+            proposals.clear();
+        } else {
+            stats.draft_ms += fused_ms;
+            proposals = bds.read_draft_proposals(eng, ds, next_active.len(), k, temp, top_p, top_k);
+        }
+        active = next_active;
+    }
+
+    stats.gen_time_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+    stats.kv_bytes = be.kv_bytes();
+    stats.cs_bytes = be.cs_bytes();
+    stats.ds_bytes = bds.total_vram_bytes + ds.total_vram_bytes;
+
+    let mut results = vec![Vec::new(); b_len];
+    for mut s in seqs {
+        results[s.id] = std::mem::take(&mut s.generated);
+        s.free_pages(&mut be.pool);
+        be.free_cs(s.cs_slot);
+    }
+    (results, stats)
+}
+
+/// Shared-prefix batched speculative generation (`B` streams × `DSpark` `K` + `WS3P` + `L17-Coda`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_batch_spec_shared(
+    be: &mut crate::batch::BatchEngine<'_>,
+    ds: &DSpark,
+    prefix_toks: &[u32],
+    batch_size: usize,
+    max_new: usize,
+    spec_k: usize,
+    sample: Option<crate::batch::SampleCfg>,
+    eos: u32,
+    stop_on_eos: bool,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    let eng = be.eng;
+    let p_len = prefix_toks.len();
+    let (seqs, pre_taps, pt) = be.prefill_for_spec_shared(prefix_toks, batch_size, max_new, sample);
+    let mut bds = BatchDSpark::new(eng, batch_size, spec_k.clamp(1, DS_MAX_SPEC), be.max_ctx);
+    let rows0: Vec<(usize, usize, usize)> = (0..p_len).map(|p| (p, 0, p)).collect();
+    bds.ingest_rows(eng, ds, &pre_taps, p_len, &rows0, &[(p_len - 1, 0)]);
+    bds.broadcast_prefix_kv(eng, ds, p_len, batch_size);
+    run_batch_spec_loop(
+        be, ds, &mut bds, seqs, max_new, spec_k, sample, eos, stop_on_eos,
+        p_len, pt.as_secs_f64() * 1e3,
+    )
+}
+
+/// Independent-prompt batched speculative generation (`B` streams × `DSpark` `K` + `WS3P` + `L17-Coda`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_batch_spec_independent(
+    be: &mut crate::batch::BatchEngine<'_>,
+    ds: &DSpark,
+    prompts: &[Vec<u32>],
+    max_new: usize,
+    spec_k: usize,
+    sample: Option<crate::batch::SampleCfg>,
+    eos: u32,
+    stop_on_eos: bool,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    let eng = be.eng;
+    let b_len = prompts.len();
+    let total_p: usize = prompts.iter().map(|p| p.len()).sum();
+    let (seqs, spans, taps_all, pt) = be.prefill_for_spec_independent(prompts, max_new, sample);
+    let mut bds = BatchDSpark::new(eng, b_len, spec_k.clamp(1, DS_MAX_SPEC), be.max_ctx);
+    let mut rows = Vec::with_capacity(total_p);
+    let mut frnn_rows = Vec::with_capacity(b_len);
+    for (b, &(start, len)) in spans.iter().enumerate() {
+        for j in 0..len { rows.push((start + j, b, j)); }
+        frnn_rows.push((start + len - 1, b));
+    }
+    bds.ingest_rows(eng, ds, &taps_all, total_p, &rows, &frnn_rows);
+    run_batch_spec_loop(
+        be, ds, &mut bds, seqs, max_new, spec_k, sample, eos, stop_on_eos,
+        total_p, pt.as_secs_f64() * 1e3,
+    )
 }
 
 #[cfg(test)]

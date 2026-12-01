@@ -110,7 +110,7 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
-    dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool,
+    dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool, no_spec: bool,
     fast: bool, fast_explicit: bool, spec_explicit: bool,
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
@@ -134,7 +134,7 @@ fn parse() -> (String, Opts) {
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
-                       dspark: String::new(), dspark_on: false, dspark_set: false, spec_k: 0, dspark_bf16: false,
+                       dspark: String::new(), dspark_on: false, dspark_set: false, spec_k: 0, dspark_bf16: false, no_spec: false,
                        fast: true, fast_explicit: false, spec_explicit: false,
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
@@ -159,6 +159,7 @@ fn parse() -> (String, Opts) {
             "--slow" | "--no-fast" => { o.fast = false; o.fast_explicit = false; }
             "--dspark" => { o.dspark = v(); o.dspark_on = true; o.dspark_set = true; o.spec_explicit = true; }
             "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
+            "--no-spec" => { o.dspark_on = false; o.spec_explicit = false; o.no_spec = true; }
             "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
             "--dspark-bf16" => o.dspark_bf16 = true,
             "--turbo" => { o.turbo = v(); o.dspark_on = true; o.spec_explicit = true; }
@@ -1268,8 +1269,23 @@ fn main() {
             ensure_dspark_if_enabled(&mut o);
             bench(&o);
         }
-        "batch" => run_batch(&o),
-        "bench-batch" => bench_batch(&o),
+        "batch" => {
+            if o.fast_explicit { apply_fast_defaults(&mut o); }
+            let first_b: usize = o.batch.split(',').next().and_then(|s| s.trim().parse().ok()).unwrap_or(64);
+            let explicit_spec = o.dspark_set || std::env::args().any(|a| a == "--spec" || a == "--dspark");
+            let want_spec = !o.no_spec && (explicit_spec || (o.fast_explicit && first_b <= 64));
+            if want_spec { o.dspark_on = true; ensure_dspark_if_enabled(&mut o); }
+            else { o.dspark_on = false; }
+            run_batch(&o);
+        }
+        "bench-batch" => {
+            if o.fast_explicit { apply_fast_defaults(&mut o); }
+            let explicit_spec = o.dspark_set || std::env::args().any(|a| a == "--spec" || a == "--dspark");
+            let want_spec = !o.no_spec && (explicit_spec || o.fast_explicit);
+            if want_spec { o.dspark_on = true; ensure_dspark_if_enabled(&mut o); }
+            else { o.dspark_on = false; }
+            bench_batch(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -1284,12 +1300,16 @@ fn main() {
         }
         "bench-moe-opt" => {
             let eng = Engine::load(&o.model, o.ctx);
+            let turbo_tag = apply_batch_turbo_opts(&o, &eng);
+            if turbo_tag != "lossless" { println!("bench-moe-opt: opt={turbo_tag}"); }
             let batches: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch")).collect();
             kv256k::run_bench_moe_opt(&eng, &batches, o.max_mem);
         }
         "bench-256k" => {
             let ctx = o.ctx.max(262144);
             let eng = Engine::load(&o.model, ctx);
+            let turbo_tag = apply_batch_turbo_opts(&o, &eng);
+            if turbo_tag != "lossless" { println!("bench-256k: opt={turbo_tag}"); }
             let tk = Tokenizer::load(&eng.g);
             let n_inst: usize = o.batch.split(',').next().unwrap().parse().unwrap_or(64);
             kv256k::run_bench_256k(&eng, &tk, n_inst, ctx, o.topk_pages, o.kv_bits, o.max_mem);
@@ -1370,14 +1390,187 @@ fn main() {
     }
 }
 
+/// Apply opt-in Turbo presets & granular Part-2 levers (`WS3P`, `WS2P-P0`, `QuaRot WHT32 dnQ4`) directly to `Engine`
+/// for batched decode/prefill (`batch`, `bench-batch`, `prof-batch`, `check-batch`). Zero flags = 100% exact lossless!
+fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
+    let mut moe = engine::VerifyMoeOpt::exact();
+    let mut dn_q4 = false;
+    let mut dn_q4_wht = o.dn_q4_wht;
+    let mut default_ws_patch: Option<&'static str> = None;
+    let turbo_str = if !o.turbo.is_empty() {
+        o.turbo.trim().to_ascii_lowercase()
+    } else if o.fast_explicit {
+        "ws3p".to_string()
+    } else {
+        String::new()
+    };
+
+    match turbo_str.as_str() {
+        "" | "off" | "lossless" => {}
+        "ws3p" | "ws3p-exact" => {
+            let m85 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let tk2 = engine::VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            moe = m85;
+            eng.per_stage_moe.set(Some([m85, tk2, m70, m75, m85]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+        }
+        "ws2p" => {
+            moe = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+        }
+        "ws2p-clean" | "ws2p-exact" => {
+            let ex = engine::VerifyMoeOpt::exact();
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m80 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            moe = ex;
+            eng.per_stage_moe.set(Some([ex, ex, m75, m80, ex]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+        }
+        "ws2p-stage" => {
+            let ex = engine::VerifyMoeOpt::exact();
+            let m85 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m70 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            let m75 = engine::VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+            moe = m85;
+            eng.per_stage_moe.set(Some([m85, ex, m70, m75, m85]));
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+        }
+        "ws2p-top8" => {
+            moe = engine::VerifyMoeOpt::exact();
+            dn_q4 = true;
+            dn_q4_wht = true;
+            default_ws_patch = Some("/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch");
+        }
+        other => {
+            eprintln!("unknown batch --turbo mode `{other}` (expected: lossless | ws3p | ws2p | ws2p-clean | ws2p-stage | ws2p-top8)");
+            std::process::exit(2);
+        }
+    }
+
+    if let Some(k) = o.moe_topk { moe.topk = k; eng.per_stage_moe.set(None); }
+    if let Some(p) = o.moe_pin_k { moe.pin_k = p; }
+    if let Some(mp) = o.moe_mass { moe.mass_pct = mp; if moe.topk == 0 { moe.topk = 8; } eng.per_stage_moe.set(None); }
+    if let Some(k2) = o.moe_renorm_k2 { moe.renorm_k2 = k2; if moe.renorm_damp_pct == 0 { moe.renorm_damp_pct = 100; } }
+    if let Some(dp) = o.moe_renorm_damp { moe.renorm_damp_pct = dp; }
+    if o.dn_q4 || o.dn_q4_wht { dn_q4 = true; }
+
+    eng.verify_moe.set(moe);
+    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+
+    let resolved_default_patch = default_ws_patch.map(|dp| {
+        let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
+        models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
+    });
+    let ws_patch_path = if !o.ws_patch.is_empty() {
+        Some(o.ws_patch.as_str())
+    } else {
+        resolved_default_patch.as_deref()
+    };
+    if let Some(pp) = ws_patch_path {
+        let patch = ws_edit::WsPatch::load(std::path::Path::new(pp)).expect("load --ws-patch");
+        if let Some(ref br) = patch.bridge {
+            if br.b0_w_f16.len() == engine::E * engine::E {
+                eng.skip_pass0.set(true);
+            } else if o.n_pass == engine::N_PASS {
+                eng.n_pass_override.set(2);
+            }
+        }
+        eng.apply_ws_patch(&patch, false, dn_q4_wht);
+        if dn_q4 {
+            let imat = if dn_q4_wht { None } else { patch.imatrix.as_deref() };
+            eng.init_moe_down_q4_full(true, dn_q4_wht, imat, None, patch.alphaedit_dn.as_ref());
+        }
+    } else if dn_q4 {
+        eng.init_moe_down_q4_opts(true, dn_q4_wht, None, None);
+    }
+
+    let mut parts = Vec::new();
+    if !turbo_str.is_empty() && turbo_str != "off" && turbo_str != "lossless" {
+        parts.push(format!("turbo={turbo_str}"));
+    }
+    if eng.skip_pass0.get() { parts.push("2P-P0Bridge".into()); }
+    else if eng.n_pass_override.get() != engine::N_PASS { parts.push(format!("{}P", eng.n_pass_override.get())); }
+    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    if eng.per_stage_moe.get().is_some() { parts.push("stage-mass".into()); }
+    else {
+        if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
+        if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
+        if moe.renorm_damp_pct > 0 { parts.push(format!("rk{}({}%)", moe.renorm_k2.max(8), moe.renorm_damp_pct)); }
+    }
+    if parts.is_empty() { "lossless".into() } else { parts.join("+") }
+}
+
 fn run_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let mut turbo_tag = apply_batch_turbo_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
+    if let Some(tc) = apply_think_compress_opts(o, &eng, &tk) {
+        turbo_tag = if turbo_tag == "lossless" { tc } else { format!("{turbo_tag}+{tc}") };
+    }
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let n = if o.n_set { o.n } else { 256 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
     let need_slice = sample.is_some();
+
+    // Under --fast without explicit --spec/--dspark, automatically use Batched DSpark for B <= 64 (spec win zone)
+    // and non-spec WS3P + L17-Coda for B > 64 (compute-saturated zone on M5 Pro).
+    let use_dspark = o.dspark_on && (o.spec_explicit || b <= 64);
+    if use_dspark {
+        let ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
+            .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
+        let spec_k = if o.spec_k > 0 { o.spec_k } else if b == 1 { 4 } else { 3 };
+        let (results, stats) = if !o.prompts_file.is_empty() {
+            let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+                .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            let prompts: Vec<Vec<u32>> = lines.iter().take(b).map(|p| {
+                let text = if o.raw { p.clone() } else { first_turn(o, p) };
+                tk.encode(&text, true)
+            }).collect();
+            let nb = prompts.len();
+            let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(64);
+            let init_full = nb * (max_p + n + 8).div_ceil(batch::KV_BLK);
+            let init_swa = nb * (max_p + n + 8).div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS);
+            let mut be = BatchEngine::try_new(&eng, nb, o.ctx, init_swa, init_full, need_slice, max_mem)
+                .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+            dspark::generate_batch_spec_independent(&mut be, &ds, &prompts, n, spec_k, sample, tk.eos, true)
+        } else {
+            let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+            let toks = tk.encode(&text, true);
+            let init_full = b * (toks.len() + n + 8).div_ceil(batch::KV_BLK);
+            let init_swa = b * (toks.len() + n + 8).div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS);
+            let mut be = BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem)
+                .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+            dspark::generate_batch_spec_shared(&mut be, &ds, &toks, b, n, spec_k, sample, tk.eos, true)
+        };
+        if !o.quiet {
+            let mut out = std::io::stdout();
+            for (i, seq) in results.iter().enumerate() {
+                println!("=== [{i}] ({} tokens) ===", seq.len());
+                let mut r = Renderer::new(!o.hide_thinking, o.raw);
+                for &t in seq { if t == tk.eos { break; } r.push(&tk, t, &mut out); }
+                r.end(&mut out);
+                println!();
+            }
+        }
+        eprintln!(
+            "[inkling batch | {turbo_tag}+DSpark(K={})] {} seqs | prefill {} tok ({:.1} ms) | decode {} tok in {} steps (E[L]={:.2}, acc={:.1}%) @ {:.1} tok/s ({:.2} tok/s/seq) | ver {:.1} + drf {:.1} + ing {:.1} + com {:.1} ms",
+            stats.spec_k, stats.batch_size, stats.prompt_tokens, stats.prompt_time_ms,
+            stats.gen_tokens, stats.steps, stats.mean_accept_len(), stats.accept_rate() * 100.0,
+            stats.agg_tps(), stats.per_seq_tps(),
+            stats.verify_ms, stats.draft_ms, stats.ingest_ms, stats.commit_ms,
+        );
+        return;
+    }
     let (results, stats) = if !o.prompts_file.is_empty() {
         let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
             .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
@@ -1411,7 +1604,7 @@ fn run_batch(o: &Opts) {
         }
     }
     eprintln!(
-        "[inkling batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
+        "[inkling batch | {turbo_tag}] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
         results.len(), stats.peak_batch,
         stats.prompt_tokens, stats.prompt_tokens as f64 / stats.prompt_time.as_secs_f64().max(1e-9), stats.prompt_time.as_secs_f64() * 1e3,
         stats.gen_tokens, stats.decode_steps,
@@ -1425,7 +1618,11 @@ fn run_batch(o: &Opts) {
 
 fn bench_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let mut turbo_tag = apply_batch_turbo_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
+    if let Some(tc) = apply_think_compress_opts(o, &eng, &tk) {
+        turbo_tag = if turbo_tag == "lossless" { tc } else { format!("{turbo_tag}+{tc}") };
+    }
     let n = if o.n_set { o.n } else { 64 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -1434,10 +1631,55 @@ fn bench_batch(o: &Opts) {
     let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
     let need_slice = sample.is_some();
     let shared_mode = !o.independent;
-    println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, sampling={}, mem_cap={:.2} GiB",
+
+    if o.dspark_on {
+        let ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
+            .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
+        let k_tag = if o.spec_k > 0 { format!("K={}", o.spec_k) } else { "K=auto".into() };
+        println!("bench-batch (DSpark {k_tag}): prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
+                 base_toks.len(), n,
+                 if shared_mode { "shared-prefix" } else { "independent" },
+                 if eng.kv8 { "kv8" } else { "fp16" },
+                 turbo_tag,
+                 if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
+                 max_mem as f64 / (1u64 << 30) as f64);
+        for &b in &sizes {
+            let spec_k = if o.spec_k > 0 { o.spec_k } else if b == 1 { 4 } else { 3 };
+            let p_len = base_toks.len();
+            let pf = (p_len + n + spec_k + 8).div_ceil(batch::KV_BLK);
+            let init_swa = b * pf.min(batch::SWA_RING_BLKS);
+            let init_full = b * pf;
+            let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
+                Ok(be) => be,
+                Err(err) => { println!("  B={b:4} | SKIPPED ({err})"); continue; }
+            };
+            let (_, stats) = if shared_mode {
+                dspark::generate_batch_spec_shared(&mut be, &ds, &base_toks, b, n, spec_k, sample, tk.eos, false)
+            } else {
+                let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
+                    let mut v = base_toks.clone();
+                    let vl = v.len();
+                    if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
+                    v
+                }).collect();
+                dspark::generate_batch_spec_independent(&mut be, &ds, &prompts, n, spec_k, sample, tk.eos, false)
+            };
+            let step_ms = stats.gen_time_ms / stats.steps.max(1) as f64;
+            println!(
+                "  B={b:4} | E[L]={:4.2} (acc {:4.1}%) | {:6} tok in {:3} steps ({:6.2} ms/step) -> {:7.1} tok/s ({:5.2}/seq) | ver {:6.1} drf {:5.1} ing {:4.1} com {:4.1} ms",
+                stats.mean_accept_len(), stats.accept_rate() * 100.0,
+                stats.gen_tokens, stats.steps, step_ms, stats.agg_tps(), stats.per_seq_tps(),
+                stats.verify_ms, stats.draft_ms, stats.ingest_ms, stats.commit_ms,
+            );
+            drop(be);
+        }
+        return;
+    }
+    println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
              base_toks.len(), n,
              if shared_mode { "shared-prefix" } else { "independent" },
              if eng.kv8 { "kv8" } else { "fp16" },
+             turbo_tag,
              if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
              max_mem as f64 / (1u64 << 30) as f64);
     for &b in &sizes {
@@ -1460,7 +1702,7 @@ fn bench_batch(o: &Opts) {
             let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
                 let mut v = base_toks.clone();
                 let vl = v.len();
-                if vl > 4 { v[vl - 2] = 1000 + ((i * 7919) % 50000) as u32; }
+                if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
                 v
             }).collect();
             be.generate_independent(&prompts, n, sample, tk.eos, false)
@@ -1479,6 +1721,8 @@ fn bench_batch(o: &Opts) {
 
 fn check_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let turbo_tag = apply_batch_turbo_opts(o, &eng);
+    if turbo_tag != "lossless" { println!("check-batch: opt={turbo_tag}"); }
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
@@ -1606,6 +1850,8 @@ fn check_batch(o: &Opts) {
 
 fn prof_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let turbo_tag = apply_batch_turbo_opts(o, &eng);
+    if turbo_tag != "lossless" { println!("prof-batch: opt={turbo_tag}"); }
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let ctx_pos = if o.n_set { o.n } else { 256 };
     let shared = o.shared || !o.independent;

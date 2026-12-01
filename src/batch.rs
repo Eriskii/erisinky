@@ -103,6 +103,58 @@ struct OutMixGatherArgs {
     q_off: u32, norm_off: u32, hout_off: u32, last_idx_off: u32,
     eps: f32, pad0: u32, pad1: u32, pad2: u32,
 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct P0BridgeSgArgs { pre_off: u32, xh_off: u32, out_off: u32, b: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SteerBatchArgs {
+    cur_off: u32, scales_off: u32, t: u32, e: u32,
+    think_id: u32, end_msg_id: u32, text_id: u32, pad0: u32,
+    default_scale: f32, pad1: f32, pad2: f32, pad3: f32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecCsCommitArgs { max_batch: u32, max_w: u32, seq_p0_off: u32, seq_nacc_off: u32, seq_cs_off: u32, cs_max_batch: u32, pad0: u32, pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecKvPrepArgs {
+    t: u32, pool_cap: u32, slot_idx: u32, is_swa: u32, pt_stride: u32, pt_mod: u32,
+    tok_pos_off: u32, tok_seq_off: u32, seq_start_off: u32, seq_p0_off: u32, seq_cs_off: u32, pt_off: u32,
+    layer_slot: u32, max_batch: u32,
+    q_off: u32, k_off: u32, v_off: u32, r_off: u32, kdyn_off: i32, vdyn_off: i32,
+    qp_off: u32, rp_off: u32, kconv_t_w: u32, vconv_t_w: u32, qclip_w: u32, relclip_w: u32,
+    log_alpha: f32, log_floor: f32,
+    w: u32, scratch_max_b: u32, scratch_max_w: u32, pad0: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecAttnGqaArgs {
+    pool_cap: u32, slot_idx: u32, is_swa: u32, pt_stride: u32, pt_mod: u32,
+    pt_off: u32, seq_p0_off: u32, qp_off: u32, rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32,
+    relbias_w: u32, w: u32, pad0: u32, pad1: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecPostConvArgs {
+    y_off: u32, ldy: u32, res_off: u32, out_off: u32, layer_slot: u32, branch: u32, max_batch: u32, convw_t_off: u32,
+    has_res: u32, seq_start_off: u32, seq_p0_off: u32, tok_seq_off: u32, seq_cs_off: u32, t: u32,
+    scratch_max_b: u32, scratch_max_w: u32, ch_base: u32, pad0: u32, pad1: u32, pad2: u32,
+}
+
+#[inline]
+pub(crate) fn scan_in_thinking(toks: &[u32], cfg: ThinkSteerCfg) -> bool {
+    if cfg.think_id == 0 && cfg.end_msg_id == 0 && cfg.text_id == 0 { return false; }
+    let mut on = false;
+    for &tk in toks {
+        if cfg.think_id != 0 && tk == cfg.think_id { on = true; }
+        else if (cfg.end_msg_id != 0 && tk == cfg.end_msg_id) || (cfg.text_id != 0 && tk == cfg.text_id) { on = false; }
+    }
+    on
+}
+
+#[inline]
+pub(crate) fn step_in_thinking(cur: bool, tk: u32, cfg: ThinkSteerCfg) -> bool {
+    if cfg.think_id != 0 && tk == cfg.think_id { true }
+    else if (cfg.end_msg_id != 0 && tk == cfg.end_msg_id) || (cfg.text_id != 0 && tk == cfg.text_id) { false }
+    else { cur }
+}
 
 // ----------------------------------------------------------------------------- Sampling & stats
 #[derive(Clone, Copy)]
@@ -359,6 +411,7 @@ pub struct SeqSlot {
     pub generated: Vec<u32>,
     pub max_new: usize,
     pub next_tok: u32,
+    pub in_thinking: bool,
     pub done: bool,
 }
 
@@ -389,6 +442,7 @@ pub(crate) struct MetaLayout {
     pub(crate) seq_pos: u32,
     pub(crate) seq_suf: u32,
     pub(crate) seq_cs: u32,
+    pub(crate) steer_scales: u32,
     pub(crate) swa_pt: u32,
     pub(crate) full_pt: u32,
     pub(crate) total_u32: usize,
@@ -400,9 +454,10 @@ impl MetaLayout {
         let seq_pos = take(max_batch);
         let seq_suf = take(max_batch);
         let seq_cs = take(max_batch);
+        let steer_scales = take(max_batch);
         let swa_pt = take(max_batch * SWA_RING_BLKS);
         let full_pt = take(max_batch * max_full_blks);
-        MetaLayout { seq_pos, seq_suf, seq_cs, swa_pt, full_pt, total_u32: o as usize }
+        MetaLayout { seq_pos, seq_suf, seq_cs, steer_scales, swa_pt, full_pt, total_u32: o as usize }
     }
 }
 
@@ -721,11 +776,54 @@ impl<'a> BatchEngine<'a> {
         e.barrier();
     }
 
-    fn moe_4class(&self, e: &Enc, l: &Layer, t: usize) {
+    pub(crate) fn encode_p0_bridge_batch(&self, e: &Enc, t: usize, pre_off: u32, dst_b0_off: u32, dst_b1_off: u32) {
+        if self.skip.get() & (1 << C_CTRLA) != 0 { return; }
+        let br_ref = self.eng.ws_bridge.borrow();
+        let Some(ref br) = *br_ref else { return; };
+        if !br.active || !br.is_p0_bridge { return; }
+        let d = self.da;
+        let th = ToHalfArgs {
+            src_off: pre_off, dst_off: d.fh, k: E as u32, rows: t as u32,
+            perm_off: 0, gather: 0, src_stride: E as u32, dst_stride: E as u32,
+        };
+        e.pso(&self.eng.gpu.pso("k_tohalf"));
+        e.bytes(&th, 5);
+        e.dispatch((E.div_ceil(1024), t, 1), 256);
+        e.barrier();
+        let (pso_name, grid, tg) = if t > 64 {
+            ("k_p0_bridge_sg8", (t.div_ceil(128), E / 64, 1), 256)
+        } else {
+            ("k_p0_bridge_sg4", (1, E / 64, 1), 128)
+        };
+        for &(out_off, w_buf, b_buf) in &[
+            (dst_b0_off, &br.b0_w, &br.b0_b),
+            (dst_b1_off, &br.b1_w, &br.b1_b),
+        ] {
+            let ba = P0BridgeSgArgs { pre_off, xh_off: d.fh, out_off, b: t as u32 };
+            e.pso(&self.eng.gpu.pso(pso_name));
+            e.buf(w_buf, 0, 0);
+            e.buf(b_buf, 0, 1);
+            e.bytes(&ba, 5);
+            e.dispatch(grid, tg);
+            e.barrier();
+        }
+        e.buf(&self.eng.w, 0, 0);
+        e.buf(&self.eng.pb, 0, 1);
+    }
+
+    fn moe_4class(&self, e: &Enc, l: &Layer, ip: usize, slot: usize, t: usize, is_decode: bool) {
         let d = self.da;
         // router -> rlog
         self.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
-        let ta = TopkBArgs { logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32, wscale: self.eng.wscale, pad: [0; 3] };
+        let moe_eff = if is_decode {
+            self.eng.per_stage_moe.get().map_or(self.eng.verify_moe.get(), |arr| arr[stage_of_slot(slot)])
+        } else {
+            VerifyMoeOpt::exact()
+        };
+        let ta = TopkBArgs {
+            logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32,
+            wscale: self.eng.wscale, pad: [moe_eff.pack(), moe_eff.pack_renorm(), 0],
+        };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
@@ -753,10 +851,31 @@ impl<'a> BatchEngine<'a> {
             e.barrier();
         }
         if self.skip.get() & (1 << C_DOWN) == 0 {
+            let dn_q4_ref = self.eng.dn_q4.borrow();
+            let use_q4_dn = is_decode && dn_q4_ref.as_ref().is_some_and(|v| v.active && ((v.layer_mask & (1u32 << ip)) != 0));
+            let use_wht32 = is_decode && dn_q4_ref.as_ref().is_some_and(|v| v.active && v.wht32 && ((v.layer_mask & (1u32 << ip)) != 0));
+            if use_wht32 {
+                let wa = Wht32ActArgs {
+                    xh_off: d.acth, nrows: (t * TOPK) as u32, k: FF as u32,
+                    pad0: d.ind + (2 * NTC_B * 4) as u32,
+                };
+                e.pso(&self.eng.gpu.pso("k_wht32_act"));
+                e.bytes(&wa, 5);
+                e.dispatch((FF / 32, t * TOPK, 1), 32);
+                e.barrier();
+            }
+            let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
+                let st = dn_q4_ref.as_ref().unwrap();
+                e.buf(&st.buf, 0, 0);
+                let rb = ((FF / 32) * 18) as u32;
+                (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
+            } else {
+                (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
+            };
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
+                    wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&self.eng.gpu.pso(name));
@@ -764,7 +883,30 @@ impl<'a> BatchEngine<'a> {
                 e.dispatch_indirect(&self.act, (d.ind as usize + (NTC_B + c) * 4) * 4, tg);
             }
             e.barrier();
+            if use_q4_dn {
+                e.buf(&self.eng.w, 0, 0);
+            }
         }
+    }
+
+    pub(crate) fn encode_l17_steer_batch(&self, e: &Enc, t: usize, cur_off: u32, scales_off: u32, gpu_tok_guard: bool) {
+        let cfg = self.eng.think_steer_cfg.get();
+        if cfg.scale == 0.0 { return; }
+        let dir_ref = self.eng.think_steer_l17.borrow();
+        let Some(ref dir_buf) = *dir_ref else { return; };
+        let sa = SteerBatchArgs {
+            cur_off, scales_off, t: t as u32, e: E as u32,
+            think_id: if gpu_tok_guard { cfg.think_id } else { 0 },
+            end_msg_id: if gpu_tok_guard { cfg.end_msg_id } else { 0 },
+            text_id: if gpu_tok_guard { cfg.text_id } else { 0 },
+            pad0: 0,
+            default_scale: cfg.scale, pad1: 0.0, pad2: 0.0, pad3: 0.0,
+        };
+        e.buf(dir_buf, 0, 8);
+        e.pso(&self.eng.gpu.pso("k_steer_batch_f32"));
+        e.bytes(&sa, 5);
+        e.dispatch(((t * E).div_ceil(256), 1, 1), 256);
+        e.barrier();
     }
 
     // ------------------------------------------------------------------------- Upload metadata for decode step
@@ -772,11 +914,14 @@ impl<'a> BatchEngine<'a> {
         let mp = self.meta[meta_idx].contents().as_ptr() as *mut u32;
         let ml = self.ml;
         let mfb = self.max_full_blks;
+        let steer_cfg = self.eng.think_steer_cfg.get();
         unsafe {
             for (b, s) in seqs.iter().enumerate() {
                 *mp.add(ml.seq_pos as usize + b) = (s.pos + pos_delta) as u32;
                 *mp.add(ml.seq_suf as usize + b) = (s.suf + pos_delta) as u32;
                 *mp.add(ml.seq_cs as usize + b) = s.cs_slot;
+                let sc = if s.in_thinking { steer_cfg.scale } else { 0.0f32 };
+                *mp.add(ml.steer_scales as usize + b) = sc.to_bits();
                 let spt = mp.add(ml.swa_pt as usize + b * SWA_RING_BLKS);
                 for (k, &pid) in s.swa_pages.iter().enumerate() { *spt.add(k) = pid; }
                 let fpt = mp.add(ml.full_pt as usize + b * mfb);
@@ -811,8 +956,26 @@ impl<'a> BatchEngine<'a> {
         for ip in 0..LOOP_START { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = eng.skip_pass0.get();
+        let n_pass = if skip_p0 { N_PASS } else { eng.n_pass_override.get().clamp(1, N_PASS) };
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let start_pass = if skip_p0 {
+            if eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.encode_p0_bridge_batch(&e, b_len, d.vec(prelude), d.vec(p0_b0), d.vec(p0_b1));
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -821,6 +984,7 @@ impl<'a> BatchEngine<'a> {
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
+        self.encode_l17_steer_batch(&e, b_len, d.vec(cur), self.ml.steer_scales, true);
         for ip in LOOP_END..N_PHYS { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         // 3. Final output depth mix -> half d.fh[0..b_len]
@@ -1025,7 +1189,7 @@ impl<'a> BatchEngine<'a> {
         }
 
         // ---- 6. 4-class MoE (router + topk + route4 + gather + gate_up + down)
-        self.moe_4class(e, l, b_len);
+        self.moe_4class(e, l, ip, slot, b_len, true);
 
         // ---- 7. Fused MoE combine + vectorized SoA ring post-conv + residual -> vec(out)
         let mut live: Vec<usize> = blocks.clone();
@@ -1058,9 +1222,10 @@ impl<'a> BatchEngine<'a> {
             let pf = toks.len().div_ceil(KV_BLK);
             total_need_full += pf;
             total_need_swa += pf.min(SWA_RING_BLKS);
+            let in_thinking = scan_in_thinking(toks, self.eng.think_steer_cfg.get());
             slots.push(SeqSlot {
                 id, cs_slot, pos: 0, suf: 0, swa_pages: Vec::new(), full_pages: Vec::new(),
-                generated: Vec::new(), max_new, next_tok: 0, done: false,
+                generated: Vec::new(), max_new, next_tok: 0, in_thinking, done: false,
             });
         }
         self.zero_cs(&cs_ids);
@@ -1319,8 +1484,26 @@ impl<'a> BatchEngine<'a> {
         for ip in 0..LOOP_START { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = eng.skip_pass0.get();
+        let n_pass = if skip_p0 { N_PASS } else { eng.n_pass_override.get().clamp(1, N_PASS) };
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let start_pass = if skip_p0 {
+            if eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.encode_p0_bridge_batch(&e, t_tot, d.vec(prelude), d.vec(p0_b0), d.vec(p0_b1));
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -1521,7 +1704,7 @@ impl<'a> BatchEngine<'a> {
         }
 
         // 6. MoE + combine + packed postconv + ring state update
-        self.moe_4class(e, l, t);
+        self.moe_4class(e, l, ip, slot, t, false);
         #[repr(C)] #[derive(Clone, Copy)]
         struct MoeCombArgsLocal { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
         let ca = MoeCombArgsLocal { yd_off: d.yd, inv_off: d.inv, sel_off: d.sel, out_off: d.ffn_y };
@@ -1572,6 +1755,8 @@ impl<'a> BatchEngine<'a> {
         let mut seqs: Vec<SeqSlot> = Vec::with_capacity(batch_size);
         let mut cs_slots = Vec::with_capacity(batch_size);
         let first_logits = self.prefix.as_ref().unwrap().first_logits.clone();
+        let steer_cfg = self.eng.think_steer_cfg.get();
+        let pre_in_thinking = scan_in_thinking(prefix_toks, steer_cfg);
         for b in 0..batch_size {
             let tok0 = match sample {
                 Some(sc) if !sc.greedy() => {
@@ -1584,7 +1769,9 @@ impl<'a> BatchEngine<'a> {
             cs_slots.push(cs);
             let mut s = SeqSlot {
                 id: b, cs_slot: cs, pos: p_len, suf: 0, swa_pages: Vec::new(), full_pages: Vec::new(),
-                generated: vec![tok0], max_new, next_tok: tok0, done: stop_on_eos && tok0 == eos,
+                generated: vec![tok0], max_new, next_tok: tok0,
+                in_thinking: step_in_thinking(pre_in_thinking, tok0, steer_cfg),
+                done: stop_on_eos && tok0 == eos,
             };
             s.ensure_pages_for(&mut self.pool, 0);
             seqs.push(s);
@@ -1651,8 +1838,10 @@ impl<'a> BatchEngine<'a> {
                 let (mut new_slots, ptoks, pt) = self.prefill_packed(&admit, sample);
                 stats.prompt_tokens += ptoks;
                 stats.prompt_time += pt;
+                let steer_cfg = self.eng.think_steer_cfg.get();
                 for mut s in new_slots.drain(..) {
                     let tok0 = s.next_tok;
+                    s.in_thinking = step_in_thinking(s.in_thinking, tok0, steer_cfg);
                     s.generated.push(tok0);
                     stats.gen_tokens += 1;
                     if (stop_on_eos && tok0 == eos) || max_new <= 1 {
@@ -1771,6 +1960,7 @@ impl<'a> BatchEngine<'a> {
                 steps += 1;
 
                 let out_p = self.toks[tout].contents().as_ptr() as *const i32;
+                let steer_cfg = self.eng.think_steer_cfg.get();
                 let mut any_done = false;
                 for (b, s) in active.iter_mut().enumerate() {
                     let tok = unsafe { *out_p.add(b) as u32 };
@@ -1778,6 +1968,7 @@ impl<'a> BatchEngine<'a> {
                     s.suf += 1;
                     s.generated.push(tok);
                     s.next_tok = tok;
+                    s.in_thinking = step_in_thinking(s.in_thinking, tok, steer_cfg);
                     gen_tokens += 1;
                     if (stop_on_eos && tok == eos) || s.generated.len() >= s.max_new || s.pos + 1 >= self.max_ctx {
                         s.done = true;
@@ -1797,6 +1988,7 @@ impl<'a> BatchEngine<'a> {
                                 s.suf += 1;
                                 s.generated.push(tok);
                                 s.next_tok = tok;
+                                s.in_thinking = step_in_thinking(s.in_thinking, tok, steer_cfg);
                                 gen_tokens += 1;
                                 if (stop_on_eos && tok == eos) || s.generated.len() >= s.max_new || s.pos + 1 >= self.max_ctx {
                                     s.done = true;
@@ -1885,8 +2077,26 @@ impl<'a> BatchEngine<'a> {
         for ip in 0..LOOP_START { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
+        let skip_p0 = eng.skip_pass0.get();
+        let n_pass = if skip_p0 { N_PASS } else { eng.n_pass_override.get().clamp(1, N_PASS) };
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let start_pass = if skip_p0 {
+            if eng.ws_p0_bridge_active() {
+                let mut live = prelude_blocks.clone();
+                live.push(prelude);
+                let p0_b0 = va.alloc(&live);
+                live.push(p0_b0);
+                let p0_b1 = va.alloc(&live);
+                self.encode_p0_bridge_batch(&e, b_len, d.vec(prelude), d.vec(p0_b0), d.vec(p0_b1));
+                bank = (p0_b0, p0_b1);
+            } else {
+                bank = (prelude, prelude);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -1895,6 +2105,7 @@ impl<'a> BatchEngine<'a> {
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
+        self.encode_l17_steer_batch(&e, b_len, d.vec(cur), self.ml.steer_scales, true);
         for ip in LOOP_END..N_PHYS { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
         st.push(d.vec(cur));
@@ -1944,7 +2155,7 @@ impl<'a> BatchEngine<'a> {
             cs_ids.push(cs);
             seqs.push(SeqSlot {
                 id: b, cs_slot: cs, pos: p_len, suf: 0, swa_pages: Vec::new(), full_pages: Vec::new(),
-                generated: Vec::new(), max_new: self.max_ctx, next_tok: 0, done: false,
+                generated: Vec::new(), max_new: self.max_ctx, next_tok: 0, in_thinking: false, done: false,
             });
         }
         if from_prefix { self.init_cs_from_prefix(&cs_ids); } else { self.zero_cs(&cs_ids); }
@@ -1981,7 +2192,8 @@ impl<'a> BatchEngine<'a> {
             let mut s = SeqSlot {
                 id: b, cs_slot: cs, pos: p_len + suf_pos, suf: suf_pos,
                 swa_pages: Vec::new(), full_pages: Vec::new(),
-                generated: Vec::new(), max_new: 16, next_tok: 1000 + (b as u32 * 37) % 10000, done: false,
+                generated: Vec::new(), max_new: 16, next_tok: 1000 + (b as u32 * 37) % 10000,
+                in_thinking: false, done: false,
             };
             for p in (0..=suf_pos).step_by(KV_BLK) { s.ensure_pages_for(&mut self.pool, p); }
             s.ensure_pages_for(&mut self.pool, suf_pos);
@@ -2017,6 +2229,7 @@ impl<'a> BatchEngine<'a> {
         prep_moe(self);
         let ind_p = unsafe { (self.act.contents().as_ptr() as *const u32).add(self.da.ind as usize) };
         let t_cnt = unsafe { [*ind_p.add(0), *ind_p.add(4), *ind_p.add(8), *ind_p.add(12)] };
+        let active_pairs = unsafe { *ind_p.add(2 * NTC_B * 4) };
         println!("batched decode B={b_len} ctx={} ({}{}): {base:.2} ms/step -> {:.1} tok/s ({:.2} tok/s/stream)",
                  max_pos, if shared { "shared-prefix" } else { "independent" },
                  if self.eng.kv8 { ", kv8" } else { ", fp16" },
@@ -2024,7 +2237,8 @@ impl<'a> BatchEngine<'a> {
         println!("  memory: KV {:.1} MiB | CS {:.1} MiB | Act {:.1} MiB | total {:.2} / {:.2} GiB cap",
                  self.kv_bytes() as f64 / 1048576.0, self.cs_bytes() as f64 / 1048576.0, self.act_bytes() as f64 / 1048576.0,
                  self.total_bytes() as f64 / (1u64 << 30) as f64, self.max_mem_bytes as f64 / (1u64 << 30) as f64);
-        println!("  last-layer MoE tiles [sg8, sg4, dir2, dir1] = {:?}", t_cnt);
+        println!("  last-layer MoE tiles [sg8, sg4, dir2, dir1] = {:?} (active pairs {}/{} = {:.2}/tok)",
+                 t_cnt, active_pairs, b_len * TOPK, active_pairs as f64 / b_len as f64);
 
         let empty = med((0..3).map(|_| run_once(self, u32::MAX)).collect());
         let mut tot = 0.0;
@@ -2039,6 +2253,846 @@ impl<'a> BatchEngine<'a> {
         println!("  sum of isolated classes: {tot:.2} ms (empty overhead: {empty:.2} ms)");
         for mut s in seqs { s.free_pages(&mut self.pool); self.free_cs(s.cs_slot); }
     }
+
+    // =========================================================================
+    // Batched Speculative Verification (T = B * (K + 1) packed tokens in 1 pass!)
+    // Uses M5 neural-accelerator FlashAttention + WS3P + QuaRot WHT32 dnQ4 + L17-Coda
+    // + 4-tap DFlare capture + exact per-stream CS stash/commit!
+    // =========================================================================
+
+    pub fn alloc_spec_scratch(&self, max_b: usize, max_w: usize) -> BatchSpecScratch {
+        let max_b = max_b.max(1);
+        let max_w = max_w.max(2);
+        let max_t = max_b * max_w;
+        let cs_stash = self.eng.gpu.buffer(N_SLOT * max_b * max_w * NCH * 4);
+        let taps = self.eng.gpu.buffer(4 * max_t * E * 2);
+        let toks_in = self.eng.gpu.buffer(max_t.max(16) * 4);
+        let toks_out = self.eng.gpu.buffer(max_t.max(16) * 4);
+        let meta_u32 = (max_t * 3 + max_b * (6 + SWA_RING_BLKS + self.max_full_blks + 4) + 512).div_ceil(64) * 64;
+        let meta = self.eng.gpu.buffer(meta_u32 * 4);
+        BatchSpecScratch {
+            cs_stash, taps, meta, toks_in, toks_out, max_b, max_w,
+            last_p0_off: 0, last_nacc_off: 0, last_cs_off: 0,
+        }
+    }
+
+    /// Prefill a shared prompt ONCE into `Engine` with 4-tap DFlare capture, then replicate its paged KV & CS
+    /// into `batch_size` independent `SeqSlot`s ready for batched speculative verification (`s.suf == s.pos`).
+    /// Returns `(seqs, prefix_taps_buf[4][p_len][E], first_tok_logits, prefill_dur)`.
+    pub fn prefill_for_spec_shared(
+        &mut self, prefix_toks: &[u32], batch_size: usize, max_new: usize, sample: Option<SampleCfg>,
+    ) -> (Vec<SeqSlot>, Buf, Duration) {
+        assert!(!prefix_toks.is_empty() && batch_size >= 1 && batch_size <= self.max_batch);
+        self.prefix = None;
+        let t0 = Instant::now();
+        let p_len = prefix_toks.len();
+        assert!(p_len + max_new < self.max_ctx);
+
+        // 1. Prefill prefix ONCE into Engine while capturing all 4 DFlare taps [4][p_len][E] half
+        let eng = self.eng;
+        eng.reset();
+        eng.reserve(p_len + 1, false);
+        let chunk_cap = eng.chunk.min(256).min(p_len);
+        eng.ensure_batch(chunk_cap);
+        eng.set_tokens(0, prefix_toks);
+        let prefix_taps = eng.gpu.buffer(4 * p_len * E * 2);
+        let chunk_taps = eng.gpu.buffer(4 * chunk_cap * E * 2);
+        let mut p0 = 0usize;
+        while p0 < p_len {
+            let t = (p_len - p0).min(chunk_cap);
+            let is_last = p0 + t == p_len;
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill_with_taps(&cb, p0, t, is_last, is_last, Some((&chunk_taps, t)));
+            cb.commit();
+            cb.waitUntilCompleted();
+            // Copy chunk_taps[tap][0..t][E] -> prefix_taps[tap][p0..p0+t][E]
+            unsafe {
+                let src = chunk_taps.contents().as_ptr() as *const u16;
+                let dst = prefix_taps.contents().as_ptr() as *mut u16;
+                for tap in 0..4 {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(tap * t * E),
+                        dst.add((tap * p_len + p0) * E),
+                        t * E,
+                    );
+                }
+            }
+            p0 += t;
+        }
+        let first_tok = eng.token_at(p_len);
+        let first_logits = eng.logits().to_vec();
+
+        // 2. Allocate paged KV pages & CS slots for all B streams
+        let pages_full = (p_len + max_new + 8).div_ceil(KV_BLK);
+        let pages_swa = pages_full.min(SWA_RING_BLKS);
+        let kv_bud = self.kv_budget();
+        self.pool.ensure_free(&eng.gpu, batch_size * pages_swa, batch_size * pages_full, kv_bud);
+
+        let steer_cfg = eng.think_steer_cfg.get();
+        let pre_in_thinking = scan_in_thinking(prefix_toks, steer_cfg);
+        let mut seqs = Vec::with_capacity(batch_size);
+        let mut cs_ids = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            let tok0 = match sample {
+                Some(sc) if !sc.greedy() => {
+                    let mut smp = crate::sampler::Sampler::new(
+                        sc.temp, sc.top_k, sc.top_p, eng.softcap,
+                        sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15),
+                    );
+                    smp.sample(&first_logits)
+                }
+                _ => first_tok,
+            };
+            let cs = self.alloc_cs();
+            cs_ids.push(cs);
+            let mut s = SeqSlot {
+                id: b, cs_slot: cs, pos: p_len, suf: p_len,
+                swa_pages: Vec::new(), full_pages: Vec::new(),
+                generated: vec![tok0], max_new, next_tok: tok0,
+                in_thinking: step_in_thinking(pre_in_thinking, tok0, steer_cfg),
+                done: false,
+            };
+            for p in (0..p_len).step_by(KV_BLK) { s.ensure_pages_for(&mut self.pool, p); }
+            s.ensure_pages_for(&mut self.pool, p_len - 1);
+            seqs.push(s);
+        }
+
+        // 3. Copy Engine's prefix KV -> each stream's paged KV & broadcast Engine's CS -> all B streams in 1 CB!
+        let swa_n = p_len.min(EXT);
+        let swa_p0 = p_len - swa_n;
+        let full_stride = p_len.div_ceil(KV_BLK).max(1);
+        let swa_pt_off = 0usize;
+        let full_pt_off = (batch_size * SWA_RING_BLKS).div_ceil(16) * 16;
+        let cs_off = full_pt_off + (batch_size * full_stride).div_ceil(16) * 16;
+        let meta_tmp = eng.gpu.buffer((cs_off + batch_size + 16) * 4);
+        let mp = meta_tmp.contents().as_ptr() as *mut u32;
+        unsafe {
+            for (b, s) in seqs.iter().enumerate() {
+                for (k, &pid) in s.swa_pages.iter().enumerate() { *mp.add(swa_pt_off + b * SWA_RING_BLKS + k) = pid; }
+                for (k, &pid) in s.full_pages.iter().enumerate() { *mp.add(full_pt_off + b * full_stride + k) = pid; }
+                *mp.add(cs_off + b) = s.cs_slot;
+            }
+        }
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&meta_tmp, 0, 7);
+        e.pso(&eng.gpu.pso("k_copy_kv_to_paged"));
+        e.buf(&eng.kv_swa.borrow(), 0, 3);
+        e.buf(&self.pool.swa, 0, 8);
+        for b in 0..batch_size {
+            let a_swa = CopyToPagedArgs {
+                n_pos: swa_n as u32, pos0: swa_p0 as u32, src_cap: eng.swa_cap.get() as u32, is_swa: 1,
+                pool_cap: self.pool.swa_cap as u32, pt_off: (swa_pt_off + b * SWA_RING_BLKS) as u32,
+                pt_mod: SWA_RING_BLKS as u32, suf0: swa_p0 as u32,
+            };
+            e.bytes(&a_swa, 5);
+            e.dispatch((swa_n, NKV, N_SWA), 32);
+        }
+        e.barrier();
+        e.buf(&eng.kv_full.borrow(), 0, 3);
+        e.buf(&self.pool.full, 0, 8);
+        for b in 0..batch_size {
+            let a_full = CopyToPagedArgs {
+                n_pos: p_len as u32, pos0: 0, src_cap: eng.full_cap.get() as u32, is_swa: 0,
+                pool_cap: self.pool.full_cap as u32, pt_off: (full_pt_off + b * full_stride) as u32,
+                pt_mod: SWA_RING_BLKS as u32, suf0: 0,
+            };
+            e.bytes(&a_full, 5);
+            e.dispatch((p_len, NKV, N_FULL), 32);
+        }
+        e.barrier();
+        let a_cs = CopyCsArgs { dst_off: cs_off as u32, n: batch_size as u32, max_batch: self.max_batch as u32, prefix_len: p_len as u32 };
+        e.pso(&eng.gpu.pso("k_broadcast_cs"));
+        e.buf(&eng.cs, 0, 4);
+        e.buf(&self.cs_pool, 0, 8);
+        e.bytes(&a_cs, 5);
+        e.dispatch((NCH.div_ceil(256), batch_size, N_SLOT), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        eng.release_batch();
+        eng.shrink_kv();
+        (seqs, prefix_taps, t0.elapsed())
+    }
+
+    /// Prefill `B` independent short prompts (each <= EXT) into paged KV + CS AND capture all 4 DFlare taps
+    /// into a single `[4][total_toks][E]` half buffer. Returns `(seqs, seq_tap_spans[(start, len)], taps_buf, dur)`.
+    pub fn prefill_for_spec_independent(
+        &mut self, prompts: &[Vec<u32>], max_new: usize, sample: Option<SampleCfg>,
+    ) -> (Vec<SeqSlot>, Vec<(usize, usize)>, Buf, Duration) {
+        assert!(!prompts.is_empty() && prompts.len() <= self.max_batch);
+        self.prefix = None;
+        let t0 = Instant::now();
+        let b_len = prompts.len();
+        let total_toks: usize = prompts.iter().map(|p| p.len()).sum();
+        let taps_all = self.eng.gpu.buffer(4 * total_toks * E * 2);
+        let mut spans = Vec::with_capacity(b_len);
+        let mut off = 0usize;
+        for p in prompts { spans.push((off, p.len())); off += p.len(); }
+
+        let mut seqs = Vec::with_capacity(b_len);
+        let mut cs_ids = Vec::with_capacity(b_len);
+        let (mut need_swa, mut need_full) = (0usize, 0usize);
+        let steer_cfg = self.eng.think_steer_cfg.get();
+        for (i, p) in prompts.iter().enumerate() {
+            assert!(!p.is_empty() && p.len() <= EXT && p.len() + max_new < self.max_ctx);
+            let cs = self.alloc_cs();
+            cs_ids.push(cs);
+            let pf = (p.len() + max_new + 8).div_ceil(KV_BLK);
+            need_full += pf;
+            need_swa += pf.min(SWA_RING_BLKS);
+            seqs.push(SeqSlot {
+                id: i, cs_slot: cs, pos: 0, suf: 0,
+                swa_pages: Vec::new(), full_pages: Vec::new(),
+                generated: Vec::new(), max_new, next_tok: 0,
+                in_thinking: scan_in_thinking(p, steer_cfg),
+                done: false,
+            });
+        }
+        self.zero_cs(&cs_ids);
+        let kv_bud = self.kv_budget();
+        self.pool.ensure_free(&self.eng.gpu, need_swa, need_full, kv_bud);
+
+        let need_slice = sample.is_some_and(|s| !s.greedy());
+        let chunk_lim = self.eng.chunk.min(512).min(total_toks.max(64));
+        let mut k = 0usize;
+        let mut tap_cursor = 0usize;
+        while k < b_len {
+            let mut items: Vec<(usize, usize, &[u32], bool)> = Vec::new();
+            let mut t_sum = 0usize;
+            while k < b_len {
+                let p = prompts[k].as_slice();
+                if t_sum > 0 && t_sum + p.len() > chunk_lim { break; }
+                items.push((k, 0, p, true));
+                t_sum += p.len();
+                k += 1;
+            }
+            let chunk_taps = self.eng.gpu.buffer(4 * t_sum * E * 2);
+            self.run_packed_chunk_with_taps(&mut seqs, &items, t_sum, sample, need_slice, Some(&chunk_taps));
+            unsafe {
+                let src = chunk_taps.contents().as_ptr() as *const u16;
+                let dst = taps_all.contents().as_ptr() as *mut u16;
+                for tap in 0..4 {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(tap * t_sum * E),
+                        dst.add((tap * total_toks + tap_cursor) * E),
+                        t_sum * E,
+                    );
+                }
+            }
+            tap_cursor += t_sum;
+        }
+        for s in seqs.iter_mut() {
+            let tok0 = s.next_tok;
+            s.in_thinking = step_in_thinking(s.in_thinking, tok0, steer_cfg);
+            s.generated.push(tok0);
+        }
+        (seqs, spans, taps_all, t0.elapsed())
+    }
+
+    fn run_packed_chunk_with_taps(
+        &mut self, slots: &mut [SeqSlot], items: &[(usize, usize, &[u32], bool)],
+        t_tot: usize, sample: Option<SampleCfg>, need_slice: bool, taps_out: Option<&Buf>,
+    ) {
+        let eng = self.eng;
+        let nseq = items.len();
+        let (mut need_swa, mut need_full) = (0usize, 0usize);
+        for &(si, p0, toks, _) in items {
+            let end_p = p0 + toks.len() - 1;
+            let (ns, nf) = slots[si].pages_needed_for(end_p);
+            need_swa += ns; need_full += nf;
+        }
+        let kv_bud = self.kv_budget();
+        self.pool.ensure_free(&eng.gpu, need_swa, need_full, kv_bud);
+        for &(si, p0, toks, _) in items {
+            for p in (p0..p0 + toks.len()).step_by(KV_BLK) { slots[si].ensure_pages_for(&mut self.pool, p); }
+            slots[si].ensure_pages_for(&mut self.pool, p0 + toks.len() - 1);
+        }
+        self.ensure_arena(t_tot, need_slice, true);
+
+        let mut qtiles: Vec<[u32; 4]> = Vec::new();
+        let mut finished_slots: Vec<usize> = Vec::new();
+        let mut last_indices: Vec<u32> = Vec::new();
+        let mut cur_t = 0usize;
+        for (s_idx, &(si, p0, toks, is_last)) in items.iter().enumerate() {
+            let mut off = 0usize;
+            while off < toks.len() {
+                let nq = (toks.len() - off).min(32);
+                qtiles.push([s_idx as u32, (cur_t + off) as u32, (p0 + off) as u32, nq as u32]);
+                off += nq;
+            }
+            if is_last {
+                finished_slots.push(si);
+                last_indices.push((cur_t + toks.len() - 1) as u32);
+            }
+            cur_t += toks.len();
+        }
+
+        let align16 = |x: usize| x.div_ceil(16) * 16;
+        let o_tok_pos = 0usize;
+        let o_tok_seq = o_tok_pos + align16(t_tot);
+        let o_seq_start = o_tok_seq + align16(t_tot);
+        let o_seq_len = o_seq_start + align16(nseq);
+        let o_seq_p0 = o_seq_len + align16(nseq);
+        let o_seq_cs = o_seq_p0 + align16(nseq);
+        let o_swa_pt = o_seq_cs + align16(nseq);
+        let o_full_pt = o_swa_pt + align16(nseq * SWA_RING_BLKS);
+        let o_qtiles = o_full_pt + align16(nseq * self.max_full_blks);
+        let o_last = o_qtiles + align16(qtiles.len() * 4);
+        let total_u32 = o_last + align16(last_indices.len().max(1));
+
+        let pmeta = eng.gpu.buffer(total_u32 * 4);
+        let ptoks = eng.gpu.buffer(t_tot * 4);
+        let out_tok_buf = eng.gpu.buffer(finished_slots.len().max(16) * 4);
+        let mp = pmeta.contents().as_ptr() as *mut u32;
+        let tp = ptoks.contents().as_ptr() as *mut i32;
+        unsafe {
+            let mut tc = 0usize;
+            for (s_idx, &(si, p0, toks, _)) in items.iter().enumerate() {
+                *mp.add(o_seq_start + s_idx) = tc as u32;
+                *mp.add(o_seq_len + s_idx) = toks.len() as u32;
+                *mp.add(o_seq_p0 + s_idx) = p0 as u32;
+                *mp.add(o_seq_cs + s_idx) = slots[si].cs_slot;
+                for (k, &pid) in slots[si].swa_pages.iter().enumerate() { *mp.add(o_swa_pt + s_idx * SWA_RING_BLKS + k) = pid; }
+                for (k, &pid) in slots[si].full_pages.iter().enumerate() { *mp.add(o_full_pt + s_idx * self.max_full_blks + k) = pid; }
+                for (j, &tk) in toks.iter().enumerate() {
+                    *tp.add(tc + j) = tk as i32;
+                    *mp.add(o_tok_pos + tc + j) = (p0 + j) as u32;
+                    *mp.add(o_tok_seq + tc + j) = s_idx as u32;
+                }
+                tc += toks.len();
+            }
+            for (q, qt) in qtiles.iter().enumerate() {
+                for j in 0..4 { *mp.add(o_qtiles + q * 4 + j) = qt[j]; }
+            }
+            for (i, &li) in last_indices.iter().enumerate() { *mp.add(o_last + i) = li; }
+        }
+
+        let d = self.da;
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&eng.w, 0, 0);
+        e.buf(&eng.pb, 0, 1);
+        e.buf(&self.act, 0, 2);
+        e.buf(&self.pool.swa, 0, 3);
+        e.buf(&self.cs_pool, 0, 4);
+        e.buf(&ptoks, 0, 6);
+        e.buf(&pmeta, 0, 7);
+        if let Some(tb) = taps_out { e.buf(tb, 0, 9); }
+
+        let cap_tap = |e: &Enc, src_off: u32, tap_idx: u32| {
+            if taps_out.is_some() {
+                let tc = TapCaptureArgs { src_off, tap_idx, t: t_tot as u32, stride: t_tot as u32 };
+                e.pso(&eng.gpu.pso("k_tap_capture_f16"));
+                e.bytes(&tc, 5);
+                e.dispatch((E.div_ceil(256), t_tot, 1), 256);
+                e.barrier();
+            }
+        };
+
+        let ea = EmbedArgs {
+            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
+        };
+        self.go(&e, C_EMBED, "k_embed", &ea, (t_tot, 1, 1), 256);
+
+        let pm = PackedMetaOffs {
+            tok_pos: o_tok_pos as u32, tok_seq: o_tok_seq as u32, seq_start: o_seq_start as u32, seq_len: o_seq_len as u32,
+            seq_p0: o_seq_p0 as u32, seq_cs: o_seq_cs as u32, swa_pt: o_swa_pt as u32, full_pt: o_full_pt as u32,
+            qtiles: o_qtiles as u32, nseq, n_qtiles: qtiles.len(),
+        };
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START {
+            if ip == 5 { cap_tap(&e, d.vec(cur), 0); }
+            cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            for ip in LOOP_START..LOOP_END {
+                if pass == 1 && ip == 11 { cap_tap(&e, d.vec(cur), 1); }
+                if pass == 2 && ip == 17 { cap_tap(&e, d.vec(cur), 2); }
+                cur = self.packed_layer(&e, t_tot, &pm, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+        }
+        for ip in LOOP_END..N_PHYS { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+
+        if taps_out.is_some() {
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
+            st_all.push(d.vec(cur));
+            let jo = eng.mix_job_off(&st_all, eng.output_res_query as i32, 1, &[d.fin], &[eng.output_norm as i32], E as u32);
+            self.mix_b(&e, C_OMIX, &[jo], t_tot);
+            cap_tap(&e, d.fin, 3);
+        }
+
+        let n_fin = finished_slots.len();
+        if n_fin > 0 {
+            let mut s_off = [0u32; 6];
+            let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
+            st.push(d.vec(cur));
+            for (i, &v) in st.iter().enumerate() { s_off[i] = v; }
+            let oma = OutMixGatherArgs {
+                n_s: st.len() as u32, s: n_fin as u32, s_off,
+                q_off: eng.output_res_query, norm_off: eng.output_norm, hout_off: d.fh, last_idx_off: o_last as u32,
+                eps: eng.eps, pad0: 0, pad1: 0, pad2: 0,
+            };
+            self.go(&e, C_OMIX, "k_out_mix_gather", &oma, (n_fin, 1, 1), 32);
+            e.buf(&out_tok_buf, 0, 6);
+            let w = &eng.output;
+            match sample {
+                Some(sc) if !sc.greedy() => {
+                    let mut vstart = 0usize;
+                    let mut first = true;
+                    while vstart < eng.n_vocab {
+                        let vcount = (eng.n_vocab - vstart).min(LM_VSLICE);
+                        let la = LmHeadArgs {
+                            w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                            n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.slice_buf,
+                            b: n_fin as u32, nvch: 0, vstart: vstart as u32, vcount: vcount as u32,
+                        };
+                        let tiles = vcount.div_ceil(64);
+                        if n_fin > 64 { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg8", &la, (n_fin.div_ceil(128), tiles, 1), 256); }
+                        else { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg4", &la, (1, tiles, 1), 128); }
+                        let tm = TopkMergeArgs {
+                            slice_off: d.slice_buf, vstart: vstart as u32, vcount: vcount as u32, topk_off: d.topk_buf,
+                            top_k: sc.top_k.clamp(1, 64) as u32, first_slice: first as u32, pad0: 0, pad1: 0,
+                        };
+                        self.go(&e, C_ARGMAX, "k_topk_merge", &tm, (n_fin, 1, 1), 256);
+                        vstart += vcount;
+                        first = false;
+                    }
+                    e.buf(&self.rng_buf, 0, 7);
+                    let sa = SampleBatchArgs {
+                        topk_off: d.topk_buf, top_k: sc.top_k.clamp(1, 64) as u32, out_base: 0, rng_off: 0,
+                        temp: sc.temp, top_p: sc.top_p, softcap: eng.softcap, pad: 0.0,
+                    };
+                    self.go(&e, C_ARGMAX, "k_sample_topk", &sa, (n_fin, 1, 1), 64);
+                }
+                _ => {
+                    let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
+                    let la = LmHeadArgs {
+                        w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                        n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
+                        b: n_fin as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
+                    };
+                    if n_fin > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (n_fin.div_ceil(128), nvch, 1), 256); }
+                    else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+                    let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
+                    self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (n_fin, 1, 1), 128);
+                }
+            }
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        for &(si, p0, toks, _) in items {
+            slots[si].pos = p0 + toks.len();
+            slots[si].suf = p0 + toks.len();
+        }
+        let otp = out_tok_buf.contents().as_ptr() as *const i32;
+        for (i, &si) in finished_slots.iter().enumerate() {
+            slots[si].next_tok = unsafe { *otp.add(i) as u32 };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn packed_spec_layer(
+        &self, e: &Enc, t: usize, pm: &PackedMetaOffs, slot: usize, ip: usize, cur: usize,
+        blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
+        scratch: &BatchSpecScratch, w: usize,
+    ) -> usize {
+        let eng = self.eng;
+        let l = &eng.layers[ip];
+        let d = self.da;
+        let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+        let es = E as u32;
+
+        // 1. Attention inputs
+        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
+        let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
+        st.push(d.vec(cur));
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = eng.mix_job_off(&st, l.attn_res_query, nq, &d.inp[..nq as usize], &[], es);
+            let mut jm = eng.mix_job_off(&[d.vec(b0), d.vec(b1)], lw.msg_query as i32, 4, &d.msg, &[], es);
+            if l.swa { ja.hcopy[0] = [d.cath[0] as i32, d.cath[1] as i32, d.cath[2] as i32]; }
+            else { for j in 0..3 { ja.hcopy[j][0] = d.cath[j] as i32; } }
+            for j in 0..4 { jm.hcopy[j][0] = (d.cath[j] + (E / 2) as u32) as i32; }
+            self.mix_b(e, C_MIXA, &[ja, jm], t);
+            let jobs: Vec<(usize, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { d.inp[0] } else { d.inp[j] }, d.msg[j], norms[j] as u32)).collect();
+            self.ctrl_b(e, lw, &jobs, t, &[d.xh[0], d.xh[1], d.xh[2]]);
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            let mut ja = eng.mix_job_off(&st, l.attn_res_query, nq, &d.inp[..nq as usize], &nn, es);
+            for q in 0..nq as usize { ja.hout[q] = d.xh[q] as i32; }
+            ja.nof32 = 0xF;
+            self.mix_b(e, C_MIXA, &[ja], t);
+        }
+
+        // 2. QKV projections
+        let xi: [usize; 3] = if ctl.is_some() || !l.swa { [0, 1, 2] } else { [0, 0, 0] };
+        let mut hs = vec![
+            Engine::hseg(&l.wq, d.xh[xi[0]], d.q), Engine::hseg(&l.wgate, d.xh[xi[0]], d.gate),
+            Engine::hseg(&l.wrel, d.xh[xi[0]], d.rel), Engine::hseg(&l.wsink, d.xh[xi[0]], d.sink),
+            Engine::hseg(&l.wk, d.xh[xi[1]], d.k), Engine::hseg(&l.wv, d.xh[xi[2]], d.v),
+        ];
+        hs[0].hout = 1; hs[1].hout = 1;
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+            hs.push(Engine::hseg(kp, d.xh[xi[1]], d.kdyn));
+            hs.push(Engine::hseg(vp, d.xh[xi[2]], d.vdyn));
+        }
+        self.gemm_h(e, C_QKV, &hs, t);
+
+        // 3. Fused Speculative K/V prep + K/V CS stash + GQA-packed 3x-less-KV verify attention!
+        let (is_swa, slot_idx) = eng.slot_kind[slot];
+        let pool_cap = if is_swa { self.pool.swa_cap } else { self.pool.full_cap };
+        if is_swa { e.buf(&self.pool.swa, 0, 3); } else { e.buf(&self.pool.full, 0, 3); }
+        let pt_off = if is_swa { pm.swa_pt } else { pm.full_pt };
+        let pt_stride = if is_swa { SWA_RING_BLKS } else { self.max_full_blks };
+        let ka = SpecKvPrepArgs {
+            t: t as u32, pool_cap: pool_cap as u32, slot_idx: slot_idx as u32, is_swa: is_swa as u32,
+            pt_stride: pt_stride as u32, pt_mod: SWA_RING_BLKS as u32,
+            tok_pos_off: pm.tok_pos, tok_seq_off: pm.tok_seq, seq_start_off: pm.seq_start, seq_p0_off: pm.seq_p0,
+            seq_cs_off: pm.seq_cs, pt_off, layer_slot: slot as u32, max_batch: self.max_batch as u32,
+            q_off: d.q, k_off: d.k, v_off: d.v, r_off: d.rel,
+            kdyn_off: if l.swa { -1 } else { d.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { d.vdyn as i32 },
+            qp_off: d.qp, rp_off: d.rp, kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
+            log_alpha: eng.log_alpha, log_floor: eng.log_floor,
+            w: w as u32, scratch_max_b: scratch.max_b as u32, scratch_max_w: scratch.max_w as u32, pad0: 0,
+        };
+        self.go(e, C_KVPREP, "k_spec_kvprep_b", &ka, (t, NKV, 1), 128);
+
+        let aa = SpecAttnGqaArgs {
+            pool_cap: pool_cap as u32, slot_idx: slot_idx as u32, is_swa: is_swa as u32,
+            pt_stride: pt_stride as u32, pt_mod: SWA_RING_BLKS as u32, pt_off, seq_p0_off: pm.seq_p0,
+            qp_off: d.qp, rp_off: d.rp, sink_off: d.sink, gate_off: d.gate, out_off: d.agh, relbias_w: l.rel_bias,
+            w: w as u32, pad0: 0, pad1: 0,
+        };
+        self.go(e, C_ATTN, "k_spec_attn_gqa_h", &aa, (pm.nseq, NKV, 1), 256);
+
+        // 4. wo + fused packed postconv & wo_y pre-conv stash!
+        self.gemm_h(e, C_WO, &[Engine::hseg(&l.wo, d.agh, d.wo_y)], t);
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let cv = SpecPostConvArgs {
+            y_off: d.wo_y, ldy: es, res_off: d.vec(cur), out_off: d.vec(mid),
+            layer_slot: slot as u32, branch: 2, max_batch: self.max_batch as u32, convw_t_off: l.attn_post_conv_t,
+            has_res: (!block_start) as u32, seq_start_off: pm.seq_start, seq_p0_off: pm.seq_p0, tok_seq_off: pm.tok_seq, seq_cs_off: pm.seq_cs,
+            t: t as u32, scratch_max_b: scratch.max_b as u32, scratch_max_w: scratch.max_w as u32,
+            ch_base: (2 * NKV * HD) as u32, pad0: 0, pad1: 0, pad2: 0,
+        };
+        self.go(e, C_WOPOST, "k_spec_postconv_b", &cv, (E / 256, t, 1), 256);
+        if block_start { blocks.push(cur); }
+
+        // 5. FFN input
+        let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect(); st.push(d.vec(mid));
+        if let Some(lw) = ctl {
+            let mut jf = eng.mix_job_off(&st, l.ffn_res_query as i32, 1, &[d.fin], &[], es);
+            jf.hcopy[0][0] = d.cath[3] as i32;
+            self.mix_b(e, C_MIXF, &[jf], t);
+            self.ctrl_b(e, lw, &[(3, d.fin, d.msg[3], l.ffn_norm)], t, &[d.fh]);
+        } else {
+            let mut jf = eng.mix_job_off(&st, l.ffn_res_query as i32, 1, &[d.fin], &[l.ffn_norm as i32], es);
+            jf.hout[0] = d.fh as i32;
+            jf.nof32 = 1;
+            self.mix_b(e, C_MIXF, &[jf], t);
+        }
+
+        // 6. MoE (WITH WS3P + QuaRot WHT32 dnQ4!) + combine + fused packed postconv & ffn_y pre-conv stash!
+        self.moe_4class(e, l, ip, slot, t, true);
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct MoeCombArgsLocal { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
+        let ca = MoeCombArgsLocal { yd_off: d.yd, inv_off: d.inv, sel_off: d.sel, out_off: d.ffn_y };
+        self.go(e, C_COMB2, "k_moe_comb_h", &ca, (t, E.div_ceil(1024), 1), 256);
+        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let cv = SpecPostConvArgs {
+            y_off: d.ffn_y, ldy: es, res_off: d.vec(mid), out_off: d.vec(out),
+            layer_slot: slot as u32, branch: 3, max_batch: self.max_batch as u32, convw_t_off: l.ffn_post_conv_t,
+            has_res: 1, seq_start_off: pm.seq_start, seq_p0_off: pm.seq_p0, tok_seq_off: pm.tok_seq, seq_cs_off: pm.seq_cs,
+            t: t as u32, scratch_max_b: scratch.max_b as u32, scratch_max_w: scratch.max_w as u32,
+            ch_base: (2 * NKV * HD + E) as u32, pad0: 0, pad1: 0, pad2: 0,
+        };
+        self.go(e, C_FFNPOST, "k_spec_postconv_b", &cv, (E / 256, t, 1), 256);
+        out
+    }
+
+    /// Execute one batched speculative verify pass for `B_act = active_ids.len()` active streams, each supplying `w = K + 1` tokens
+    /// (`cand_toks` length `B_act * w`, row-major `[a][j]`). Captures all 4 DFlare taps into `scratch.taps` (`stride = B_act * w`),
+    /// applies `WS3P + QuaRot WHT32 dnQ4 + L17-Coda`, and returns `(greedy_argmax[B_act*w], top64_rows[B_act*w], gpu_ms)`.
+    pub fn verify_spec_batch(
+        &mut self,
+        scratch: &mut BatchSpecScratch,
+        seqs: &mut [SeqSlot],
+        active_ids: &[usize],
+        cand_toks: &[u32],
+        w: usize,
+        greedy: bool,
+        top_k: usize,
+    ) -> (Vec<u32>, Vec<crate::spec::TopKLogits>, f64) {
+        let b_len = active_ids.len();
+        let t_tot = b_len * w;
+        assert!(b_len >= 1 && b_len <= scratch.max_b && w >= 1 && w <= scratch.max_w && cand_toks.len() == t_tot);
+
+        // Ensure KV pages cover up to pos + w - 1 for every active stream
+        let (mut need_swa, mut need_full) = (0usize, 0usize);
+        for &si in active_ids {
+            let (ns, nf) = seqs[si].pages_needed_for(seqs[si].suf + w - 1);
+            need_swa += ns; need_full += nf;
+        }
+        if need_swa > self.pool.free_swa_pages() || need_full > self.pool.free_full_pages() {
+            let kv_bud = self.kv_budget();
+            self.pool.ensure_free(&self.eng.gpu, need_swa, need_full, kv_bud);
+        }
+        for &si in active_ids {
+            for j in 0..w { let p = seqs[si].suf + j; seqs[si].ensure_pages_for(&mut self.pool, p); }
+        }
+        self.ensure_arena(t_tot, !greedy, true);
+
+        let eng = self.eng;
+        let align16 = |x: usize| x.div_ceil(16) * 16;
+        let o_tok_pos = 0usize;
+        let o_tok_seq = o_tok_pos + align16(t_tot);
+        let o_seq_start = o_tok_seq + align16(t_tot);
+        let o_seq_len = o_seq_start + align16(b_len);
+        let o_seq_p0 = o_seq_len + align16(b_len);
+        let o_seq_cs = o_seq_p0 + align16(b_len);
+        let o_seq_nacc = o_seq_cs + align16(b_len);
+        let o_steer = o_seq_nacc + align16(b_len);
+        let o_swa_pt = o_steer + align16(t_tot);
+        let o_full_pt = o_swa_pt + align16(b_len * SWA_RING_BLKS);
+        let o_qtiles = o_full_pt + align16(b_len * self.max_full_blks);
+        scratch.last_p0_off = o_seq_p0 as u32;
+        scratch.last_nacc_off = o_seq_nacc as u32;
+        scratch.last_cs_off = o_seq_cs as u32;
+
+        let mp = scratch.meta.contents().as_ptr() as *mut u32;
+        let tp = scratch.toks_in.contents().as_ptr() as *mut i32;
+        let steer_cfg = eng.think_steer_cfg.get();
+        unsafe {
+            for (b, &si) in active_ids.iter().enumerate() {
+                let s = &seqs[si];
+                let t0 = b * w;
+                *mp.add(o_seq_start + b) = t0 as u32;
+                *mp.add(o_seq_len + b) = w as u32;
+                *mp.add(o_seq_p0 + b) = s.pos as u32;
+                *mp.add(o_seq_cs + b) = s.cs_slot;
+                for (k, &pid) in s.swa_pages.iter().enumerate() { *mp.add(o_swa_pt + b * SWA_RING_BLKS + k) = pid; }
+                for (k, &pid) in s.full_pages.iter().enumerate() { *mp.add(o_full_pt + b * self.max_full_blks + k) = pid; }
+                *mp.add(o_qtiles + b * 4 + 0) = b as u32;
+                *mp.add(o_qtiles + b * 4 + 1) = t0 as u32;
+                *mp.add(o_qtiles + b * 4 + 2) = s.pos as u32;
+                *mp.add(o_qtiles + b * 4 + 3) = w as u32;
+                let mut in_think = s.in_thinking;
+                for j in 0..w {
+                    let tk = cand_toks[t0 + j];
+                    *tp.add(t0 + j) = tk as i32;
+                    *mp.add(o_tok_pos + t0 + j) = (s.pos + j) as u32;
+                    *mp.add(o_tok_seq + t0 + j) = b as u32;
+                    if j > 0 { in_think = step_in_thinking(in_think, tk, steer_cfg); }
+                    else if (steer_cfg.end_msg_id != 0 && tk == steer_cfg.end_msg_id)
+                        || (steer_cfg.text_id != 0 && tk == steer_cfg.text_id)
+                    {
+                        in_think = false;
+                    }
+                    let sc = if in_think { steer_cfg.scale } else { 0.0f32 };
+                    *mp.add(o_steer + t0 + j) = sc.to_bits();
+                }
+            }
+        }
+
+        let d = self.da;
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&eng.w, 0, 0);
+        e.buf(&eng.pb, 0, 1);
+        e.buf(&self.act, 0, 2);
+        e.buf(&self.pool.swa, 0, 3);
+        e.buf(&self.cs_pool, 0, 4);
+        e.buf(&scratch.toks_in, 0, 6);
+        e.buf(&scratch.meta, 0, 7);
+        e.buf(&scratch.cs_stash, 0, 8);
+        e.buf(&scratch.taps, 0, 9);
+
+        let cap_tap = |e: &Enc, src_off: u32, tap_idx: u32| {
+            let tc = TapCaptureArgs { src_off, tap_idx, t: t_tot as u32, stride: t_tot as u32 };
+            e.pso(&eng.gpu.pso("k_tap_capture_f16"));
+            e.bytes(&tc, 5);
+            e.dispatch((E.div_ceil(256), t_tot, 1), 256);
+            e.barrier();
+        };
+
+        let ea = EmbedArgs {
+            emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
+        };
+        self.go(&e, C_EMBED, "k_embed", &ea, (t_tot, 1, 1), 256);
+
+        let pm = PackedMetaOffs {
+            tok_pos: o_tok_pos as u32, tok_seq: o_tok_seq as u32, seq_start: o_seq_start as u32, seq_len: o_seq_len as u32,
+            seq_p0: o_seq_p0 as u32, seq_cs: o_seq_cs as u32, swa_pt: o_swa_pt as u32, full_pt: o_full_pt as u32,
+            qtiles: o_qtiles as u32, nseq: b_len, n_qtiles: b_len,
+        };
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START {
+            if ip == 5 { cap_tap(&e, d.vec(cur), 0); }
+            cur = self.packed_spec_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[], scratch, w);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            for ip in LOOP_START..LOOP_END {
+                if pass == 1 && ip == 11 { cap_tap(&e, d.vec(cur), 1); }
+                if pass == 2 && ip == 17 { cap_tap(&e, d.vec(cur), 2); }
+                cur = self.packed_spec_layer(&e, t_tot, &pm, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, scratch, w);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+        }
+        self.encode_l17_steer_batch(&e, t_tot, d.vec(cur), o_steer as u32, false);
+        e.buf(&scratch.cs_stash, 0, 8);
+        for ip in LOOP_END..N_PHYS {
+            cur = self.packed_spec_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[], scratch, w);
+        }
+
+        // Final output depth mix -> BOTH f32 d.fin (for tap 3 capture) AND half d.fh (for lm_head!)
+        let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
+        st.push(d.vec(cur));
+        let mut jo = eng.mix_job_off(&st, eng.output_res_query as i32, 1, &[d.fin], &[eng.output_norm as i32], E as u32);
+        jo.hout[0] = d.fh as i32;
+        jo.nof32 = 0;
+        self.mix_b(&e, C_OMIX, &[jo], t_tot);
+        cap_tap(&e, d.fin, 3);
+
+        // LM head: greedy fused register-argmax OR stochastic top-64 extraction
+        let out_w = &eng.output;
+        if greedy {
+            e.buf(&scratch.toks_out, 0, 6);
+            let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
+            let la = LmHeadArgs {
+                w_lo: out_w.off as u32, w_hi: (out_w.off >> 32) as u32, row_bytes: out_w.row_bytes, wtype: out_w.ty,
+                n_vocab: eng.n_vocab as u32, k: out_w.k, xh_off: d.fh, part_off: d.am_part,
+                b: t_tot as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
+            };
+            if t_tot > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (t_tot.div_ceil(128), nvch, 1), 256); }
+            else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+            let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
+            self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (t_tot, 1, 1), 128);
+        } else {
+            let tk_k = top_k.clamp(1, 64) as u32;
+            let mut vstart = 0usize;
+            let mut first = true;
+            while vstart < eng.n_vocab {
+                let vcount = (eng.n_vocab - vstart).min(LM_VSLICE);
+                let la = LmHeadArgs {
+                    w_lo: out_w.off as u32, w_hi: (out_w.off >> 32) as u32, row_bytes: out_w.row_bytes, wtype: out_w.ty,
+                    n_vocab: eng.n_vocab as u32, k: out_w.k, xh_off: d.fh, part_off: d.slice_buf,
+                    b: t_tot as u32, nvch: 0, vstart: vstart as u32, vcount: vcount as u32,
+                };
+                let tiles = vcount.div_ceil(64);
+                if t_tot > 64 { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg8", &la, (t_tot.div_ceil(128), tiles, 1), 256); }
+                else { self.go(&e, C_LMHEAD, "k_lmhead_slice_sg4", &la, (1, tiles, 1), 128); }
+                let tm = TopkMergeArgs {
+                    slice_off: d.slice_buf, vstart: vstart as u32, vcount: vcount as u32, topk_off: d.topk_buf,
+                    top_k: tk_k, first_slice: first as u32, pad0: 0, pad1: 0,
+                };
+                self.go(&e, C_ARGMAX, "k_topk_merge", &tm, (t_tot, 1, 1), 256);
+                vstart += vcount;
+                first = false;
+            }
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+
+        if greedy {
+            let p = scratch.toks_out.contents().as_ptr() as *const i32;
+            let ids: Vec<u32> = (0..t_tot).map(|i| unsafe { *p.add(i) as u32 }).collect();
+            (ids, Vec::new(), gpu_ms)
+        } else {
+            let tk_k = top_k.clamp(1, 64);
+            let p = unsafe { (self.act.contents().as_ptr() as *const f32).add(d.topk_buf as usize) };
+            let mut rows = Vec::with_capacity(t_tot);
+            for t in 0..t_tot {
+                let mut tk = crate::spec::TopKLogits::default();
+                tk.k = tk_k;
+                unsafe {
+                    let base = p.add(t * 128);
+                    for j in 0..tk_k {
+                        tk.vals[j] = *base.add(j);
+                        tk.ids[j] = (*base.add(64 + j)).to_bits();
+                    }
+                }
+                rows.push(tk);
+            }
+            (Vec::new(), rows, gpu_ms)
+        }
+    }
+
+    /// Encode exact per-stream conv state commit for `n_acc[0..b_len]` into an existing command encoder (0 sync!).
+    pub fn encode_commit_spec_cs(&self, e: &Enc, scratch: &BatchSpecScratch, b_len: usize, n_acc: &[usize]) {
+        assert_eq!(n_acc.len(), b_len);
+        if b_len == 0 { return; }
+        let mp = scratch.meta.contents().as_ptr() as *mut u32;
+        unsafe {
+            for (b, &na) in n_acc.iter().enumerate() {
+                *mp.add(scratch.last_nacc_off as usize + b) = na as u32;
+            }
+        }
+        let ca = SpecCsCommitArgs {
+            max_batch: scratch.max_b as u32, max_w: scratch.max_w as u32,
+            seq_p0_off: scratch.last_p0_off, seq_nacc_off: scratch.last_nacc_off, seq_cs_off: scratch.last_cs_off,
+            cs_max_batch: self.max_batch as u32, pad0: 0, pad1: 0,
+        };
+        e.pso(&self.eng.gpu.pso("k_spec_cs_commit"));
+        e.buf(&self.cs_pool, 0, 4);
+        e.buf(&scratch.meta, 0, 7);
+        e.buf(&scratch.cs_stash, 0, 8);
+        e.bytes(&ca, 5);
+        e.dispatch((NCH.div_ceil(256), b_len, N_SLOT), 256);
+    }
+
+    /// Commit exact per-stream conv states for `n_acc[0..B]` in ONE single GPU dispatch (`~0.15 ms`)!
+    pub fn commit_spec_cs(&self, scratch: &BatchSpecScratch, b_len: usize, n_acc: &[usize]) -> f64 {
+        if b_len == 0 { return 0.0; }
+        let cb = self.eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.encode_commit_spec_cs(&e, scratch, b_len, n_acc);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
+    }
+}
+
+pub struct BatchSpecScratch {
+    pub cs_stash: Buf,
+    pub taps: Buf,
+    pub meta: Buf,
+    pub toks_in: Buf,
+    pub toks_out: Buf,
+    pub max_b: usize,
+    pub max_w: usize,
+    pub(crate) last_p0_off: u32,
+    pub(crate) last_nacc_off: u32,
+    pub(crate) last_cs_off: u32,
 }
 
 struct PackedMetaOffs {
