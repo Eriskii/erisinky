@@ -9,7 +9,11 @@ pub struct SeatId(pub u32);
 
 /// Step boundary of the backing engine: hand it the seats that are live, get back their step results.
 pub trait Backend {
+    /// Reserve whatever the backing engine needs to hold this seat. `false` = it cannot.
+    fn reserve(&mut self, id: SeatId) -> bool;
     fn step(&mut self, live: &mut [SeatId]) -> Vec<u32>;
+    /// Give back whatever `reserve` took.
+    fn release(&mut self, id: SeatId);
 }
 
 /// Seat arena over a backing engine.
@@ -40,6 +44,9 @@ impl<B: Backend> Seats<B> {
             return Err(Refusal::AtCapacity { live: self.live.len(), capacity: self.capacity });
         }
         let id = SeatId(self.next_id);
+        if !self.backing.reserve(id) {
+            return Err(Refusal::BackendExhausted { live: self.live.len() });
+        }
         self.next_id += 1;
         self.live.push(id);
         Ok(id)
@@ -48,6 +55,7 @@ impl<B: Backend> Seats<B> {
     pub fn release(&mut self, id: SeatId) {
         if let Some(i) = self.live.iter().position(|s| *s == id) {
             self.live.remove(i);
+            self.backing.release(id);
         }
     }
 
@@ -80,12 +88,16 @@ impl<B: Backend> Seats<B> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     AtCapacity { live: usize, capacity: usize },
+    BackendExhausted { live: usize },
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::AtCapacity { live, capacity } => write!(f, "at capacity: {live} live of {capacity} seats"),
+            Refusal::BackendExhausted { live } => {
+                write!(f, "backend cannot hold another seat: {live} live")
+            }
         }
     }
 }
@@ -94,17 +106,37 @@ impl std::fmt::Display for Refusal {
 mod tests {
     use super::*;
 
-    struct FakeBackend;
+    struct FakeBackend {
+        reserved: usize,
+        limit: usize,
+    }
 
     impl Backend for FakeBackend {
+        fn reserve(&mut self, _id: SeatId) -> bool {
+            if self.reserved < self.limit {
+                self.reserved += 1;
+                true
+            } else {
+                false
+            }
+        }
+
         fn step(&mut self, live: &mut [SeatId]) -> Vec<u32> {
             vec![0u32; live.len()]
         }
+
+        fn release(&mut self, _id: SeatId) {
+            self.reserved = self.reserved.saturating_sub(1);
+        }
+    }
+
+    fn unlimited_backend() -> FakeBackend {
+        FakeBackend { reserved: 0, limit: usize::MAX }
     }
 
     #[test]
     fn admit_refuses_past_capacity_and_reports_what_happened() {
-        let mut seats = Seats::new(FakeBackend, 2);
+        let mut seats = Seats::new(unlimited_backend(), 2);
         assert!(seats.admit().is_ok(), "first seat must be admitted");
         assert!(seats.admit().is_ok(), "second seat must be admitted");
 
@@ -119,7 +151,7 @@ mod tests {
 
     #[test]
     fn cancel_waits_for_the_step_boundary() {
-        let mut seats = Seats::new(FakeBackend, 2);
+        let mut seats = Seats::new(unlimited_backend(), 2);
         let a = seats.admit().expect("first seat must be admitted");
         let b = seats.admit().expect("second seat must be admitted");
 
@@ -143,7 +175,7 @@ mod tests {
 
     #[test]
     fn a_released_seat_id_is_never_reissued_to_a_live_seat() {
-        let mut seats = Seats::new(FakeBackend, 3);
+        let mut seats = Seats::new(unlimited_backend(), 3);
         let mut ids = Vec::new();
         for _ in 0..3 {
             ids.push(seats.admit().expect("seat must be admitted"));
@@ -162,6 +194,29 @@ mod tests {
             "seat id {:?} was reissued while it was still live ({:?})",
             reissued,
             live_ids
+        );
+    }
+
+    #[test]
+    fn admit_refuses_when_the_backend_cannot_reserve_a_seat() {
+        let mut seats = Seats::new(FakeBackend { reserved: 0, limit: 1 }, 4);
+
+        assert!(seats.admit().is_ok(), "the backend can hold the first seat");
+
+        let second = seats.admit();
+        assert_eq!(second, Err(Refusal::BackendExhausted { live: 1 }));
+
+        assert_eq!(
+            seats.live_count(),
+            1,
+            "a refused admission must not become a live seat"
+        );
+
+        let third = seats.admit();
+        assert_eq!(
+            third,
+            Err(Refusal::BackendExhausted { live: 1 }),
+            "the refused attempt must not consume the backend's only slot"
         );
     }
 }
