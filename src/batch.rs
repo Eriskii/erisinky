@@ -2062,7 +2062,7 @@ struct PackedMetaOffs {
 mod pair_batch_tests {
     use super::{LmHeadArgs, PackedAttnArgs, PrefixAttnArgs, WoPostArgs, LM_VCHUNK};
     use crate::engine::accum_layout_tests::{bf16_to_f32, f16_to_f32, f32_to_f16, make_bf16, probe_gpu_layout, zbuf};
-    use crate::engine::{AccumLayout, GemmArgs, GSeg, E, HD, NH, NKV, NREL};
+    use crate::engine::{AccumLayout, GemmArgs, GSeg, E, EXT, HD, NH, NKV, NREL};
     use crate::metal::{Enc, Gpu};
     use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus};
 
@@ -2313,7 +2313,11 @@ mod pair_batch_tests {
             }
         }
         let buf_pre = gpu.buffer_with(bytes_of(&pre16));
-        let buf_pb = zbuf(&gpu, 1024); // relbias_w = 0: kernels take the pure dot-product path everywhere
+        // The attention kernels gate the relative bias on position (bias = dlo < EXT), not on the layer's
+        // relbias weight, so they read relb rows up to max seq_pos plus the fast-path tile span no matter
+        // what. A full EXT-window (+64-row tile margin) zeroed buffer keeps every read in bounds; zeros add
+        // nothing to a score, so the scalar mirror (pure dot product) stays exact.
+        let buf_pb = zbuf(&gpu, (EXT + 64) * NREL * 4);
         let pfa = PrefixAttnArgs { b: b_len as u32, pre_n: pre_n as u32, pre_p0: pre_p0 as u32, pre_cap: pre_cap as u32, k_base: 0, v_base: (NKV * pre_cap * HD) as u32, window,
                         qp_off, rp_off, sink_off, mlo_off, relbias_w: 0, seq_pos_off: 0, pad0: 0, pad1: 0, pad2: 0 };
         let runs: [(&str, fn(usize) -> usize); 3] = [("same-pos", |_| 64), ("small-spread", |t| 64 + t % 8), ("general", |t| 64 + t * 6)];
