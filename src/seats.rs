@@ -753,7 +753,14 @@ mod tests {
                 return None;
             }
             let need = request_page_cost(prompt.len(), max_new, self.max_ctx)?;
-            // Model the real eager tail reservation: the whole request's pages leave the free set now.
+            // Model `PagedKvPool::ensure_free`: grow the pool to cover any deficit before allocating, so a
+            // growable admission never underflows the free counts and committed bytes stay grown.
+            let add_swa = need.0.saturating_sub(self.free_swa);
+            let add_full = need.1.saturating_sub(self.free_full);
+            self.free_swa += add_swa;
+            self.free_full += add_full;
+            self.kv_bytes += add_swa * self.page_bytes.0 + add_full * self.page_bytes.1;
+            // The whole request's pages leave the free set now (the real eager tail reservation).
             self.free_swa -= need.0;
             self.free_full -= need.1;
             self.seat_pages.insert(id.0, need);
