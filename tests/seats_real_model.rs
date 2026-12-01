@@ -11,6 +11,7 @@
 
 use inkling::batch::{BatchEngine, KV_BLK, SWA_RING_BLKS};
 use inkling::engine::Engine;
+use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest};
 use inkling::seats::{RealSeatEngine, SeatBackend, SeatId, Sampling, NO_STOP};
 use inkling::tokenizer::Tokenizer;
 
@@ -151,4 +152,152 @@ fn a_second_seat_is_refused_when_the_kv_budget_cannot_hold_it() {
     // And it can still be retired exactly once.
     assert!(backend.close(a).is_some());
     assert!(backend.close(a).is_none());
+}
+
+// ------------------------------------------------------------------------------- concurrent driver
+
+/// Renders a token stream as the text it decodes to (byte-level pieces are joined before the lossy decode, so a
+/// multi-byte character split across two tokens still comes out whole).
+fn decoded(tk: &Tokenizer, toks: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    for &t in toks {
+        bytes.extend_from_slice(&tk.decode_bytes(t));
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Prints everything a failing concurrency assertion needs: the live-seat trace per tick and, per tag, the tokens
+/// received in tick order plus their decoded text.
+fn dump_side_by_side(tk: &Tokenizer, live_trace: &[usize], streams: &std::collections::BTreeMap<u64, Vec<u32>>) {
+    println!("live seats after each tick: {live_trace:?}");
+    for (tag, toks) in streams {
+        println!("tag {tag}: {} tokens {toks:?}\n  text: {:?}", toks.len(), decoded(tk, toks));
+    }
+}
+
+#[test]
+fn the_driver_serves_seats_side_by_side() {
+    let Some(path) = skip_line() else { return };
+
+    const NEW: usize = 6;
+    const TURNS: usize = 64;
+    const SEATS: u64 = 4;
+
+    let eng = Engine::load(&path, CTX);
+    let tk = Tokenizer::load(&eng.g);
+
+    // Four distinct, short prompts: different content is what makes a cross-talk failure visible.
+    let texts = [
+        "The capital of France in one word is",
+        "Roses are red and violets are blue",
+        "In a distant galaxy a small probe drifted",
+        "Count from one to ten:",
+    ];
+    let mut prompts = Vec::new();
+    for text in texts {
+        let p = tk.encode(text, true);
+        assert!(!p.is_empty() && p.len() <= 24, "prompt {text:?} must stay short, got {} tokens", p.len());
+        prompts.push(p);
+    }
+
+    let batch = new_engine(&eng, SEATS as usize, 8, 8);
+    let backend = SeatBackend::new(RealSeatEngine::new(batch), SEATS as usize, SEED);
+    let mut driver = SeatDriver::new(backend);
+    for (i, prompt) in prompts.into_iter().enumerate() {
+        let tag = i as u64;
+        let echo = driver.submit(SeatRequest { prompt, max_new: NEW, sampling: GREEDY, stop: NO_STOP, tag });
+        assert_eq!(echo, tag, "submit must echo the caller's tag");
+    }
+
+    let mut live_trace: Vec<usize> = Vec::new();
+    let mut max_live = 0usize;
+    // Per tag, the tokens as the driver emitted them (tick order), and the streams handed back by `Finished`.
+    let mut streams: std::collections::BTreeMap<u64, Vec<u32>> =
+        (0..SEATS).map(|tag| (tag, Vec::new())).collect();
+    let mut finished: std::collections::BTreeMap<u64, Vec<u32>> = std::collections::BTreeMap::new();
+    // Distinct tags that had emitted a token before the first `Finished` event of the whole run.
+    let mut token_tags_before_first_finish: Vec<u64> = Vec::new();
+    let mut first_finish_turn: Option<usize> = None;
+
+    for turn in 0..TURNS {
+        driver.tick();
+        let live = driver.live();
+        live_trace.push(live);
+        max_live = max_live.max(live);
+        for ev in driver.drain_events() {
+            match ev {
+                SeatEvent::Admitted { .. } => {}
+                SeatEvent::Token { tag, tok, .. } => {
+                    if first_finish_turn.is_none() && !token_tags_before_first_finish.contains(&tag) {
+                        token_tags_before_first_finish.push(tag);
+                    }
+                    streams.get_mut(&tag).expect("token for an unknown tag").push(tok);
+                }
+                SeatEvent::Finished { tag, produced, .. } => {
+                    first_finish_turn.get_or_insert(turn);
+                    finished.insert(tag, produced);
+                }
+                SeatEvent::Refused { tag, reason } => panic!("tag {tag} was refused: {reason:?}"),
+            }
+        }
+        if finished.len() == SEATS as usize && driver.live() == 0 {
+            break;
+        }
+    }
+
+    // Evidence for the run: every stream as text, and how many seats were held after each tick.
+    dump_side_by_side(&tk, &live_trace, &streams);
+    println!("max simultaneous live seats: {max_live}");
+    println!(
+        "tags that emitted a token before any seat finished: {token_tags_before_first_finish:?} (first finish after turn {:?})",
+        first_finish_turn
+    );
+
+    let mut problems: Vec<String> = Vec::new();
+
+    // 1. Every tag finished with a real stream, and it is the same stream the token events carried.
+    for tag in 0..SEATS {
+        match finished.get(&tag) {
+            None => problems.push(format!("tag {tag} never finished")),
+            Some(produced) => {
+                if produced.len() < 2 {
+                    problems.push(format!("tag {tag} produced fewer than 2 tokens: {produced:?}"));
+                }
+                if Some(produced) != streams.get(&tag) {
+                    problems.push(format!(
+                        "tag {tag} token events {:?} disagree with the finished stream {produced:?}",
+                        streams.get(&tag)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. All four seats were live at the same moment: the driver really ran the batch full.
+    if max_live != SEATS as usize {
+        problems.push(format!("max simultaneous live seats was {max_live}, expected {}", SEATS));
+    }
+
+    // 3. Streams genuinely interleaved: at least two seats emitted before any seat was retired. A serial server
+    //    would let one seat finish (and therefore emit its first token and its last) before the next started.
+    if token_tags_before_first_finish.len() < 2 {
+        problems.push(format!(
+            "only {:?} emitted a token before the first finish: the driver serialises seats",
+            token_tags_before_first_finish
+        ));
+    }
+
+    // 4. No seat echoes another's tokens.
+    for a in 0..SEATS {
+        for b in (a + 1)..SEATS {
+            if finished.get(&a).is_some() && finished.get(&a) == finished.get(&b) {
+                problems.push(format!(
+                    "tags {a} and {b} produced identical streams: {:?}",
+                    finished.get(&a)
+                ));
+            }
+        }
+    }
+
+    assert!(problems.is_empty(), "concurrent serving failed:\n  {}", problems.join("\n  "));
 }
