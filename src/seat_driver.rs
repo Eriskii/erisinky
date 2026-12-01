@@ -194,6 +194,14 @@ mod tests {
             self.page_cost
         }
 
+        fn prompt_fits(&self, _prompt_len: usize) -> bool {
+            true
+        }
+
+        fn kv_bytes(&self) -> usize {
+            0
+        }
+
         fn admit(&mut self, _id: SeatId, _prompt: &[u32], _max_new: usize, _seed: u64) -> Option<u32> {
             let mut log = self.log.borrow_mut();
             log.admits += 1;

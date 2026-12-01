@@ -111,6 +111,17 @@ pub trait SeatEngine {
     fn free_pages(&self) -> (usize, usize, usize);
     /// Pages one seat will consume for `max_new` new tokens plus its SWA ring, as (SWA, full).
     fn seat_page_cost(&self, max_new: usize) -> (usize, usize);
+    /// True only when this prompt can actually be prefilled: strictly shorter than the engine's context, with the
+    /// seat's own KV pages for it already free (or growable inside the KV budget).
+    ///
+    /// `open_with` asks this BEFORE `admit`, so `BatchEngine::prefill_packed`'s context assertion is unreachable
+    /// through the seat layer. The prompt's own pages are checked here; the decode tail's pages for `max_new` are
+    /// gated separately by `seat_page_cost(max_new)` in `open_with`, which runs against the same page snapshot.
+    fn prompt_fits(&self, prompt_len: usize) -> bool;
+    /// Bytes the KV pool currently commits (`PagedKvPool::bytes`): a zero-growth pool reports a constant, a pool
+    /// that had to page in more storage reports its new size. Lets a test watch growth and prove a release returns
+    /// the pages it took.
+    fn kv_bytes(&self) -> usize;
     /// Admit one seat as an independent sequence. `None` = the engine cannot hold it.
     fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, seed: u64) -> Option<u32>;
     /// One decode step over the live seats, in `live` order; returns logits per seat in the same order.
@@ -167,26 +178,35 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         (full.min(SWA_RING_BLKS), full)
     }
 
-    /// Returns the CS slot handed to this seat.
-    ///
-    /// `BatchEngine::prefill_packed` panics when its pages do not fit, so the seat layer must have gated it first.
-    /// This is a second, defensive check for the prompt's own pages + the pool growth they may need: a seat that
-    /// cannot be paged in here is refused instead of panicking.
-    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, _seed: u64) -> Option<u32> {
-        if self.slots.contains_key(&id.0) || prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
-            return None;
+    fn prompt_fits(&self, prompt_len: usize) -> bool {
+        // Strictly less than the engine's context: `prefill_packed` asserts exactly this for every prompt.
+        if prompt_len == 0 || prompt_len >= self.batch.max_ctx {
+            return false;
         }
-        // One CS slot per live sequence, and the pool cannot hold more sequences than max_batch.
-        if self.slots.len() >= self.batch.max_batch {
-            return None;
-        }
-        let need_full = prompt.len().div_ceil(KV_BLK);
+        let need_full = prompt_len.div_ceil(KV_BLK);
         let need_swa = need_full.min(SWA_RING_BLKS);
         let (free_swa, free_full, budget) = self.free_pages();
         let (swa_page, full_page) = self.page_bytes();
         let grow_bytes = need_swa.saturating_sub(free_swa) * swa_page
             + need_full.saturating_sub(free_full) * full_page;
-        if grow_bytes > budget.saturating_sub(self.batch.pool.bytes()) {
+        grow_bytes <= budget.saturating_sub(self.batch.pool.bytes())
+    }
+
+    fn kv_bytes(&self) -> usize {
+        self.batch.pool.bytes()
+    }
+
+    /// Returns the CS slot handed to this seat.
+    ///
+    /// `BatchEngine::prefill_packed` asserts the context bound and panics when its pages do not fit, so the seat
+    /// layer must have gated it first (`open_with` asks `prompt_fits`). This repeat check is defensive: a seat that
+    /// cannot be paged in here is refused instead of panicking.
+    fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, _seed: u64) -> Option<u32> {
+        if self.slots.contains_key(&id.0) || !self.prompt_fits(prompt.len()) {
+            return None;
+        }
+        // One CS slot per live sequence, and the pool cannot hold more sequences than max_batch.
+        if self.slots.len() >= self.batch.max_batch {
             return None;
         }
         let (mut slots, _, _) = self.batch.prefill_packed(&[(id.0 as usize, prompt, max_new)], None);
@@ -308,6 +328,11 @@ impl<E: SeatEngine> SeatBackend<E> {
         if self.seats.len() >= self.capacity || self.seats.contains_key(&(id.0 as usize)) {
             return false;
         }
+        // A prompt the engine cannot prefill is refused here, never handed to `admit`: an over-long prompt must
+        // come back as `false`, not panic inside `prefill_packed`'s context assertion.
+        if !self.engine.prompt_fits(prompt.len()) {
+            return false;
+        }
         let (need_swa, need_full) = self.engine.seat_page_cost(max_new);
         let (free_swa, free_full, _budget_bytes) = self.engine.free_pages();
         if need_swa > free_swa || need_full > free_full {
@@ -331,6 +356,11 @@ impl<E: SeatEngine> SeatBackend<E> {
             },
         );
         true
+    }
+
+    /// Bytes the engine's KV pool currently commits (see `SeatEngine::kv_bytes`): the memory evidence a test reads.
+    pub fn kv_bytes(&self) -> usize {
+        self.engine.kv_bytes()
     }
 
     pub fn run(&self, id: SeatId) -> &SeatRun {
@@ -540,6 +570,10 @@ mod tests {
         free_full: usize,
         budget: usize,
         page_cost: (usize, usize),
+        prompt_fits: bool,
+        kv_bytes: usize,
+        seat_bytes: usize,
+        admitted: std::collections::BTreeSet<u32>,
         admit_allows: bool,
         spread: bool,
         vocab: usize,
@@ -555,6 +589,10 @@ mod tests {
                 free_full: usize::MAX,
                 budget: usize::MAX,
                 page_cost: (2, 1),
+                prompt_fits: true,
+                kv_bytes: 0,
+                seat_bytes: 64 * 1024,
+                admitted: std::collections::BTreeSet::new(),
                 admit_allows: true,
                 spread: false,
                 vocab: 100,
@@ -589,9 +627,23 @@ mod tests {
             self.page_cost
         }
 
-        fn admit(&mut self, _id: SeatId, _prompt: &[u32], _max_new: usize, _seed: u64) -> Option<u32> {
+        fn prompt_fits(&self, _prompt_len: usize) -> bool {
+            self.prompt_fits
+        }
+
+        fn kv_bytes(&self) -> usize {
+            self.kv_bytes
+        }
+
+        fn admit(&mut self, id: SeatId, _prompt: &[u32], _max_new: usize, _seed: u64) -> Option<u32> {
             self.admits += 1;
-            if self.admit_allows { Some(0) } else { None }
+            if self.admit_allows {
+                self.admitted.insert(id.0);
+                self.kv_bytes += self.seat_bytes;
+                Some(0)
+            } else {
+                None
+            }
         }
 
         fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
@@ -614,6 +666,10 @@ mod tests {
         }
 
         fn retire(&mut self, id: SeatId) {
+            // Only a seat that is actually live gives its pages back: a repeated retire must not subtract twice.
+            if self.admitted.remove(&id.0) {
+                self.kv_bytes = self.kv_bytes.saturating_sub(self.seat_bytes);
+            }
             *self.retires.entry(id.0).or_insert(0) += 1;
         }
     }
@@ -745,5 +801,62 @@ mod tests {
         assert!(backend.open(b, &[9], 4), "the capacity freed by a close must seat a new one");
         assert_eq!(backend.seats().count(), 1);
         assert_eq!(backend.engine.admits, 2, "two successful admissions, one per opened seat");
+    }
+
+    #[test]
+    fn an_over_long_prompt_is_refused_instead_of_panicking() {
+        // The engine says this prompt cannot be prefilled (it is at/over the context bound).
+        let fake = FakeSeatEngine { prompt_fits: false, ..Default::default() };
+        let mut backend = SeatBackend::new(fake, 4, 0);
+
+        assert!(
+            !backend.open(SeatId(1), &[1, 2, 3, 4, 5], 8),
+            "a prompt the engine cannot prefill must be refused, not admitted"
+        );
+        assert_eq!(backend.seats().count(), 0, "a refused prompt must leave no seat behind");
+        assert_eq!(backend.engine.retire_count(SeatId(1)), 0, "nothing was opened, so nothing may be retired");
+        assert_eq!(
+            backend.engine.admits, 0,
+            "the prompt must be refused before it is handed to admit: admit is where the prefill panics"
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_fits_is_admitted() {
+        // Control for the test above: the guard must not silently refuse every prompt.
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 4, 0);
+
+        assert!(
+            backend.open(SeatId(1), &[1, 2, 3, 4, 5], 8),
+            "a prompt the engine reports as fitting must be admitted"
+        );
+        assert_eq!(backend.seats().count(), 1, "an admitted prompt must leave one live seat");
+        assert_eq!(backend.engine.admits, 1, "the admitted prompt must reach the engine");
+    }
+
+    #[test]
+    fn releasing_a_seat_returns_its_pages() {
+        const SEAT_BYTES: usize = 96 * 1024;
+        let fake = FakeSeatEngine { seat_bytes: SEAT_BYTES, ..Default::default() };
+        let mut backend = SeatBackend::new(fake, 2, 1);
+        let id = SeatId(2);
+
+        let before = backend.kv_bytes();
+        assert!(backend.open(id, &[1, 2, 3], 8), "the seat must be admitted");
+        assert_eq!(
+            backend.kv_bytes(),
+            before + SEAT_BYTES,
+            "admission must grow the pool by the seat's own bytes"
+        );
+
+        assert!(backend.close(id).is_some(), "closing an open seat must hand back its state");
+        assert_eq!(backend.kv_bytes(), before, "closing must hand every page back");
+
+        assert!(backend.close(id).is_none(), "closing a seat twice must be a no-op");
+        assert_eq!(
+            backend.kv_bytes(),
+            before,
+            "a second close must not subtract the seat's pages twice"
+        );
     }
 }
