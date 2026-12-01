@@ -110,6 +110,7 @@ pub struct SampleCfg {
     pub temp: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub softcap: f32,
     pub seed: u64,
 }
 impl SampleCfg {
@@ -859,7 +860,7 @@ impl<'a> BatchEngine<'a> {
                 e.buf(&self.rng_buf, 0, 7);
                 let sa = SampleBatchArgs {
                     topk_off: d.topk_buf, top_k: sc.top_k.clamp(1, 64) as u32, out_base: 0, rng_off: 0,
-                    temp: sc.temp, top_p: sc.top_p, softcap: eng.softcap, pad: 0.0,
+                    temp: sc.temp, top_p: sc.top_p, softcap: sc.softcap, pad: 0.0,
                 };
                 self.go(&e, C_ARGMAX, "k_sample_topk", &sa, (b_len, 1, 1), 64);
             }
@@ -1136,7 +1137,7 @@ impl<'a> BatchEngine<'a> {
         last.unwrap().waitUntilCompleted();
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
-                let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
+                let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, sc.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
                 smp.sample(self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
@@ -1371,7 +1372,7 @@ impl<'a> BatchEngine<'a> {
                     e.buf(&self.rng_buf, 0, 7);
                     let sa = SampleBatchArgs {
                         topk_off: d.topk_buf, top_k: sc.top_k.clamp(1, 64) as u32, out_base: 0, rng_off: 0,
-                        temp: sc.temp, top_p: sc.top_p, softcap: eng.softcap, pad: 0.0,
+                        temp: sc.temp, top_p: sc.top_p, softcap: sc.softcap, pad: 0.0,
                     };
                     self.go(&e, C_ARGMAX, "k_sample_topk", &sa, (n_fin, 1, 1), 64);
                 }
@@ -1575,7 +1576,7 @@ impl<'a> BatchEngine<'a> {
         for b in 0..batch_size {
             let tok0 = match sample {
                 Some(sc) if !sc.greedy() => {
-                    let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
+                    let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, sc.softcap, sc.seed.wrapping_add(b as u64 * 0x9E37_79B9_7F4A_7C15));
                     smp.sample(&first_logits)
                 }
                 _ => first_tok,

@@ -27,6 +27,20 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        // Greedy is the strict argmax, before any top-k division or random draw: at temp == 0 the softmax below
+        // would divide by zero, and top_k > 1 must not turn greedy into a draw. Strict `>` keeps the lowest index
+        // on ties, matching the GPU argmax.
+        if self.greedy() {
+            let mut best = 0u32;
+            let mut best_x = f32::NEG_INFINITY;
+            for (i, &x) in logits.iter().enumerate() {
+                if x > best_x {
+                    best_x = x;
+                    best = i as u32;
+                }
+            }
+            return best;
+        }
         // top-k on raw logits (softcap is monotonic, so the order is the same)
         let k = self.top_k.min(logits.len());
         self.cand.clear();
@@ -58,5 +72,28 @@ impl Sampler {
         let mut r = self.next_f32() * total;
         for i in 0..n { r -= p[i]; if r <= 0.0 { return self.cand[i].1; } }
         self.cand[n - 1].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_with_top_k_above_one_is_still_argmax() {
+        let mut s = Sampler::new(0.0, 3, 1.0, 0.0, 42);
+        assert_eq!(s.sample(&[1.0, 3.0, 2.0]), 1, "temp 0 must pick the argmax, not draw among the top-k");
+    }
+
+    #[test]
+    fn greedy_keeps_the_lowest_index_on_ties() {
+        let mut s = Sampler::new(0.0, 4, 1.0, 0.0, 0);
+        assert_eq!(s.sample(&[2.0, 5.0, 5.0, 1.0]), 1);
+    }
+
+    #[test]
+    fn non_greedy_sampling_still_draws_from_the_top_k() {
+        let mut s = Sampler::new(1.0, 1, 1.0, 0.0, 7);
+        assert_eq!(s.sample(&[1.0, 3.0, 2.0]), 1, "top-k 1 at positive temp is the single candidate");
     }
 }

@@ -3,6 +3,8 @@ use inkling::engine::{self, Engine};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
+use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest, SeatStats};
+use inkling::seats::{self, RealSeatEngine, SeatBackend};
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
@@ -24,6 +26,7 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
+  seats             serve independent seats side by side, streaming each seat's tokens (-b N, -p TEXT or --prompts FILE; --stats for a prefill/decode summary)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -52,6 +55,7 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
+  --stats           seats: print one prefill/decode summary line to stderr when the run ends
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
@@ -61,11 +65,11 @@ options:
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
-    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
+    batch: String, batch_set: bool, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
-    kv_bits: u32, topk_pages: usize,
+    kv_bits: u32, topk_pages: usize, seed_set: bool, stats: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -75,14 +79,14 @@ fn parse() -> (String, Opts) {
     let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
-                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
+                       batch: "64".into(), batch_set: false, prompts_file: String::new(), shared: false, independent: false, max_mem: None,
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, seed_set: false, stats: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -106,7 +110,7 @@ fn parse() -> (String, Opts) {
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "--prompts" => o.prompts_file = v(),
-            "-b" | "--batch" => o.batch = v(),
+            "-b" | "--batch" => { o.batch = v(); o.batch_set = true; }
             "--shared" => o.shared = true,
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
@@ -120,9 +124,10 @@ fn parse() -> (String, Opts) {
             "--temp" => { o.temp = v().parse().unwrap(); o.temp_set = true; }
             "--top-p" => o.top_p = v().parse().unwrap(),
             "--top-k" => o.top_k = v().parse().unwrap(),
-            "--seed" => o.seed = v().parse().unwrap(),
+            "--seed" => { o.seed = v().parse().unwrap(); o.seed_set = true; }
             "--greedy" => { o.temp = 0.0; o.temp_set = true; }
             "--hide-thinking" => o.hide_thinking = true,
+            "--stats" => o.stats = true,
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
@@ -685,6 +690,7 @@ fn main() {
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
         "batch" => run_batch(&o),
+        "seats" => { if let Err(e) = run_seats(&o) { eprintln!("error: {e}"); std::process::exit(1); } }
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
@@ -732,7 +738,7 @@ fn run_batch(o: &Opts) {
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let n = if o.n_set { o.n } else { 256 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed }) };
     let need_slice = sample.is_some();
     let (results, stats) = if !o.prompts_file.is_empty() {
         let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
@@ -779,6 +785,138 @@ fn run_batch(o: &Opts) {
     );
 }
 
+/// Default seat-layer seed: fixed, so a `seats` run is reproducible unless `--seed` overrides it.
+const SEATS_SEED: u64 = 0x5EED_5EED;
+
+/// `seats`: drive the seat layer from a terminal and stream each seat's tokens as they arrive.
+fn run_seats(o: &Opts) -> Result<(), String> {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+
+    // -b is overloaded across subcommands (its struct default is "64" for `batch`), so only an explicit -b selects
+    // the seat capacity; otherwise the seat layer's own measured default applies.
+    let capacity = if o.batch_set {
+        o.batch.split(',').next().unwrap_or("").trim().parse::<usize>()
+            .map_err(|e| format!("bad -b value {:?}: {e}", o.batch))?
+    } else {
+        seats::DEFAULT_CAPACITY
+    }
+    .max(1);
+
+    // Reuse run_batch's prompt convention: a file of one prompt per line wins, else a single -p/-f prompt.
+    let raw_prompts: Vec<String> = if !o.prompts_file.is_empty() {
+        std::fs::read_to_string(&o.prompts_file)
+            .map_err(|e| format!("read prompts file {}: {e}", o.prompts_file))?
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    } else {
+        vec![o.prompt.clone()]
+    };
+    if raw_prompts.is_empty() {
+        return Err(format!("no prompts in {}", o.prompts_file));
+    }
+    let prompts: Vec<Vec<u32>> = raw_prompts.iter().map(|p| {
+        let text = if o.raw { p.clone() } else { first_turn(o, p) };
+        tk.encode(&text, true)
+    }).collect();
+
+    let n = if o.n_set { o.n } else { 256 };
+    let seed = if o.seed_set { o.seed } else { SEATS_SEED };
+    let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(64);
+    let per_seat_blocks = (max_p + n).div_ceil(batch::KV_BLK);
+    let init_full = capacity.min(prompts.len()) * per_seat_blocks;
+    let init_swa = capacity.min(prompts.len()) * per_seat_blocks.min(batch::SWA_RING_BLKS);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
+    // need_slice: seats sample from full logits on the CPU, so the decode slice arena must exist.
+    let be = BatchEngine::try_new(&eng, capacity, o.ctx, init_swa, init_full, true, max_mem)?;
+    let backend = SeatBackend::new(RealSeatEngine::new(be), capacity, seed);
+    let mut driver = SeatDriver::new(backend);
+
+    // The CLI's own sampling options and the tokenizer's EOS drive seats exactly as they drive `run`.
+    let sampling = seats::Sampling { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap };
+    for (i, prompt) in prompts.iter().enumerate() {
+        driver.submit(SeatRequest {
+            prompt: prompt.clone(),
+            max_new: n,
+            sampling,
+            stop: tk.eos,
+            tag: i as u64,
+        });
+    }
+
+    // A turn is one batched step; admission of each wave costs a tick too. The cap keeps a stalled run finite.
+    let waves = prompts.len().div_ceil(capacity).max(1);
+    let max_turns = (n + 16).saturating_mul(waves + 1);
+    let mut renderers: Vec<Renderer> = (0..prompts.len()).map(|_| Renderer::new(!o.hide_thinking, o.raw)).collect();
+    let mut started = vec![false; prompts.len()];
+    let mut out = std::io::stdout();
+
+    // `--stats` accounting: prompt tokens count only for requests actually admitted, never for refused ones.
+    let mut prompt_tokens = 0usize;
+    let (mut admitted, mut finished, mut refused) = (0usize, 0usize, 0usize);
+    let mut peak_kv_bytes = 0usize;
+
+    let mut turns = 0usize;
+    while !driver.is_quiet() {
+        if turns >= max_turns {
+            eprintln!("[seats] turn cap {max_turns} reached with {} seat(s) still live", driver.live());
+            break;
+        }
+        driver.tick();
+        turns += 1;
+        peak_kv_bytes = peak_kv_bytes.max(driver.backend().kv_bytes());
+        for ev in driver.drain_events() {
+            match ev {
+                SeatEvent::Admitted { tag, .. } => {
+                    admitted += 1;
+                    prompt_tokens += prompts[tag as usize].len();
+                }
+                SeatEvent::Token { tag, tok, .. } => {
+                    if !started[tag as usize] {
+                        started[tag as usize] = true;
+                        write!(out, "[{tag}] ").map_err(|e| e.to_string())?;
+                    }
+                    // The terminal EOS ends the run; it is not output text.
+                    if tok != tk.eos {
+                        renderers[tag as usize].push(&tk, tok, &mut out);
+                    }
+                }
+                SeatEvent::Finished { tag, produced, .. } => {
+                    renderers[tag as usize].end(&mut out);
+                    writeln!(out, "\n[{tag} done] {} tokens", produced.len()).map_err(|e| e.to_string())?;
+                    out.flush().ok();
+                    finished += 1;
+                }
+                SeatEvent::Refused { tag, reason } => {
+                    refused += 1;
+                    eprintln!("[{tag} refused] {reason:?}");
+                }
+            }
+        }
+    }
+
+    if o.stats {
+        let stats = SeatStats {
+            seats_admitted: admitted,
+            seats_finished: finished,
+            seats_refused: refused,
+            tokens: driver.tokens_emitted(),
+            prefill: driver.prefill_time(),
+            decode: driver.decode_time(),
+            seat_decode: driver.seat_decode_time(),
+            prompt_tokens,
+            peak_kv_bytes,
+        };
+        eprintln!("{}", stats.summary_line());
+    }
+    if refused > 0 {
+        return Err(format!("{refused} request(s) refused"));
+    }
+    if !driver.is_quiet() {
+        return Err(format!("turn cap {max_turns} exhausted with work remaining"));
+    }
+    Ok(())
+}
+
 fn bench_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
@@ -787,7 +925,7 @@ fn bench_batch(o: &Opts) {
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let base_toks = tk.encode(&text, true);
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
-    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
+    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed }) };
     let need_slice = sample.is_some();
     let shared_mode = !o.independent;
     println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, sampling={}, mem_cap={:.2} GiB",
@@ -952,7 +1090,7 @@ fn check_batch(o: &Opts) {
         let match_am = fused_am.iter().zip(&ref_am).filter(|(a, b)| a == b).count();
         println!("  fused k_lmhead_argmax exact match: {match_am}/{b_test} (stream 0: {} vs {})", fused_am[0], ref_am[0]);
 
-        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, seed: 42 };
+        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, softcap: eng.softcap, seed: 42 };
         let sampled = be2.step_tokens(&mut s_am, Some(sc));
         let in_range = sampled.iter().all(|&t| (t as usize) < nv);
         let mut uniq = sampled.clone(); uniq.sort(); uniq.dedup();
@@ -967,7 +1105,7 @@ fn prof_batch(o: &Opts) {
     let shared = o.shared || !o.independent;
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let sample = if std::env::args().any(|a| a == "--temp") && o.temp > 0.0 {
-        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed })
+        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, softcap: eng.softcap, seed: o.seed })
     } else { None };
     let suf_pos = if shared { 16usize } else { ctx_pos.max(16) };
     let pages_full = b * (suf_pos + 1).div_ceil(batch::KV_BLK) + 16;
