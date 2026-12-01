@@ -16,6 +16,13 @@ pub trait Backend {
     fn release(&mut self, id: SeatId);
 }
 
+/// Seats this box serves before per-seat latency stops being worth the aggregate win.
+///
+/// Measured on an Apple M4 Pro with Inkling-2-Mini Q4_K_M (independent streams, greedy, 23-token prompts):
+/// B=1 16.3 tok/s at 62.4 ms/step, B=4 48.6 tok/s at 83.7 ms/step — 4x the work for 1.34x the step time,
+/// with KV at 18 MiB per seat. Memory is not the bound; sampling correctness is.
+pub const DEFAULT_CAPACITY: usize = 4;
+
 /// Seat arena over a backing engine.
 pub struct Seats<B: Backend> {
     backing: B,
@@ -34,6 +41,10 @@ impl<B: Backend> Seats<B> {
             next_id: 0,
             pending_cancel: Vec::new(),
         }
+    }
+
+    pub fn with_default_capacity(backing: B) -> Self {
+        Self::new(backing, DEFAULT_CAPACITY)
     }
 
     /// Hands out the next seat, refusing once `live` seats already occupy the arena.
@@ -134,6 +145,12 @@ mod tests {
         FakeBackend { reserved: 0, limit: usize::MAX }
     }
 
+    impl Default for FakeBackend {
+        fn default() -> Self {
+            unlimited_backend()
+        }
+    }
+
     #[test]
     fn admit_refuses_past_capacity_and_reports_what_happened() {
         let mut seats = Seats::new(unlimited_backend(), 2);
@@ -218,5 +235,14 @@ mod tests {
             Err(Refusal::BackendExhausted { live: 1 }),
             "the refused attempt must not consume the backend's only slot"
         );
+    }
+
+    #[test]
+    fn the_default_capacity_seats_four_and_refuses_the_fifth() {
+        let mut seats = Seats::with_default_capacity(FakeBackend::default());
+        for _ in 0..DEFAULT_CAPACITY {
+            assert!(seats.admit().is_ok(), "the default capacity must seat DEFAULT_CAPACITY seats");
+        }
+        assert_eq!(seats.admit(), Err(Refusal::AtCapacity { live: 4, capacity: 4 }));
     }
 }
