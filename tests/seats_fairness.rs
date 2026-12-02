@@ -8,8 +8,12 @@
 //! test checks — the arrival is admitted, it is spread over several ticks rather than swallowed in one, and every
 //! running seat keeps emitting throughout.
 //!
+//! These tests need the GGUF weights, so they are opt-in: `#[ignore = "requires INK_MODEL"]` keeps them out of a
+//! normal `cargo test`, and the `INK_MODEL` path guard still skips (instead of failing) when the variable is unset.
+//! Run them SERIALLY (each `Engine::load` maps 16 GiB):
+//!
 //! ```text
-//! INK_MODEL=/path/to/Inkling-2-Mini-Q4_K_M.gguf cargo test --release --test seats_fairness -- --nocapture
+//! INK_MODEL=/path/to/Inkling-2-Mini-Q4_K_M.gguf cargo test --release --test seats_fairness -- --ignored --test-threads=1 --nocapture
 //! ```
 
 use std::collections::BTreeMap;
@@ -82,6 +86,7 @@ fn drain<E: inkling::seats::SeatEngine>(
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn an_arrival_costs_the_live_seats_its_prefill() {
     let Some(path) = skip_line() else { return };
 
@@ -219,6 +224,7 @@ fn an_arrival_costs_the_live_seats_its_prefill() {
 /// ticks (and wastes more dispatch overhead), a larger one does the reverse. This profiles the trade so the default is
 /// a measured choice rather than a guess. Assertions stay structural; the table is the deliverable.
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn the_prefill_window_trades_tick_latency_against_total_cost() {
     let Some(path) = skip_line() else { return };
 

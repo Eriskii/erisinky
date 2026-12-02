@@ -10,8 +10,12 @@
 //! sensitivity is real and is reported, not asserted: at `INK_CHUNK=4096` a 963-token dispatch and a 128-token
 //! dispatch disagree by ~0.5 logits, which changes sampled tokens while leaving the argmax alone.
 //!
+//! These tests need the GGUF weights, so they are opt-in: `#[ignore = "requires INK_MODEL"]` keeps them out of a
+//! normal `cargo test`, and the `INK_MODEL` path guard still skips (instead of failing) when the variable is unset.
+//! Run them SERIALLY (each `Engine::load` maps 16 GiB):
+//!
 //! ```text
-//! INK_MODEL=/path/to/Inkling-2-Mini-Q4_K_M.gguf cargo test --release --test seats_prefill_window -- --nocapture
+//! INK_MODEL=/path/to/Inkling-2-Mini-Q4_K_M.gguf cargo test --release --test seats_prefill_window -- --ignored --test-threads=1 --nocapture
 //! ```
 
 use inkling::batch::BatchEngine;
@@ -68,6 +72,7 @@ fn argmax(v: &[f32]) -> (usize, f32) {
 }
 
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn a_windowed_prefill_is_the_same_prefill_as_one_shot() {
     let Some(path) = skip_line() else { return };
 
@@ -106,6 +111,7 @@ fn a_windowed_prefill_is_the_same_prefill_as_one_shot() {
 /// The same prompt through the serving driver, both window sizes, so the seat layer's own path is covered (not just
 /// `RealSeatEngine::open_chunk`).
 #[test]
+#[ignore = "requires INK_MODEL"]
 fn the_driver_streams_the_same_tokens_for_both_window_sizes() {
     let Some(path) = skip_line() else { return };
 
