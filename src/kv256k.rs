@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2335,6 +2335,7 @@ impl SparseMetaLayout {
 }
 
 pub struct Kv256kSession {
+    owner: Option<(Arc<()>, u32)>,
     pub id: usize,
     pub pos: usize,
     pub cs_slot: Option<u32>,
@@ -2359,6 +2360,7 @@ pub struct Kv256kSession {
 impl Kv256kSession {
     pub fn new(id: usize) -> Self {
         Self {
+            owner: None,
             id,
             pos: 0,
             cs_slot: None,
@@ -2426,7 +2428,8 @@ pub struct SparseVerifyBuf {
     pending_first_page: usize,
     pending_old_pages: usize,
     pending_pinned: Vec<u32>,
-    meta_cache_sess: usize,
+    pending_cs_slot: Option<u32>,
+    meta_cache_sess: Option<u32>,
     meta_cache_nfar: usize,
     meta_cache_evictions: u64,
     meta_cache_pinned_len: usize,
@@ -2485,6 +2488,9 @@ pub struct Kv256kPool<'a> {
     pub toks: [Buf; 2],
     pub lru: HotRamLruCache,
     pub radix: RadixPageTable,
+    // Only pages with multiple session owners need an entry.
+    shared_pages: HashMap<u64, usize>,
+    session_owner: Arc<()>,
     pub cold: NvmeColdStore,
     pub swap: WaveSwapManager,
     pub moe_cfg: MoeRouteCfg,
@@ -2679,6 +2685,8 @@ impl<'a> Kv256kPool<'a> {
             toks,
             lru: HotRamLruCache::new(hot_cap),
             radix: RadixPageTable::new(),
+            shared_pages: HashMap::new(),
+            session_owner: Arc::new(()),
             cold,
             swap,
             moe_cfg: MoeRouteCfg::opt_6class_dyn4(true),
@@ -2726,6 +2734,20 @@ impl<'a> Kv256kPool<'a> {
 
     pub fn alloc_cs(&mut self) -> Result<u32, String> {
         self.free_cs.pop().ok_or_else(|| "FP16 CS slot pool exhausted".to_string())
+    }
+    fn alloc_session_cs(&mut self, sess: &mut Kv256kSession) -> Result<u32, String> {
+        let slot = self.alloc_cs()?;
+        sess.cs_slot = Some(slot);
+        sess.owner = Some((Arc::clone(&self.session_owner), slot));
+        Ok(slot)
+    }
+    fn check_session_owner(&self, sess: &Kv256kSession) -> Result<(), String> {
+        if let Some((pool, slot)) = &sess.owner {
+            if !Arc::ptr_eq(pool, &self.session_owner) || sess.cs_slot != Some(*slot) {
+                return Err("sparse session allocation does not belong to this pool".into());
+            }
+        }
+        Ok(())
     }
     pub fn free_cs(&mut self, slot: u32) { self.free_cs.push(slot); }
 
@@ -2849,16 +2871,18 @@ impl<'a> Kv256kPool<'a> {
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
     /// exact `kv_full`, `kv_swa`, and `cs` buffers on GPU (used for exact E2E 48-layer logit KL verification!).
     pub fn load_session_from_engine(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
+        self.check_session_owner(sess)?;
         assert!(n_toks >= 1 && n_toks < self.cfg.max_ctx);
+        if sess.logical_pages.iter().any(|lid| self.shared_pages.contains_key(lid)) {
+            return Err("reset the session before loading over shared KV pages".into());
+        }
         let pt = self.cfg.page_toks;
 
         // 1. Allocate & broadcast FP16 CS slot from Engine's fp32 CS (`prefix_len = n_toks`)
         let cs_slot = match sess.cs_slot {
             Some(c) => c,
             None => {
-                let c = self.alloc_cs()?;
-                sess.cs_slot = Some(c);
-                c
+                self.alloc_session_cs(sess)?
             }
         };
         unsafe { *(self.meta[1].contents().as_ptr() as *mut u32) = cs_slot; }
@@ -3049,43 +3073,191 @@ impl<'a> Kv256kPool<'a> {
         Ok(())
     }
 
+    /// Fork a completed tiered-SWA session from this pool with the supplied caller ID.
+    /// Wait for GPU work and finish any pending verification before forking.
+    /// The fork shares completed full-KV pages and owns its mutable state.
+    /// Each live fork consumes one of the pool's active session slots.
+    /// Call `reset_session` to release either session when it is no longer needed.
+    pub fn fork_session(&mut self, source: &Kv256kSession, id: usize) -> Result<Kv256kSession, String> {
+        if self.verify_buf.as_ref().is_some_and(|buf| buf.pending_cs_slot.is_some()) {
+            return Err("finish pending sparse verification before forking".into());
+        }
+        if source.owner.is_none() {
+            return Err("fork source is not owned by this pool".into());
+        }
+        self.check_session_owner(source)?;
+        let page_toks = self.cfg.page_toks;
+        let sealed = source.pos / page_toks;
+        let pages = source.pos.div_ceil(page_toks);
+        if !self.cfg.use_tiered_swa || source.swapped_out {
+            return Err("fork requires a resident tiered-SWA session".into());
+        }
+        let source_cs = source.cs_slot.ok_or("cannot fork an empty session")?;
+        if pages == 0 || source.logical_pages.len() != pages || source.sum_pages.len() != pages
+            || source.page_hashes.len() != pages
+            || source.sum_pages[..sealed].contains(&u32::MAX)
+            || (sealed < pages && (source.sum_pages[sealed] != u32::MAX || source.page_hashes[sealed].is_some()))
+        {
+            return Err("fork requires a completed sparse session".into());
+        }
+        let mut fork = Kv256kSession::new(id);
+        let tail = match self.copy_fork_state(source, source_cs, &mut fork) {
+            Ok(tail) => tail,
+            Err(error) => {
+                self.release_session(&mut fork);
+                return Err(error);
+            }
+        };
+        for i in 0..sealed {
+            let lid = source.logical_pages[i];
+            *self.shared_pages.entry(lid).or_insert(1) += 1;
+            fork.logical_pages.push(lid);
+            fork.sum_pages.push(source.sum_pages[i]);
+            let hash = source.page_hashes[i];
+            if let Some(hash) = hash {
+                self.radix.acquire_existing(hash);
+            }
+            fork.page_hashes.push(hash);
+        }
+        if let Some(lid) = tail {
+            fork.logical_pages.push(lid);
+            fork.sum_pages.push(u32::MAX);
+            fork.page_hashes.push(None);
+        }
+        fork.pos = source.pos;
+        fork.last_prefix_hash = source.last_prefix_hash;
+        fork.pinned_pages.clone_from(&source.pinned_pages);
+        fork.next_tok = source.next_tok;
+        fork.generated.clone_from(&source.generated);
+        Ok(fork)
+    }
+
+    fn copy_fork_state(
+        &mut self, source: &Kv256kSession, source_cs: u32, fork: &mut Kv256kSession,
+    ) -> Result<Option<u64>, String> {
+        let fork_cs = self.alloc_session_cs(fork)?;
+        for _ in &source.swa_pages {
+            fork.swa_pages.push(self.alloc_swa_page()?);
+        }
+        for _ in &source.swa_outer_pages {
+            fork.swa_outer_pages.push(self.alloc_swa_outer_page()?);
+        }
+
+        let mut offset = 0;
+        for _ in 0..N_SLOT {
+            for dim in [NKV * HD, NKV * HD, E, E] {
+                let row = 3 * dim * 2;
+                Self::copy_buffer_region(&self.cs_pool_hcs, offset + source_cs as usize * row,
+                    offset + fork_cs as usize * row, row);
+                offset += self.cfg.max_active_batch * row;
+            }
+        }
+        let scale_row = 2 * NKV * KV_BLK * 2;
+        let inner_row = 2 * NKV * KV_BLK * HD * if self.cfg.swa_inner_fp16 { 2 } else { 1 };
+        for (&src, &dst) in source.swa_pages.iter().zip(&fork.swa_pages) {
+            Self::copy_page_rows(&self.swa_inner, N_SWA, self.swa_inner_cap, inner_row, src, dst);
+            if !self.cfg.swa_inner_fp16 {
+                Self::copy_page_rows(&self.swa_inner_sc, N_SWA, self.swa_inner_cap, scale_row, src, dst);
+            }
+        }
+        for (&src, &dst) in source.swa_outer_pages.iter().zip(&fork.swa_outer_pages) {
+            Self::copy_page_rows(&self.swa_outer_comp, N_SWA, self.swa_outer_cap, 2 * NKV * KV_BLK * 32, src, dst);
+            Self::copy_page_rows(&self.swa_outer_sc, N_SWA, self.swa_outer_cap, scale_row, src, dst);
+        }
+
+        let page_toks = self.cfg.page_toks;
+        if source.pos % page_toks == 0 {
+            return Ok(None);
+        }
+        let tail = source.logical_pages[source.pos / page_toks];
+        self.lru.demand_fetch_batch(&[tail], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        let src = self.lru.peek_hot(tail).ok_or("fork tail page is missing")?;
+        let lid = self.radix.alloc_logical_id();
+        self.lru.pin(src);
+        let dst = self.lru.alloc_for_logical(lid, false, true, &mut self.cold, &self.kv_comp, &self.kv_scales);
+        self.lru.unpin(src);
+        let dst = dst?;
+        Self::copy_page_rows(&self.kv_comp, N_FULL, self.lru.hot_cap,
+            NKV * page_toks * kv_pair_payload_bytes(self.cfg.kv_bits), src, dst);
+        Self::copy_page_rows(&self.kv_scales, N_FULL, self.lru.hot_cap, 2 * NKV * page_toks * 2, src, dst);
+        Ok(Some(lid))
+    }
+
+    fn copy_page_rows(buf: &Buf, layers: usize, capacity: usize, row: usize, src: u32, dst: u32) {
+        for layer in 0..layers {
+            let base = layer * capacity;
+            Self::copy_buffer_region(buf, (base + src as usize) * row, (base + dst as usize) * row, row);
+        }
+    }
+
+    fn copy_buffer_region(buf: &Buf, src: usize, dst: usize, len: usize) {
+        assert!(src + len <= buf.length() && dst + len <= buf.length());
+        // The pool owns these shared buffers and has no in-flight GPU work.
+        let bytes = buf.contents().as_ptr() as *mut u8;
+        unsafe { std::ptr::copy(bytes.add(src), bytes.add(dst), len); }
+    }
+
     /// Release all pool resources held by `sess` (CS slot, SWA pages, summary pages, and
     /// hot/cold logical full pages) so the session can be reused cleanly (e.g. `/clear`).
+    ///
+    /// Panics if the session belongs to another pool.
+    #[track_caller]
     pub fn reset_session(&mut self, sess: &mut Kv256kSession) {
+        self.try_reset_session(sess).expect("reset sparse session");
+    }
+
+    /// Reset a session, returning an error if it belongs to another pool.
+    pub fn try_reset_session(&mut self, sess: &mut Kv256kSession) -> Result<(), String> {
+        self.check_session_owner(sess)?;
+        self.release_session(sess);
+        Ok(())
+    }
+
+    fn release_session(&mut self, sess: &mut Kv256kSession) {
         if let Some(cs) = sess.cs_slot.take() {
+            if let Some(vb) = self.verify_buf.as_mut() {
+                if vb.meta_cache_sess == Some(cs) {
+                    vb.meta_cache_sess = None;
+                }
+                if vb.pending_cs_slot == Some(cs) {
+                    vb.pending_cs_slot = None;
+                    let pins = std::mem::take(&mut vb.pending_pinned);
+                    self.unpin_pids(&pins);
+                }
+            }
             self.free_cs(cs);
         }
+        sess.owner = None;
         for p in sess.swa_pages.drain(..) {
             self.free_swa_page(p);
         }
         for p in sess.swa_outer_pages.drain(..) {
             self.free_swa_outer_page(p);
         }
-        for sp in sess.sum_pages.drain(..) {
-            if sp != u32::MAX {
+        for (index, lid) in sess.logical_pages.drain(..).enumerate() {
+            if let Some(h) = sess.page_hashes.get(index).copied().flatten() {
+                let _ = self.radix.release(h);
+            }
+            if let Some(count) = self.shared_pages.get_mut(&lid) {
+                *count -= 1;
+                if *count == 1 {
+                    self.shared_pages.remove(&lid);
+                }
+                continue;
+            }
+            self.lru.free_logical(lid, &mut self.cold);
+            if let Some(&sp) = sess.sum_pages.get(index).filter(|&&sp| sp != u32::MAX) {
                 self.free_sum_page(sp);
             }
         }
-        for h_opt in sess.page_hashes.drain(..) {
-            if let Some(h) = h_opt {
-                let _ = self.radix.release(h);
-            }
-        }
-        for lid in sess.logical_pages.drain(..) {
-            self.lru.free_logical(lid, &mut self.cold);
-        }
+        sess.sum_pages.clear();
+        sess.page_hashes.clear();
         sess.pinned_pages.clear();
         sess.pos = 0;
         sess.last_prefix_hash = 0;
         sess.swapped_out = false;
         sess.next_tok = 0;
         sess.generated.clear();
-        if let Some(vb) = self.verify_buf.as_mut() {
-            if vb.meta_cache_sess == sess.id {
-                vb.meta_cache_sess = usize::MAX;
-                vb.meta_cache_nfar = 0;
-            }
-        }
     }
 
     /// Append `n_toks` newly unpacked or prefilled FP16 tokens from `self.eng` into `sess`
@@ -3105,6 +3277,7 @@ impl<'a> Kv256kPool<'a> {
         swa_nkeys: usize,
         load_cs: bool,
     ) -> Result<(), String> {
+        self.check_session_owner(sess)?;
         if n_toks == 0 {
             return Ok(());
         }
@@ -3123,9 +3296,7 @@ impl<'a> Kv256kPool<'a> {
             let cs_slot = match sess.cs_slot {
                 Some(c) => c,
                 None => {
-                    let c = self.alloc_cs()?;
-                    sess.cs_slot = Some(c);
-                    c
+                    self.alloc_session_cs(sess)?
                 }
             };
             if load_cs {
@@ -3419,13 +3590,13 @@ impl<'a> Kv256kPool<'a> {
     /// deduplicating prefix blocks through `RadixPageTable`, summarizing completed pages on GPU,
     /// and evicting cold far pages directly to `F_NOCACHE` NVMe so RAM NEVER exceeds `max_mem_bytes`!
     pub fn prefill_streaming(&mut self, sess: &mut Kv256kSession, toks: &[u32], chunk_size: usize) -> Result<Duration, String> {
+        self.check_session_owner(sess)?;
         assert!(!toks.is_empty());
         assert!(self.cfg.chunk_cap >= 64, "Kv256kConfig::chunk_cap must be >= 64 for streaming prefill");
         let t0 = Instant::now();
         let chunk_lim = chunk_size.clamp(64, self.cfg.chunk_cap).min(self.cfg.max_ctx);
         if sess.cs_slot.is_none() {
-            let cs = self.alloc_cs()?;
-            sess.cs_slot = Some(cs);
+            let cs = self.alloc_session_cs(sess)?;
             self.zero_cs_slots(&[cs]);
         }
         let cs_slot = sess.cs_slot.unwrap();
@@ -3437,6 +3608,7 @@ impl<'a> Kv256kPool<'a> {
             if sess.pos % pt == 0 && p0 + pt <= toks.len() && sess.pos == p0 {
                 let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p0..p0 + pt]);
                 if let Some((lid, spid)) = self.radix.acquire_existing(h) {
+                    *self.shared_pages.entry(lid).or_insert(1) += 1;
                     sess.logical_pages.push(lid);
                     sess.sum_pages.push(spid);
                     sess.page_hashes.push(Some(h));
@@ -3756,8 +3928,10 @@ impl<'a> Kv256kPool<'a> {
                     let p_start = lp * pt;
                     if p_start >= p0 && p_start + pt <= p0 + t {
                         let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p_start..p_start + pt]);
-                        self.radix.insert_new(h, sess.logical_pages[lp], spid, pt as u32);
-                        sess.page_hashes[lp] = Some(h);
+                        if !self.radix.map.contains_key(&h) {
+                            self.radix.insert_new(h, sess.logical_pages[lp], spid, pt as u32);
+                            sess.page_hashes[lp] = Some(h);
+                        }
                         sess.last_prefix_hash = h;
                     }
                 }
@@ -3801,6 +3975,7 @@ impl<'a> Kv256kPool<'a> {
         chunk_size: usize,
         mut on_chunk_taps: Option<&mut dyn FnMut(&Buf, usize, usize)>,
     ) -> Result<Duration, String> {
+        self.check_session_owner(sess)?;
         if toks.is_empty() {
             return Ok(Duration::ZERO);
         }
@@ -3828,8 +4003,7 @@ impl<'a> Kv256kPool<'a> {
             None
         };
         if sess.cs_slot.is_none() {
-            let cs = self.alloc_cs()?;
-            sess.cs_slot = Some(cs);
+            let cs = self.alloc_session_cs(sess)?;
             self.zero_cs_slots(&[cs]);
         }
         let cs_slot = sess.cs_slot.unwrap();
@@ -4336,7 +4510,8 @@ impl<'a> Kv256kPool<'a> {
                 pending_first_page: 0,
                 pending_old_pages: 0,
                 pending_pinned: Vec::new(),
-                meta_cache_sess: usize::MAX,
+                pending_cs_slot: None,
+                meta_cache_sess: None,
                 meta_cache_nfar: 0,
                 meta_cache_evictions: u64::MAX,
                 meta_cache_pinned_len: usize::MAX,
@@ -4353,6 +4528,7 @@ impl<'a> Kv256kPool<'a> {
         tree: &crate::spec::TreeSpec,
         toks_opt: Option<&[u32]>,
     ) -> Result<PreparedSparseVerify, String> {
+        self.check_session_owner(sess)?;
         let t = tree.n_nodes;
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
@@ -4361,6 +4537,9 @@ impl<'a> Kv256kPool<'a> {
             return Err("verify_tokens requires use_tiered_swa = true".to_string());
         }
         self.ensure_verify_buf()?;
+        if self.verify_buf.as_ref().unwrap().pending_cs_slot.is_some() {
+            return Err("finish pending sparse verification before preparing another draft".into());
+        }
 
         let pt = self.cfg.page_toks;
         let cur_p0 = sess.pos;
@@ -4425,7 +4604,7 @@ impl<'a> Kv256kPool<'a> {
         // Incremental far_pt / sum_pt / pin_mask cache: skips re-uploading 4,064 u32s on CPU every step!
         let (cache_start, need_pin_upload) = {
             let vb = self.verify_buf.as_ref().unwrap();
-            let hit = vb.meta_cache_sess == sess.id
+            let hit = vb.meta_cache_sess == Some(cs_slot)
                 && vb.meta_cache_evictions == self.lru.evictions
                 && nfar_lim >= vb.meta_cache_nfar;
             let start = if hit { vb.meta_cache_nfar } else { 0 };
@@ -4486,7 +4665,8 @@ impl<'a> Kv256kPool<'a> {
             vb.pending_first_page = first_page;
             vb.pending_old_pages = old_n_pages;
             vb.pending_pinned = pinned_now;
-            vb.meta_cache_sess = sess.id;
+            vb.pending_cs_slot = Some(cs_slot);
+            vb.meta_cache_sess = Some(cs_slot);
             vb.meta_cache_nfar = nfar_lim;
             vb.meta_cache_evictions = self.lru.evictions;
             vb.meta_cache_pinned_len = sess.pinned_pages.len();
@@ -5125,8 +5305,14 @@ impl<'a> Kv256kPool<'a> {
         after_commit: F,
     ) -> Result<f64, String> {
         let n_acc = path.len();
+        self.check_session_owner(sess)?;
+        let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
         let (pending_p0, pending_t, pending_max_depth, first_page, old_n_pages, pinned_old) = {
             let vb = self.verify_buf.as_mut().ok_or("commit_verify called before verify_tokens")?;
+            if vb.pending_cs_slot != Some(cs_slot) {
+                return Err("no pending verification for this session".into());
+            }
+            vb.pending_cs_slot = None;
             (vb.pending_p0, vb.pending_t, vb.pending_max_depth, vb.pending_first_page, vb.pending_old_pages, std::mem::take(&mut vb.pending_pinned))
         };
         assert_eq!(p0, pending_p0, "commit_verify p0 mismatch");
@@ -5382,6 +5568,9 @@ impl<'a> Kv256kPool<'a> {
         &mut self, sessions: &mut [Kv256kSession], meta_idx: usize, tok_in_idx: usize, tok_out_idx: usize,
         skip: u32, run_argmax: bool,
     ) -> Result<(CmdBuf, Vec<u32>), String> {
+        for sess in sessions.iter() {
+            self.check_session_owner(sess)?;
+        }
         let b_len = sessions.len();
         assert!(b_len >= 1 && b_len <= self.cfg.max_active_batch);
         let pt = self.cfg.page_toks;
@@ -6294,6 +6483,7 @@ impl<'a> Kv256kPool<'a> {
     /// Execute one complete 48-layer sparse-WHT decode step for a single session, optionally
     /// skipping the 200K-vocab LM head & argmax when ingesting non-final prompt tokens!
     pub fn step_one(&mut self, sess: &mut Kv256kSession, tok_in: u32, compute_argmax: bool) -> Result<u32, String> {
+        self.check_session_owner(sess)?;
         sess.next_tok = tok_in;
         let skip = if compute_argmax {
             0
@@ -7773,6 +7963,106 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a GPU that supports sparse inference"]
+    fn sparse_session_forks_keep_independent_state_and_share_sealed_pages() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let eng = Engine::load(&model, 512);
+        let cfg = Kv256kConfig {
+            max_active_batch: 3, max_ctx: 512, page_toks: 64, kv_bits: 4,
+            top_k_pages: 4, use_centroids: true, use_wht2_sketch: true,
+            use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+            duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 2usize << 30,
+            sum_pool_pages: 32, hot_full_pages: 64, chunk_cap: 256,
+        };
+        let mut pool = Kv256kPool::try_new(&eng, cfg).unwrap();
+        let tokens: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .take(324).map(|token| token.parse().unwrap()).collect();
+        let mut root = Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut root, &tokens[..321], 256).unwrap();
+        {
+            let mut other_pool = Kv256kPool::try_new(&eng, pool.cfg.clone()).unwrap();
+            let mut other_root = Kv256kSession::new(0);
+            other_pool.prefill_append_chunked(&mut other_root, &tokens[..321], 256).unwrap();
+            assert_eq!(other_root.cs_slot, root.cs_slot);
+            assert_eq!(other_root.logical_pages, root.logical_pages);
+            assert!(other_pool.fork_session(&root, 1).is_err());
+            assert!(other_pool.step_one(&mut root, tokens[321], true).is_err());
+            assert!(other_pool.try_reset_session(&mut root).is_err());
+            assert_eq!(root.pos, 321);
+            assert_eq!(other_pool.free_cs.len(), 2);
+            other_pool.reset_session(&mut other_root);
+        }
+        let mut early = pool.fork_session(&root, 1).unwrap();
+        assert_eq!(early.pos, 321);
+        assert_eq!(early.logical_pages[..5], root.logical_pages[..5]);
+        assert_eq!(early.sum_pages[..5], root.sum_pages[..5]);
+        assert_ne!(early.logical_pages[5], root.logical_pages[5]);
+        assert_ne!(early.cs_slot, root.cs_slot);
+        assert_ne!(early.swa_pages, root.swa_pages);
+        assert!(!early.swa_outer_pages.is_empty());
+        assert_ne!(early.swa_outer_pages, root.swa_outer_pages);
+        assert!(pool.load_session_from_engine(&mut early, 321, 0).is_err());
+        let expected = pool.step_one(&mut root, tokens[321], true).unwrap();
+        assert_eq!(pool.step_one(&mut early, tokens[321], true).unwrap(), expected);
+        let pos = early.pos;
+        pool.verify_tokens(&mut early, &tokens[322..323], false).unwrap();
+        assert!(pool.fork_session(&root, 3).is_err());
+        assert!(pool.commit_verify(&mut root, pos, 0).is_err());
+        pool.commit_verify(&mut early, pos, 0).unwrap();
+        let mut late = pool.fork_session(&root, early.id).unwrap();
+        assert!(pool.fork_session(&root, 3).is_err());
+        assert_eq!(late.pos, 322);
+        assert_eq!(early.pos, late.pos);
+        for session in [&mut early, &mut late] {
+            let pos = session.pos;
+            pool.verify_tokens(session, &tokens[322..323], false).unwrap();
+            pool.commit_verify(session, pos, 0).unwrap();
+        }
+        let expected = pool.step_one(&mut root, tokens[322], true).unwrap();
+        pool.step_one(&mut early, tokens[323], true).unwrap();
+
+        let lid = late.logical_pages[0];
+        let summary = late.sum_pages[0];
+        pool.reset_session(&mut root);
+        pool.verify_tokens(&mut early, &tokens[..1], false).unwrap();
+        let shared_pid = pool.lru.peek_hot(lid).unwrap();
+        pool.reset_session(&mut early);
+        assert_eq!(pool.lru.pin_count[shared_pid as usize], 0);
+        assert!(pool.lru.peek_hot(lid).is_some());
+        assert!(!pool.free_sum.contains(&summary));
+        let free = pool.lru.free_pids.len();
+        pool.lru.last_used[shared_pid as usize] = 0;
+        let pressure_pages: Vec<_> = (0..pool.lru.hot_cap).map(|index| {
+            let pressure_lid = pool.radix.alloc_logical_id();
+            if index == free {
+                let good_file = std::mem::replace(&mut pool.cold.file, File::open("/dev/null").unwrap());
+                assert!(pool.lru.alloc_for_logical(pressure_lid, false, false,
+                    &mut pool.cold, &pool.kv_comp, &pool.kv_scales).is_err());
+                pool.cold.file = good_file;
+                assert_eq!(pool.lru.peek_hot(lid), Some(shared_pid));
+                assert_eq!(pool.lru.hot_to_logical[shared_pid as usize], Some(lid));
+            }
+            pool.lru.alloc_for_logical(pressure_lid, false, false,
+                &mut pool.cold, &pool.kv_comp, &pool.kv_scales).unwrap();
+            pressure_lid
+        }).collect();
+        assert!(pool.lru.peek_hot(lid).is_none());
+        for lid in pressure_pages {
+            pool.lru.free_logical(lid, &mut pool.cold);
+        }
+        let good_file = std::mem::replace(&mut pool.cold.file, File::open("/dev/null").unwrap());
+        assert!(pool.lru.demand_fetch_batch(&[lid], &mut pool.cold, &pool.kv_comp, &pool.kv_scales).is_err());
+        pool.cold.file = good_file;
+        assert!(pool.lru.peek_hot(lid).is_none());
+        assert!(pool.lru.logical_to_cold.contains_key(&lid));
+        assert_eq!(pool.step_one(&mut late, tokens[322], true).unwrap(), expected);
+        pool.reset_session(&mut late);
+        assert!(pool.lru.peek_hot(lid).is_none());
+        assert!(pool.free_sum.contains(&summary));
+        assert!(pool.shared_pages.is_empty());
+    }
 
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
         for (i, &(na, oa, la)) in ranges.iter().enumerate() {
