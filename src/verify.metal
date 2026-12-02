@@ -2037,6 +2037,7 @@ template [[host_name("k_mv_t_bw_8")]] kernel void k_mv_t_bw<8>(device const ucha
 // - 4x more TGs than k_gemm_sg4 (144 TGs for wo, ~640 TGs for qkv) -> saturates all 20 M5 Pro GPU cores!
 // - 100% bit-exact identical across ALL T in 1..8!
 // Grid: (1, total_tiles_16, 1), TG = 32 (1 SG).
+#if __METAL_VERSION__ >= 400
 kernel void k_gemm_tc16(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
                         device float * A [[buffer(2)]], constant GemmHArgs & args [[buffer(5)]],
                         uint2 tgq [[threadgroup_position_in_grid]],
@@ -2090,6 +2091,7 @@ kernel void k_gemm_tc16(device const uchar * W [[buffer(0)]], device const uchar
     auto tC = tensor(A + S.out_off + r0, dextents<int32_t, 2>(min(BM, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
     cT.store(tC);
 }
+#endif // __METAL_VERSION__ >= 400
 
 // ---- BK=64 weight tile staging into threadgroup half4 sa_row_h4[16] (64 half weights per row).
 // Eliminates 2x duplicate Q4_K/Q5_0/Q6_K/Q8_0 loads AND halves matmul2d + simdgroup_barrier counts!
@@ -2275,6 +2277,7 @@ inline void q4k_unpack_pair(float hd, float hm, uint3 sc3, uint4 raw, uint pair,
     d1[3] = half4(fma(float4(as_type<uchar4>(hi.w)), df1, -mf1));
 }
 
+#if __METAL_VERSION__ >= 400
 // High-occupancy BK=64 Tensor-Core Small-T Segmented GEMM (NSG independent SGs/TG, Split-K via args.pad0!).
 // Software-pipelines full 256-weight Q4_K superblocks into registers -> overlaps DRAM fetch with matmul2d at 2 KiB TG SRAM!
 // Grid: (nsplit, total_tiles, 1) where tile_start counts nrows.div_ceil(16 * NSG), TG = 32 * NSG.
@@ -2976,6 +2979,7 @@ kernel void k_moe_tc16_bk64_db(device const uchar * W [[buffer(0)]], device floa
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Bit-exact zero-spill bitwise Q4_K MoE gate_up + SiTU * aw for class 2 (cnt in 3..8)!
 // Loads each Q4_K superblock ONCE per row (gate, then up) and reuses across all cnt tokens from L1!
@@ -3797,6 +3801,7 @@ inline void q4k_unpack_pair_4l(float hd, float hm, uint3 sc3, uint2 raw, uint pa
     d1[1] = half4(fma(float4(as_type<uchar4>(hi.y)), df1, -mf1));
 }
 
+#if __METAL_VERSION__ >= 400
 kernel void k_moe_tc16_bk64_4l(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                                constant MoeGemmHArgs & a [[buffer(5)]],
                                uint2 tgq [[threadgroup_position_in_grid]],
@@ -3992,6 +3997,7 @@ kernel void k_gemm_tc16_bk64_4l(device const uchar * W [[buffer(0)]], device con
     auto tC = tensor(A + out_base + r0, dextents<int32_t, 2>(min(BM, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
     cT.store(tC);
 }
+#endif // __METAL_VERSION__ >= 400
 
 // ============================================================================================================
 // 11. 100%-Lane-Utilized Unified Register-Direct MoE (4 lanes/row x 8 rows/SG, ZERO gather, ZERO spills!)

@@ -462,6 +462,7 @@ kernel void k_moe_dir_dn_dyn(device const uchar * W [[buffer(0)]], device float 
 template [[host_name("k_moe_dir_dn_dyn4")]] kernel void k_moe_dir_dn_dyn<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_moe_dir_dn_dyn8")]] kernel void k_moe_dir_dn_dyn<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
+#if __METAL_VERSION__ >= 400
 // ---- 2-simdgroup (64-thread) grouped MoE tensor GEMM for 17..32 tokens (cuts idle SGs in half vs k_moe_sg4!).
 // Grid: (tiles, FF/32 for situ=1 or E/64 for situ=0), TG = 64.
 // Each of the 64 threads stages 2 chunks of 16 halfs (double-buffered sa[2][64*32]).
@@ -691,6 +692,7 @@ kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const 
 }
 template [[host_name("k_wo_post_sg8_hcs")]] kernel void k_wo_post_sg_hcs<8>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 template [[host_name("k_wo_post_sg4_hcs")]] kernel void k_wo_post_sg_hcs<4>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 kernel void k_moe_comb_post_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                 device half * CS [[buffer(4)]], constant MoeCombPostArgs & a [[buffer(5)]],

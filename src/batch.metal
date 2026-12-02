@@ -338,6 +338,7 @@ struct WoPostArgs {
     uint w_lo, w_hi, row_bytes, wtype, nrows, K, xh_off, out_off;
     uint res_off, has_res, layer_slot, max_batch, convw_t_off, B, seq_cs_off, seq_pos_off;
 };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                          device float * CS [[buffer(4)]], constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
@@ -397,6 +398,7 @@ kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const ucha
 }
 template [[host_name("k_wo_post_sg8")]] kernel void k_wo_post_sg<8>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 template [[host_name("k_wo_post_sg4")]] kernel void k_wo_post_sg<4>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // ---- Fused MoE expert sum (half yd) + vectorized SoA ring-indexed recurrent post-conv + residual -> f32 out.
 struct MoeCombPostArgs {
@@ -787,6 +789,7 @@ struct PrefixAttnArgs {
     uint qp_off, rp_off, sink_off, mlo_off, relbias_w, seq_pos_off, pad0, pad1, pad2;
 };
 
+#if __METAL_VERSION__ >= 400
 kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * PRE_KV [[buffer(8)]],
                             constant PrefixAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -938,6 +941,7 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Step 3: k_attn_suffix_paged_b: attend to private paged suffix [suf_first .. suf] and merge with (M_pre, L_pre, O_pre).
 kernel void k_attn_suffix_paged_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
@@ -1072,6 +1076,7 @@ struct LmHeadArgs {
     uint B, nvch, vstart, vcount;
 };
 
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant LmHeadArgs & a [[buffer(5)]],
                                uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -1147,6 +1152,7 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
 }
 template [[host_name("k_lmhead_argmax_sg8")]] kernel void k_lmhead_argmax_sg<8>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_lmhead_argmax_sg4")]] kernel void k_lmhead_argmax_sg<4>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 struct ArgmaxBatchArgs { uint part_off, nvch, out_base, pad; };
 kernel void k_argmax_batch(device float * A [[buffer(2)]], constant ArgmaxBatchArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
@@ -1172,6 +1178,7 @@ kernel void k_argmax_batch(device float * A [[buffer(2)]], constant ArgmaxBatchA
     }
 }
 
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_lmhead_slice_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant LmHeadArgs & a [[buffer(5)]],
                               uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1206,6 +1213,7 @@ kernel void k_lmhead_slice_sg(device const uchar * W [[buffer(0)]], device float
 }
 template [[host_name("k_lmhead_slice_sg8")]] kernel void k_lmhead_slice_sg<8>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort);
 template [[host_name("k_lmhead_slice_sg4")]] kernel void k_lmhead_slice_sg<4>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 struct TopkMergeArgs { uint slice_off, vstart, vcount, topk_off, top_k, first_slice, pad0, pad1; };
 inline uint float_to_ord(float x) {
@@ -1576,6 +1584,7 @@ struct PackedAttnArgs {
     uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
     uint pt_off, qtiles_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, pad0, pad1, pad2;
 };
+#if __METAL_VERSION__ >= 400
 kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                             constant PackedAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1677,6 +1686,7 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 struct OutMixGatherArgs {
     uint nS, S, s_off[6];
@@ -1727,6 +1737,7 @@ kernel void k_out_mix_gather(device const uchar * PB [[buffer(1)]], device float
 // out[t, r] = pre[t, r] + (W_f16[r, :] . xh[t, :]) + bias[r].
 // Grid: (ceil(B / (16 * NSG)), E / 64, 1), TG = 32 * NSG.
 struct P0BridgeSgArgs { uint pre_off, xh_off, out_off, B; };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_p0_bridge_sg(device const half * W [[buffer(0)]], device const float * BIAS [[buffer(1)]],
                            device float * A [[buffer(2)]], constant P0BridgeSgArgs & a [[buffer(5)]],
@@ -1780,6 +1791,7 @@ kernel void k_p0_bridge_sg(device const half * W [[buffer(0)]], device const flo
 }
 template [[host_name("k_p0_bridge_sg8")]] kernel void k_p0_bridge_sg<8>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
 template [[host_name("k_p0_bridge_sg4")]] kernel void k_p0_bridge_sg<4>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // ---- Batched Mechanistic Thinking-Only L17-Coda Residual Steering (~0.01 ms; zero dispatch when off).
 // For regular 2-step pipelined batched decode, TOKS[ti] guards <|content_thinking|> / <|end_message|> / <|content_text|>
@@ -1983,6 +1995,7 @@ struct SpecAttnGqaArgs {
     uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
     uint pt_off, seq_p0_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, W, pad0, pad1;
 };
+#if __METAL_VERSION__ >= 400
 kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                               constant SpecAttnGqaArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                               uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -2095,6 +2108,7 @@ kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device floa
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Fused Post-Conv + Speculative CS Stash (eliminates 96 separate k_spec_cs_stash dispatches + 96 barriers!)
 struct SpecPostConvArgs {

@@ -887,9 +887,13 @@ impl Engine {
         let cs = gpu.buffer(n_slot * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params, {}L/{}p/{}E/FF={}, exps={}/{}, acc_w={}) in {:.2?}",
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params, {}L/{}p/{}E/FF={}, exps={}/{}, metal={}, acc_w={}) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64,
-            n_phys, n_pass, nexp, ff, type_name(layers[0].gu.ty), type_name(layers[0].dn.ty), gpu.accumulator_width, t0.elapsed());
+            n_phys, n_pass, nexp, ff, type_name(layers[0].gu.ty), type_name(layers[0].dn.ty),
+            if gpu.metal4 { "4.0" } else { "3.2" }, gpu.accumulator_width, t0.elapsed());
+        if !gpu.metal4 {
+            eprintln!("[inkling] Metal 4.0 unavailable (macOS 15 / Metal 3.2 fallback): using non-tensor prefill; batch/256k/dspark/serve require macOS 26+");
+        }
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
@@ -903,6 +907,7 @@ impl Engine {
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
                         read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
         } else { None };
+        let metal4 = gpu.metal4;
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -913,8 +918,8 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),

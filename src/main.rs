@@ -1886,6 +1886,17 @@ fn prof_batch(o: &Opts) {
 
 fn run_multistream(o: &Opts) {
     let eng = Engine::load(&o.model, 64);
+    if !eng.hgemm {
+        eprintln!("error: multistream requires Metal 4.0 (macOS 26+)");
+        std::process::exit(1);
+    }
+    if !eng.geom.is_stock_topology() {
+        eprintln!(
+            "error: multistream requires stock 24L/3-pass topology (got {}L/{}p)",
+            eng.geom.n_phys, eng.geom.n_pass
+        );
+        std::process::exit(1);
+    }
     let tk = Tokenizer::load(&eng.g);
     let adapter = MsAdapter::load(&eng, &o.adapter).unwrap_or_else(|e| {
         eprintln!("error: {e}");

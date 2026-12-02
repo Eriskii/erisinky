@@ -68,7 +68,11 @@ Missing weights are **automatically downloaded on first run** (resumable via sys
 
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
+Supports **Apple Silicon M1–M5**:
+
+- **macOS 26+ (Metal 4.0) on M1–M5:** Full engine including tensor-core prefill, `Kv256kPool` (`.ikv` / 256K–10M), batched decode, multi-stream `serve`, and DSpark / `--fast` speculative decoding (`INK_ACC_WIDTH = 4` on Apple10 / M5, `2` on Apple7/8/9 / M1–M4).
+- **macOS 15 Sequoia (Metal 3.2 fallback):** Race-free standalone `run` / `chat` / `bench` via non-tensor prefill and fused decode kernels (set `INK_METAL3=1` to force the Metal 3.2 path on macOS 26 for testing).
+- **Compressed & variable-loop checkpoints:** Native `Q2_K` and `Q3_K` MoE kernels plus per-`Engine` dynamic geometry (`FF=1024`, pruned experts e.g. `96E`, `--loops N` for `loop.varying=true` GGUFs). Pre-built compressed checkpoints for 16 GB Macs (`7.74 GiB` `Q2_K` and `9.80 GiB` `Q3_K`) are published at [`jakemannix/Inkling-2-Mini-Compressed-GGUF`](https://huggingface.co/jakemannix/Inkling-2-Mini-Compressed-GGUF).
 
 ```sh
 # 1. Build the core engine (this repo)

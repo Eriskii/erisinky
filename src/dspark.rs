@@ -477,6 +477,9 @@ impl DSpark {
 
     /// Extended loader allowing `fold_q8 = true` (keeps folded Markov projection at Q8_32 while backbone uses Q4_32).
     pub fn load_with_opts(eng: &Engine, path: &str, max_ctx: usize, use_q8: bool, fold_q8: bool) -> Result<Self, String> {
+        if !eng.hgemm {
+            return Err("DSpark speculative decoding requires Metal 4.0 (macOS 26+)".into());
+        }
         if !eng.geom.is_stock_topology() {
             return Err(format!(
                 "DSpark requires 24-layer 3-pass topology (taps at visits 5, 23, 41, 48), got {}L/{}p",

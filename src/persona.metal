@@ -488,6 +488,7 @@ kernel void k_plora_moe_a13_pf(
     }
 }
 
+#if __METAL_VERSION__ >= 400
 // Prefill grouped MoE gate/up + fused dual per-expert LoRA in registers before SiTU * aw.
 template <int NSG>
 kernel void k_moe_sg_lora(
@@ -571,6 +572,7 @@ kernel void k_moe_sg_lora(
 }
 template [[host_name("k_moe_sg8_lora")]] kernel void k_moe_sg_lora<8>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
 template [[host_name("k_moe_sg4_lora")]] kernel void k_moe_sg_lora<4>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // Stage A2 for prefill: Grid (T, TOPK, 1), TG = 256 (8 simdgroups).
 // Reads acth[slot] (already multiplied by routing weight aw!) and writes t2[slot, 0..16].

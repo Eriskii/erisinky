@@ -206,6 +206,7 @@ inline void stage_w(device const uchar * wb, constant GSeg & S, uint r0, uint k0
         deq16(wb + (ulong) min(r0 + row, S.nrows - 1) * S.row_bytes, S.wtype, k0 + kk, wv + c * 16);
     }
 }
+#if __METAL_VERSION__ >= 400
 // staged activations (half in TG memory)
 template <int BM, int BN, int BK>
 kernel void kg_s(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GSeg & S [[buffer(5)]], constant uint & T [[buffer(9)]],
@@ -640,10 +641,12 @@ template [[host_name("kgpeak_1_0")]] kernel void kg_peak<1, 0>(device float *, c
 template [[host_name("kgpeak_4_0")]] kernel void kg_peak<4, 0>(device float *, constant GSeg &, constant uint &, uint2, ushort);
 
 // ======================= batched-decode MoE & lm_head micro-benchmarks =======================
+#endif // __METAL_VERSION__ >= 400
 struct BatchProbeArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, K, xh_off;
     uint out_off, cnt, nexp, pad;
 };
+#if __METAL_VERSION__ >= 400
 
 // Tensor-core MoE tile with NSG simdgroups (1, 2, 4, 8), BM=64 or 32, MT=8 or 16 tokens per SG.
 template <int NSG, int BM, int MT>
@@ -713,6 +716,7 @@ template [[host_name("kb_tc_4_64_8")]]  kernel void kb_moe_tc<4, 64, 8>(device c
 template [[host_name("kb_tc_1_32_8")]]  kernel void kb_moe_tc<1, 32, 8>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
 template [[host_name("kb_tc_2_32_8")]]  kernel void kb_moe_tc<2, 32, 8>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
 template [[host_name("kb_tc_8_64_16")]] kernel void kb_moe_tc<8, 64, 16>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // Direct quantized Q4_K multi-token matmul (NO TG staging, NO barriers): 1 SG handles 2 rows across NT tokens (half X)
 template <int NT, int NSG>

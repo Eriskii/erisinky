@@ -732,6 +732,7 @@ kernel void k_attn_b(device const uchar * PB [[buffer(1)]], device float * A [[b
     }
 }
 
+#if __METAL_VERSION__ >= 400
 // ======================= tensor-core (M5 neural accelerator) GEMM variants via MetalPerformancePrimitives =======================
 typedef mpp::tensor_ops::matmul2d<
     mpp::tensor_ops::matmul2d_descriptor(GM_BN, GM_BM, GM_BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
@@ -1095,6 +1096,7 @@ kernel void k_layout_att(device float * A [[buffer(2)]], device kv_t * KV [[buff
     }
     o[63] = co.get_capacity();
 }
+#endif // __METAL_VERSION__ >= 400
 
 // ---- batched loop-controller apply: out = u*(1 - tanh(f)) + tanh(g)*m, then RMSNorm(weight). grid (T, nC), 256 threads
 struct CtrlBJob { uint u_off, m_off, g_off, f_off, out_off, norm_w; int h_off; uint nof32; };   // h_off >= 0: also (nof32: only) half output
@@ -1267,13 +1269,16 @@ inline void wstage(device const uchar * wr, uint wtype, uint k0, uint hp, thread
 // whose tokens do not exist simply skip the matmul, so ragged token counts cost 16-token granularity instead of a whole tile.
 // Register epilogues require aligned groups of consecutive rows and matching gate/up pairs.
 // Engine::load verifies these properties with k_layout_sg before enabling the path.
+#if __METAL_VERSION__ >= 400
 #define SGOP(mm) mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, HB_M, HB_K, false, true, false, \
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm
+#endif
 
 // segmented dense GEMM: Y[t][r] = sum_k Xh[t][k] W[r][k]; Xh half [T][K]. grid (token tiles of 16*NSG, row tiles of 64):
 // Metal sweeps y fastest, so the row tiles of one token tile run together and its X stays cached.
 struct HSeg { uint w_lo, w_hi, row_bytes, wtype, nrows, K, tile_start, xh_off, out_off, ldo, wsrc, hout; };   // hout: half output [T][ldo]
 struct GemmHArgs { uint nseg, T, pad0, pad1; HSeg seg[10]; };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                       constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
@@ -1321,6 +1326,7 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
 }
 template [[host_name("k_gemm_sg8")]] kernel void k_gemm_sg<8>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_gemm_sg4")]] kernel void k_gemm_sg<4>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // grouped MoE GEMM (contiguous half rows per tile: gathered gate_up input / act rows). grid (tiles, column blocks).
 // situ=1: rows = 32 gate + 32 up of column block y; SiTU * routing weight in registers -> half act [A][FF]. situ=0: half out [A][ldo].
@@ -1328,6 +1334,7 @@ struct MoeGemmHArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, K, xh_off;
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
 };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1387,6 +1394,7 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
 }
 template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // ---- loop controllers, gain/forget GEMM with the apply fused into the epilogue (fp16 path).
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).
@@ -1394,6 +1402,7 @@ template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *
 // written once; the gain / forget pre-activations never touch memory. grid (T/128, njobs * E/32), 256 threads.
 struct CtrlGfJob { uint gain_w, forget_w, gh_off, u_off, m_off, raw_off, pad0, pad1; };
 struct CtrlGfArgs { uint T, njobs, pad0, pad1; CtrlGfJob job[4]; };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_ctrl_gf_t(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlGfArgs & a [[buffer(5)]],
                         uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1451,3 +1460,4 @@ kernel void k_layout_sg(device float * A [[buffer(2)]], constant uint & out_off 
         if (cT.is_valid_element(j)) { const auto ix = cT.get_multidimensional_index(j); o[i] = (ix[0] << 16) | ix[1]; } else o[i] = -1;
     }
 }
+#endif // __METAL_VERSION__ >= 400
