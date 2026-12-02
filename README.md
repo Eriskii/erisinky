@@ -220,17 +220,30 @@ On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` 
 - **Causal short convolutions (width 4):** Recurrent state on K/V (input-dependent taps on full-attention layers) and residual branch outputs (`1.83 MiB` FP16 total).
 - **5:1 SWA / full attention:** 40 sliding-window (`1,024`-token) layers + 8 global full-attention layers, with sigmoid output gating.
 - **128-expert top-8 MoE:** Sigmoid routing with selection bias and SiTU activation (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`).
-- **Loop controllers:** Low-rank gating in passes 2 and 3 driven by messages mixed from the previous pass.
+- **Loop controllers:** Low-rank gating in passes 2 and 3 (or passes `2..5` on `TML-d24-varloop-research`) driven by messages mixed from the previous pass.
+
+---
+
+## Variable-Loop (`TML-d24-varloop-research`) Support & Benchmarks
+
+This branch extends `erisinky` (`v0.2.0`) with native **`1..5` dynamic loop-pass** support for Thinking Machines' [`TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) (`Q4_K_M`, 16.3 GiB) while keeping stock 3-pass `Inkling-2-Mini` 100% backwards-compatible. See **[`docs/varloop_report.md`](docs/varloop_report.md)** for full architecture notes, ablations, negative results, and reproduction commands.
+
+- **Techniques:** `ws5p` 5-pass stage-mass MoE pruning, LoopCD-Hidden (`omega=0.25`) inside DSpark, full-speed DSpark `.ilora` hook (`layer_verify_dense`, `17 MiB` attention + loop-controller adapters with zero MoE decode overhead), signed thinking-only dynamic L17 steering (`+dyn_think`, `assets/varloop_think_effort_l17.f32`), in-place `3L → 4L` depth ramping with `<0.2 ms` pass mirroring (`+ramp:3:4:1536`, zero KV discard) + `3L` code emission (`+fast_emit`), blind public-sample execution guard (`+sample_check`), `<1 ms` Zero-RoPE Whiteboard wave compaction (`+wave`), and a standalone single-L40S NativeQuant NVFP4/MXFP8 KL-GRPO trainer (`tools/varloop/train_varloop_grpo.py`).
+- **Blind Results (M5 Max, `Q4_K_M`, `eff=0.50, temp=1.0, ctx=32768`):**
+  - **Official AIME 2025 (`30/30`):** **`26/30 (86.7%)` @ `76.2 t/s`** no-tool (`26/26` non-`tclose`, vs Eris `v0.2.0` `--fast` `80.0%` / `--slow` `83.3% @ 58 t/s`); **`30/30 (100.0%)`** with `+tool` rescuing all 4 `tclose` misses.
+  - **Full Blind LiveCodeBench 2025 `test6` (`lcb_mix30`, `10E/10M/10H`):** **`27/30 (90.0%)` in `73.7m`** (**`10/10` Easy in `69.3s`, `10/10` Medium sweep, `7/10` Hard [`+30 pp` vs `3L`]**, `23/23` non-`tclose` precision) — **`+13.3 pp` over Eris `3L` (`23/30`, `77.8m`) while running `4.1m` faster**.
+  - **Blind MATH-500 (`math_mix25`):** **`25/25 (100.0%)` @ `88.7 t/s`** (`r2`) / `24/25` @ **`95.6 t/s`** (`r3`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`).
 
 ---
 
 ## Repository Layout
 
 ```text
-src/main.rs             CLI entry point (chat, run, bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
+src/main.rs             CLI entry point (chat, run, bench, varloop-bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
 src/lib.rs              Library exports consumed by companion crates (e.g. ../inkling-ikv)
-src/engine.rs           Weight binding, demand-sized GPU memory layout, fused decode & prefill schedules
-src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse & Tree)
+src/engine.rs           Weight binding, demand-sized GPU memory layout, 1..5 loop-pass schedules, DSpark LoRA hook & KV mirroring
+src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse, Tree & VarLoop)
+src/varloop_bench.rs    VarLoop harness (+ws5p, +loopcd, +dyn_think, +ramp, +fast_emit, +sample_check, +wave, python_exec)
 src/spec.rs             Exact/relaxed rejection sampling, EARS, Dual-SAM drafter, and TreeSpec
 src/loopcd.rs           Loop-wise Contrastive Decoding (Hidden / Logits / Adaptive + APC)
 src/ws_edit.rs          Weight-space editing (.ipatch, Plato's Key Procrustes bridge, AlphaEdit, QuaRot WHT32)
@@ -255,6 +268,10 @@ src/metal.rs            Minimal objc2-metal compute wrapper
 src/gguf.rs             Zero-copy mmapped GGUF reader
 src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
 src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
+assets/                 Portable 9 KiB VarLoop Layer-17 steering direction (varloop_think_effort_l17.f32)
+docs/varloop_report.md  Full VarLoop architecture, benchmark scoreboards, ablations & reproduction guide
+tools/public_sample_check.py    Blind prompt-only public sample execution guard for +sample_check
+tools/varloop/          Standalone single-GPU NativeQuant KL-GRPO/KL-SFT trainer & NVFP4/MXFP8 loader
 tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
 ```
 
