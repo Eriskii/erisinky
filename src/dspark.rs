@@ -2572,7 +2572,7 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
                 None
             };
 
-            let fused_ms = verifier.commit_path_and_run_fused(commit_path, next_spec, true, |e, taps_buf, toks_buf| {
+            let fused_ms = verifier.commit_through_fused(commit_path.last().copied(), next_spec, true, |e, taps_buf, toks_buf| {
                 dspark.encode_ingest_context_kv_path(e, taps_buf, 8, commit_path, p0, true);
                 if let Some(ref tr) = next_gpu_tree {
                     e.barrier();

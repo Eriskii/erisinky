@@ -2596,7 +2596,7 @@ fn run_check_verify(o: &Opts) {
                               p0 + step_i, top64[node].vals[0], t1_vals[tr_off + step_i]);
                 }
             }
-            verifier.commit_path(path).expect("commit_verify_path");
+            verifier.commit_through(*path.last().unwrap()).expect("commit verified branch");
             (ms, step_diffs)
         });
         println!("  [TREE  ] width2_t8 path={path:?} at pos={p0} -> {}: {ms:.2} ms | per_node={step_diffs:?}", sp_tree_sess.pos);
@@ -2649,7 +2649,7 @@ fn run_check_verify(o: &Opts) {
     toks8[5] = chain3[2];
     let tr_top = pool16.with_verifier(&mut s16_tr, |verifier| {
         let (tr_top, _) = verifier.verify_tree_tokens(&tree8, &toks8, false).expect("tr8");
-        verifier.commit_path(&[0, 2, 5]).expect("tr8 commit");
+        verifier.commit_through(5).expect("tr8 commit");
         tr_top
     });
     let (tr_next, _) = pool16.with_verifier(&mut s16_tr, |verifier| {
@@ -2666,7 +2666,7 @@ fn run_check_verify(o: &Opts) {
     toks8_alt[5] = chain3[2];
     let tr_top2 = pool16.with_verifier(&mut s16_tr2, |verifier| {
         let (tr_top2, _) = verifier.verify_tree_tokens(&tree8, &toks8_alt, false).expect("tr8 alt");
-        verifier.commit_path(&[0, 2, 5]).expect("tr8 alt commit");
+        verifier.commit_through(5).expect("tr8 alt commit");
         tr_top2
     });
     let (tr_next2, _) = pool16.with_verifier(&mut s16_tr2, |verifier| {

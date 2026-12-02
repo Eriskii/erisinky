@@ -2484,6 +2484,7 @@ pub struct SparseVerifyBuf {
     pending_p0: usize,
     pending_t: usize,
     pending_max_depth: usize,
+    pending_parents: [i8; crate::spec::SPEC_MAX_T],
     pending_first_page: usize,
     pending_base: SparsePageCounts,
     pending_pinned: Vec<u32>,
@@ -2565,6 +2566,37 @@ pub struct SparseVerifier<'pool, 'engine> {
     session: &'pool mut Kv256kSession,
 }
 
+/// A verified tree and its logits, borrowed inside `Kv256kPool::with_verified`.
+pub struct VerifiedDraft<'scope, 'pool, 'engine> {
+    verifier: &'scope mut SparseVerifier<'pool, 'engine>,
+    logits: Vec<crate::spec::TopKLogits>,
+}
+
+impl VerifiedDraft<'_, '_, '_> {
+    pub fn logits(&self) -> &[crate::spec::TopKLogits] {
+        &self.logits
+    }
+
+    pub fn commit_through(&mut self, node: usize) -> Result<(), String> {
+        self.commit(node, None)
+    }
+
+    pub fn commit_through_and_verify(
+        &mut self, node: usize, next_tree: &crate::spec::TreeSpec, next_tokens: &[u32],
+    ) -> Result<(), String> {
+        self.commit(node, Some((next_tree, Some(next_tokens))))
+    }
+
+    fn commit(&mut self, node: usize, next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>) -> Result<(), String> {
+        let result = self.verifier.commit_through_fused(Some(node), next, false, |_, _, _| {});
+        if result.is_ok() || !self.verifier.has_pending() {
+            self.logits = next.filter(|_| result.is_ok())
+                .map_or_else(Vec::new, |(tree, _)| self.verifier.read_verify_topk(tree.n_nodes));
+        }
+        result.map(|_| ())
+    }
+}
+
 impl SparseVerifier<'_, '_> {
     pub fn position(&self) -> usize {
         self.session.pos
@@ -2573,7 +2605,10 @@ impl SparseVerifier<'_, '_> {
     pub fn verify_tokens(
         &mut self, tokens: &[u32], capture_taps: bool,
     ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
-        let tree = crate::spec::TreeSpec::chain(tokens.len().saturating_sub(1));
+        if !(1..=crate::spec::SPEC_MAX_T).contains(&tokens.len()) {
+            return Err("sparse verification requires one to eight tokens".into());
+        }
+        let tree = crate::spec::TreeSpec::chain(tokens.len() - 1);
         self.verify_tree_tokens(&tree, tokens, capture_taps)
     }
 
@@ -2624,12 +2659,19 @@ impl SparseVerifier<'_, '_> {
         if accepted > 8 {
             return Err("sparse verification can accept at most eight tokens".into());
         }
-        let path: Vec<_> = (0..accepted).collect();
-        self.commit_path(&path)
+        if let Some(pending) = self.pool.verify_buf.as_ref() {
+            for node in 1..accepted {
+                if pending.pending_parents[node] != (node - 1) as i8 {
+                    return Err("use commit_through to accept a branch of a verified tree".into());
+                }
+            }
+        }
+        self.commit_through_fused(accepted.checked_sub(1), None, false, |_, _, _| {})?;
+        Ok(())
     }
 
-    pub fn commit_path(&mut self, path: &[usize]) -> Result<(), String> {
-        self.commit_path_and_run_fused(path, None, false, |_, _, _| {})?;
+    pub fn commit_through(&mut self, node: usize) -> Result<(), String> {
+        self.commit_through_fused(Some(node), None, false, |_, _, _| {})?;
         Ok(())
     }
 
@@ -2637,18 +2679,31 @@ impl SparseVerifier<'_, '_> {
         &mut self, accepted: usize, next: Option<(usize, Option<&[u32]>)>,
         capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
     ) -> Result<f64, String> {
-        let path: Vec<_> = (0..accepted).collect();
         let chain = next.map(|(n, _)| crate::spec::TreeSpec::chain(n.saturating_sub(1)));
         let next = chain.as_ref().zip(next.map(|(_, tokens)| tokens));
-        self.commit_path_and_run_fused(&path, next, capture_taps, after_commit)
+        self.commit_through_fused(accepted.checked_sub(1), next, capture_taps, after_commit)
     }
 
-    pub(crate) fn commit_path_and_run_fused(
-        &mut self, path: &[usize], next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>,
+    pub(crate) fn commit_through_fused(
+        &mut self, node: Option<usize>, next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>,
         capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
     ) -> Result<f64, String> {
         let pos = self.session.pos;
-        self.pool.commit_path_and_run_fused(self.session, pos, path, next, capture_taps, after_commit)
+        let mut path = [0; crate::spec::SPEC_MAX_T];
+        let mut start = path.len();
+        if let Some(mut node) = node {
+            let pending = self.pool.verify_buf.as_ref().ok_or("no pending verification")?;
+            if node >= pending.pending_t {
+                return Err("node is outside the pending verified tree".into());
+            }
+            loop {
+                start -= 1;
+                path[start] = node;
+                if node == 0 { break; }
+                node = pending.pending_parents[node] as usize;
+            }
+        }
+        self.pool.commit_path_and_run_fused(self.session, pos, &path[start..], next, capture_taps, after_commit)
     }
 
     pub(crate) fn read_verify_topk(&self, n: usize) -> Vec<crate::spec::TopKLogits> {
@@ -2675,6 +2730,17 @@ impl Drop for SparseVerifier<'_, '_> {
 }
 
 impl<'a> Kv256kPool<'a> {
+    pub fn with_verified<R>(
+        &mut self, session: &mut Kv256kSession,
+        tree: &crate::spec::TreeSpec, tokens: &[u32],
+        run: impl FnOnce(&mut VerifiedDraft<'_, '_, 'a>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.with_verifier(session, |verifier| {
+            let (logits, _) = verifier.verify_tree_tokens(tree, tokens, false)?;
+            run(&mut VerifiedDraft { verifier, logits })
+        })
+    }
+
     /// Run verification with exclusive access to the pool and session.
     ///
     /// The callback borrows the verifier. Any pending verification is discarded
@@ -4513,6 +4579,7 @@ impl<'a> Kv256kPool<'a> {
                 pending_p0: 0,
                 pending_t: 0,
                 pending_max_depth: 0,
+                pending_parents: [-1; crate::spec::SPEC_MAX_T],
                 pending_first_page: 0,
                 pending_base: SparsePageCounts::default(),
                 pending_pinned: Vec::new(),
@@ -4541,6 +4608,25 @@ impl<'a> Kv256kPool<'a> {
         }
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
+        }
+        let mut depths = [0u8; crate::spec::SPEC_MAX_T];
+        let mut ancestors = [0u8; crate::spec::SPEC_MAX_T];
+        ancestors[0] = 1;
+        if tree.parent[0] != -1 {
+            return Err("verified tree root must have no parent".into());
+        }
+        for node in 1..t {
+            let parent = tree.parent[node] as usize;
+            if parent >= node {
+                return Err("verified tree parent must precede its child".into());
+            }
+            depths[node] = depths[parent] + 1;
+            ancestors[node] = ancestors[parent] | (1 << node);
+        }
+        if tree.depth[..t] != depths[..t] || tree.anc_mask[..t] != ancestors[..t]
+            || tree.max_depth != usize::from(*depths[..t].iter().max().unwrap())
+        {
+            return Err("verified tree metadata does not match its parents".into());
         }
         if !self.cfg.use_tiered_swa {
             return Err("verify_tokens requires use_tiered_swa = true".to_string());
@@ -4666,6 +4752,7 @@ impl<'a> Kv256kPool<'a> {
             vb.pending_p0 = cur_p0;
             vb.pending_t = t;
             vb.pending_max_depth = tree.max_depth;
+            vb.pending_parents = tree.parent;
             vb.pending_first_page = first_page;
             vb.pending_base = base;
             vb.pending_pinned = pinned_now;
@@ -7967,11 +8054,18 @@ mod tests {
         assert_eq!(pool.free_sum.len(), free_summaries);
         assert_eq!(pool.lru.free_pids.len(), free);
         assert!(pool.lru.pin_count.iter().all(|&count| count == 0));
-        pool.with_verifier(&mut session, |verifier| {
-            verifier.verify_tokens(&tokens[63..64], false).unwrap();
-            verifier.commit(1).unwrap();
-        });
-        assert_eq!(session.pos, 64);
+        pool.cfg.max_ctx = 65;
+        let root = crate::spec::TreeSpec::chain(0);
+        pool.with_verified(&mut session, &root, &tokens[63..64], |draft| {
+            assert!(draft.commit_through(1).is_err());
+            assert_eq!(draft.logits().len(), 1);
+            draft.commit_through_and_verify(0, &root, &tokens[64..65])?;
+            assert_eq!(draft.logits().len(), 1);
+            draft.commit_through(0)?;
+            assert!(draft.logits().is_empty());
+            Ok(())
+        }).unwrap();
+        assert_eq!(session.pos, 65);
     }
 
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
