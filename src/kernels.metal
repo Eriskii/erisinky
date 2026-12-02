@@ -737,6 +737,8 @@ struct MoeArgs {
 
 #define GU_NSG 4
 
+struct block_q4_0_dec { half d; uchar qs[16]; };
+
 kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MoeArgs & a [[buffer(5)]],
                    ushort lane [[thread_index_in_simdgroup]]) {
     device const float * lg = A + a.logits_off;
@@ -744,6 +746,7 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
     float wsum = 0, myw = 0; int myid = 0;
+    float w_arr[TOPK];
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
         for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
@@ -752,11 +755,47 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
         const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
         if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
         if (lane == (ushort) k) { myid = win; myw = pw; }
+        w_arr[k] = pw;
         wsum += pw;
     }
+    const uint opt_topk = a.pad0 & 0xFFu;
+    const uint opt_pin = (a.pad0 >> 16) & 0xFFu;
+    const uint opt_mass = (a.pad0 >> 24) & 0xFFu;
+    const uint damp_pct = (a.pad1 >> 8) & 0xFFu;
+    int keep = TOPK;
+    if (opt_topk > 0u && (int) opt_topk < keep) keep = (int) opt_topk;
+    if (opt_mass > 0u && opt_mass < 100u && wsum > 1e-20f) {
+        const float target = wsum * (float(opt_mass) * 0.01f);
+        const int kmin = (opt_pin > 0u) ? (int) opt_pin : 2;
+        float acc = 0.0f;
+        int m = keep;
+        for (int k = 0; k < keep; k++) {
+            acc += w_arr[k];
+            if (k + 1 >= kmin && acc >= target) { m = k + 1; break; }
+        }
+        keep = m;
+    }
+    float wkept = 0.0f;
+    for (int k = 0; k < keep; k++) wkept += w_arr[k];
+    float denom = wkept + 1e-20f;
+    if (keep < TOPK && damp_pct > 0u) {
+        if (damp_pct == 50u) {
+            denom = sqrt(wkept * wsum) + 1e-20f;
+        } else if (damp_pct >= 100u) {
+            denom = wsum + 1e-20f;
+        } else {
+            const float g = float(damp_pct) * 0.01f;
+            denom = pow(wkept + 1e-20f, 1.0f - g) * pow(wsum + 1e-20f, g);
+        }
+    }
     if (lane < TOPK) {
-        A[a.sel_off + lane] = (float) myid;
-        A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+        if ((int) lane < keep) {
+            A[a.sel_off + lane] = (float) myid;
+            A[a.sel_off + TOPK + lane] = myw / denom * a.wscale;
+        } else {
+            A[a.sel_off + lane] = -1.0f;
+            A[a.sel_off + TOPK + lane] = 0.0f;
+        }
     }
 }
 
@@ -766,6 +805,7 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
                      uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
+    if (e < 0) return;
     const uint i = tgp.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
@@ -788,7 +828,17 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
     for (int rr = 0; rr < NR; rr++) {
         device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
         float sum = 0;
-        if (type == 8) {
+        if (type == 2) {
+            device const block_q4_0_dec * bq = (device const block_q4_0_dec *) rowp + b;
+            device const packed_uchar4 * qs4 = (device const packed_uchar4 *) bq->qs;
+            for (int i = 0; i < 4; i++) {
+                const uchar4 q = uchar4(qs4[i]);
+                const float4 lo = float4(int4(q & 0xF)) - 8.0f;
+                const float4 hi = float4(int4(q >> 4)) - 8.0f;
+                sum += dot(xv[i], lo) + dot(xv[4 + i], hi);
+            }
+            sum *= float(bq->d);
+        } else if (type == 8) {
             device const block_q8_0 * bq = (device const block_q8_0 *) rowp + b;
             device const packed_char4 * q = (device const packed_char4 *) bq->qs;
             for (int i = 0; i < 8; i++) sum += dot(xv[i], float4(char4(q[i])));
@@ -818,10 +868,11 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
     float acc[DN_NR] = {0, 0};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const int e = (int) A[a.sel_off + k];
+        if (e < 0) continue;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
         down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {

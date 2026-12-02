@@ -5007,6 +5007,17 @@ kernel void k_wht32_act(device float * A [[buffer(2)]],
                         ushort lane [[thread_index_in_simdgroup]]) {
     const uint blk = tgp.x, row = tgp.y;
     if (row >= a.nrows) return;
+    if (a.pad0 == 1u) {
+        device float * Xf = A + a.xh_off;
+        const ulong idx = (ulong) row * a.K + (ulong) blk * 32ul + lane;
+        float v = Xf[idx] * dn_rademacher(blk, lane);
+        for (ushort stride = 1u; stride < 32u; stride <<= 1) {
+            const float other = simd_shuffle_xor(v, stride);
+            v = ((lane & stride) == 0u) ? (v + other) : (other - v);
+        }
+        Xf[idx] = v * 0.1767766953f;
+        return;
+    }
     device half * X = (device half *) (A + a.xh_off);
     const ulong idx = (ulong) row * a.K + (ulong) blk * 32ul + lane;
     float v = float(X[idx]) * dn_rademacher(blk, lane);
