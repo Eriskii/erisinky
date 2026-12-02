@@ -10,18 +10,20 @@ Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5
 
 ---
 
-## Variable-Loop (`TML-d24-varloop-research`) Branch Overview
+## [This Fork: `turbo-varloop`] Variable-Loop (`TML-d24-varloop-research`, `1..5` Loops) Overview
 
-This `turbo-varloop` branch extends `erisinky v0.2.0` to run **Thinking Machines' variable-looped MoE model [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)** (`1..5` recurrent loop passes, `Q4_K_M` 16.3 GiB + its bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) DSpark drafter) while preserving **100% backwards compatibility** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`.
+This branch extends upstream `erisinky v0.2.0` to run **Thinking Machines' variable-looped MoE model [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)** (`1..5` recurrent loop passes, `Q4_K_M` 16.3 GiB + its bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) DSpark drafter) while preserving **100% backwards compatibility** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`.
 
-### Blind Benchmark Summary (Apple M5 Max, 16.3 GiB `Q4_K_M`, `effort=0.50, temp=1.0, ctx=32768`)
+### New Fork Benchmarks — `TML-d24-varloop-research` vs Upstream `3L` (`v0.2.0`)
 
-| Benchmark (100% Blind) | Eris `v0.2.0` (`3L`) | Base `4L+LoopCD` | **Our `turbo-varloop` Stack** | Gain vs Eris `3L` |
-|---|---:|---:|---:|---|
-| **Official AIME 2025 (`30/30`, no tool)** | `24/30 (80.0%)` `--fast` @ `80.6 t/s`<br>`25/30 (83.3%)` `--slow` @ `58.0 t/s` | — | **`26/30 (86.7%)` @ `76.2 t/s`**<br>(`26/26` non-`tclose`, ties Opus 4.5 `87.0%`) | **`+6.7 pp`** vs `--fast`<br>**`+3.4 pp` @ `+31%` speed** vs `--slow` |
-| **Official AIME 2025 (`30/30`, `+tool` on 4 `tclose` misses)** | — | — | **`30/30 (100.0%)`** (`4/4` rescued `1.1–1.7×` faster) | **`+20.0 pp`** |
-| **Full LiveCodeBench 2025 `test6` (`lcb_mix30`: `10E/10M/10H`)** | `23/30 (76.7%)` in `77.8m`<br>(`10E / 9M / 4H`) | `22/30 (73.3%)` in `82.9m`<br>(`10E / 7M / 5H`) | **`27/30 (90.0%)` in `73.7m`**<br>(**`10E / 10M / 7H`**, `23/23` non-`tclose`) | **`+13.3 pp` overall, `+30 pp` Hard, `4.1m` faster** (`9.2m` faster than base `4L`) |
-| **Blind MATH-500 (`math_mix25`: `5 × L1..L5`)** | `24/25 (96.0%)` in `187.9s` | `25/25 (100.0%)` in `344.6s` | **`25/25 (100.0%)` @ `88.7 t/s`** (`r2_s016`)<br>`24/25 (96.0%)` @ **`95.6 t/s`** (`r3_s020`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`) | **`+4.0 pp`** (`r2`) / **`113 t/s` L1–L3** (`r3`) |
+*Measured on **Apple M5 Max (48 GB)**, `Q4_K_M` (16.3 GiB), `effort=0.50, temp=1.0, ctx=32768`. Clearly split between **Track 1 (zero-training engine/steering)** and **Track 2 (+17.13 MiB `rank=8` KL-GRPO `.ilora` patch)** — see [Upstream `v0.2.0` (`3L`) Benchmarks](#upstream-erisinky-v020-benchmarks-stock-3-pass-inkling-2-mini) below for the original stock 3-pass numbers.*
+
+| Benchmark (100% Blind) | Track | Upstream `3L` (`v0.2.0` anchor) | Base `4L+LoopCD` | **This Fork (`turbo-varloop`)** | Gain vs Upstream `3L` |
+|---|---|---:|---:|---:|---|
+| **Official AIME 2025 (`30/30`, no tool)** | **Track 1** *(zero training)* | `24/30 (80.0%)` `--fast` @ `80.6 t/s`<br>`25/30 (83.3%)` `--slow` @ `58.0 t/s` | — | **`26/30 (86.7%)` @ `76.2 t/s`**<br>(`26/26` non-`tclose`, ties Opus 4.5 `87.0%`) | **`+6.7 pp`** vs `--fast`<br>**`+3.4 pp` @ `+31%` speed** vs `--slow` |
+| **Official AIME 2025 (`30/30`, `+tool` on 4 `tclose` misses)** | **Track 1** *(zero training)* | — | — | **`30/30 (100.0%)`**<br>(`4/4` rescued `1.1–1.7×` faster @ `74–85 t/s`) | **`+20.0 pp`** |
+| **Full LiveCodeBench 2025 `test6` (`lcb_mix30`: `10E/10M/10H`)** | **Track 2** *(+`r3_s020.ilora` + adaptive depth)* | `23/30 (76.7%)` in `77.8m`<br>(`10E / 9M / 4H`) | `22/30 (73.3%)` in `82.9m`<br>(`10E / 7M / 5H`) | **`27/30 (90.0%)` in `73.7m`**<br>(**`10E / 10M / 7H`**, `23/23` non-`tclose`) | **`+13.3 pp` overall, `+30 pp` Hard, `4.1m` faster** (`9.2m` faster than base `4L`) |
+| **Blind MATH-500 (`math_mix25`: `5 × L1..L5`)** | **Track 2** *(+`r2`/`r3` `.ilora`)* | `24/25 (96.0%)` in `187.9s` | `25/25 (100.0%)` in `344.6s` | **`25/25 (100.0%)` @ `88.7 t/s`** (`r2_s016`)<br>`24/25 (96.0%)` @ **`95.6 t/s`** (`r3_s020`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`) | **`+4.0 pp`** (`r2`) / **`113 t/s` L1–L3** (`r3`) |
 
 ### Techniques Added
 1. **Dynamic `1..=5` Loop Engine & `ws5p` MoE Pruning (`src/engine.rs`, `src/kernels.metal`, `src/verify.metal`):** Dynamic per-pass KV/conv-state allocation (`Engine::load_with_passes`), 5-pass stage-mass MoE pruning (`ws5p`), and zero-extra-KV **LoopCD-Hidden (`omega=0.25`)** inside DSpark.
@@ -185,9 +187,9 @@ Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_N
 
 ---
 
-## Benchmarks
+## Upstream `erisinky v0.2.0` Benchmarks (Stock 3-Pass `Inkling-2-Mini`)
 
-All numbers measured on **Apple M5 Pro (48 GB)** with `Inkling-2-Mini-Q4_K_M.gguf`.
+*Original upstream `v0.2.0` benchmarks preserved for reference — measured on **Apple M5 Pro (48 GB)** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`. For the new `1..5`-loop `TML-d24-varloop-research` benchmarks, see [New Fork Benchmarks](#new-fork-benchmarks--tml-d24-varloop-research-vs-upstream-3l-v020) above and [`docs/varloop_report.md`](docs/varloop_report.md).*
 
 ### 1. Stock Dense Engine vs. `llama.cpp`
 
