@@ -1,3 +1,25 @@
+// Contiguous rows per lane in a Metal cooperative tensor. The host checks both
+// the GEMM and attention layouts before enabling these vectorized epilogues.
+#ifndef INK_ACC_WIDTH
+#define INK_ACC_WIDTH 4
+#endif
+enum : short { ACC_WIDTH = INK_ACC_WIDTH, SG_UP_OFFSET = 4 * ACC_WIDTH };
+using acc_float = vec<float, ACC_WIDTH>;
+using acc_half = vec<half, ACC_WIDTH>;
+
+// In a 64-row GEMM tile, the upper 32 rows are paired with the lower 32.
+// M4 interleaves the two token rows after each eight gate/up elements.
+inline short sg_gate_base(short group) {
+    return group * ACC_WIDTH + (group / 4) * SG_UP_OFFSET;
+}
+
+template<typename Tensor>
+inline acc_float acc_read(thread Tensor &acc, short base) {
+    acc_float values;
+    for (short d = 0; d < ACC_WIDTH; ++d) values[d] = acc[base + d];
+    return values;
+}
+
 // ================================ batched prefill kernels ================================
 // Activations are [T][dim] row-major f32 in the arena A. Included after kernels.metal.
 
@@ -930,9 +952,9 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     auto tv0 = tensor(vbase, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
-    // this thread's accumulators: 4 quads of (4 consecutive dims, one query row)
-    ushort cd[4], cr[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    // Each contiguous group belongs to one query row.
+    ushort cd[16 / ACC_WIDTH], cr[16 / ACC_WIDTH];
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) { const auto ix = co.get_multidimensional_index(q * ACC_WIDTH); cd[q] = ix[0]; cr[q] = ix[1]; }
     // this simdgroup's query rows: j = jj * 8 + sg
     float M[4], S[4];
     for (short jj = 0; jj < 4; jj++) {
@@ -996,12 +1018,9 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-            const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
-            co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
-            co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
-            co[8] *= r2; co[9] *= r2; co[10] *= r2; co[11] *= r2;
-            co[12] *= r3; co[13] *= r3; co[14] *= r3; co[15] *= r3;
+        for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+            const float scale = sr[cr[q]];
+            for (short d = 0; d < ACC_WIDTH; ++d) co[q * ACC_WIDTH + d] *= scale;
         }
         auto tv = tensor(vbase + idx * HD, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
         mm_pv.run(tp, tv, co);
@@ -1010,13 +1029,13 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const uint row = cr[q];
         if (row < nq) {
             const uint o = (t0 + row) * (NH * HD) + h * HD + cd[q];
-            const float4 gt = a.ghalf ? float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o)) : *(device const float4 *) (A + a.gate_off + o);
-            const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
-            *(device half4 *) (out + o) = half4(v);
+            const acc_float gt = a.ghalf ? acc_float(*(device const acc_half *) ((device const half *) (A + a.gate_off) + o)) : *(device const acc_float *) (A + a.gate_off + o);
+            const acc_float v = acc_read(co, q * ACC_WIDTH) * sr[row] / (1.0f + exp(-gt));
+            *(device acc_half *) (out + o) = acc_half(v);
         }
     }
 }
@@ -1204,8 +1223,8 @@ inline void wstage(device const uchar * wr, uint wtype, uint k0, uint hp, thread
 // 128 threads, double-buffered), and every simdgroup runs its OWN tensor op (execution_simdgroup) on its own 16 tokens with the
 // accumulators (64 x 16) in registers. Compared with one op over the whole threadgroup this is a little faster, and simdgroups
 // whose tokens do not exist simply skip the matmul, so ragged token counts cost 16-token granularity instead of a whole tile.
-// Register epilogues rely on the op's accumulator layout: 8 quads of 4 consecutive rows per thread, quads q and q+4 holding rows
-// r and r+32 of the same token. Engine::load verifies this with k_layout_sg before enabling the path.
+// Register epilogues require aligned groups of consecutive rows and matching gate/up pairs.
+// Engine::load verifies these properties with k_layout_sg before enabling the path.
 #define SGOP(mm) mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, HB_M, HB_K, false, true, false, \
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm
 
@@ -1247,10 +1266,11 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
     if (!on) return;
     if (S.hout) {
         device half * yo = (device half *) (A + S.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
+        for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
+            const short i = q * ACC_WIDTH;
+            const auto ix = cT.get_multidimensional_index(i);
             const uint r = r0 + ix[0], t = t0 + ix[1];
-            if (r < S.nrows && t < T) *(device half4 *) (yo + (ulong) t * S.ldo + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            if (r < S.nrows && t < T) *(device acc_half *) (yo + (ulong) t * S.ldo + r) = acc_half(acc_read(cT, i));
         }
         return;
     }
@@ -1301,23 +1321,25 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     if (!on) return;
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
+        for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
+            const short i = q * ACC_WIDTH;
+            const auto ix = cT.get_multidimensional_index(i);
             const uint r = ix[0], t = ts0 + ix[1];
-            if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            if (t < cnt) *(device acc_half *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = acc_half(acc_read(cT, i));
         }
         return;
     }
     device half * act = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);          // gate rows r..r+3; quad q+4 holds the matching up rows
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+        const short i = sg_gate_base(q);
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = ts0 + ix[1];
         if (t < cnt) {
-            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
+            const acc_float gt = acc_read(cT, i);
+            const acc_float up = acc_read(cT, i + SG_UP_OFFSET);
+            const acc_float su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+            const acc_float o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+            *(device acc_half *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = acc_half(o);
         }
     }
 }
@@ -1356,15 +1378,16 @@ kernel void k_ctrl_gf_t(device const uchar * PB [[buffer(1)]], device float * A 
     if (!on) return;
     { auto sx = tX.slice(0, 0); mm.run(sx, tA0, cT); }
     { auto sx = tX.slice(32, 0); mm.run(sx, tA1, cT); }
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+        const short i = sg_gate_base(q);
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = t0 + ix[1];
         if (t < a.T) {
             const uint o = t * E + cb * 32 + r;
-            const float4 gn = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 fg = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 u = *(device const float4 *) (A + J.u_off + o), m = *(device const float4 *) (A + J.m_off + o);
-            *(device float4 *) (A + J.raw_off + o) = u - tanh(fg) * u + tanh(gn) * m;
+            const acc_float gn = acc_read(cT, i);
+            const acc_float fg = acc_read(cT, i + SG_UP_OFFSET);
+            const acc_float u = *(device const acc_float *) (A + J.u_off + o), m = *(device const acc_float *) (A + J.m_off + o);
+            *(device acc_float *) (A + J.raw_off + o) = u - tanh(fg) * u + tanh(gn) * m;
         }
     }
 }
@@ -1378,8 +1401,11 @@ kernel void k_layout_sg(device float * A [[buffer(2)]], constant uint & out_off 
     SGOP(mm);
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     device int * o = (device int *) (A + out_off) + tid * 64;
-    for (short i = 0; i < cT.get_capacity() && i < 63; ++i) {
-        if (cT.is_valid_element(i)) { const auto ix = cT.get_multidimensional_index(i); o[i] = (ix[0] << 16) | ix[1]; } else o[i] = -1;
-    }
     o[63] = cT.get_capacity();
+    if (cT.get_capacity() != 32) return;
+    // Expose the 16 gate values followed by their matching up values.
+    for (short i = 0; i < 32; ++i) {
+        const short j = sg_gate_base((i % 16) / ACC_WIDTH) + i % ACC_WIDTH + (i / 16) * SG_UP_OFFSET;
+        if (cT.is_valid_element(j)) { const auto ix = cT.get_multidimensional_index(j); o[i] = (ix[0] << 16) | ix[1]; } else o[i] = -1;
+    }
 }

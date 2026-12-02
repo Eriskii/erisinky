@@ -12,6 +12,24 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+#ifndef INK_ACC_WIDTH
+#define INK_ACC_WIDTH 4
+#endif
+enum : short { DS_ACC_WIDTH = INK_ACC_WIDTH, DS_SG_UP_OFFSET = 4 * DS_ACC_WIDTH };
+using ds_acc_float = vec<float, DS_ACC_WIDTH>;
+using ds_acc_half = vec<half, DS_ACC_WIDTH>;
+
+inline short ds_sg_gate_base(short group) {
+    return group * DS_ACC_WIDTH + (group / 4) * DS_SG_UP_OFFSET;
+}
+
+template<typename Tensor>
+inline ds_acc_float ds_acc_read(thread Tensor &acc, short base) {
+    ds_acc_float values;
+    for (short d = 0; d < DS_ACC_WIDTH; ++d) values[d] = acc[base + d];
+    return values;
+}
+
 #define DS_E        2304
 #define DS_NH       24
 #define DS_NKV      8
@@ -2318,11 +2336,12 @@ kernel void k_ds_lin_q4_sg(device const uchar * W_QS [[buffer(0)]],
     }
     if (!on) return;
     device half * yo = OUT + a.out_off;
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 32 / DS_ACC_WIDTH; ++q) {
+        const short i = q * DS_ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = r0 + ix[0], t = t0 + ix[1];
         if (r < a.N && t < T) {
-            *(device half4 *) (yo + (ulong) t * a.ldo + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            *(device ds_acc_half *) (yo + (ulong) t * a.ldo + r) = ds_acc_half(ds_acc_read(cT, i));
         }
     }
 }
@@ -2375,13 +2394,14 @@ kernel void k_ds_gate_up_silu_q4_sg(device const uchar * G_QS [[buffer(0)]],
     }
     if (!on) return;
     device half * yo = OUT + a.out_off;
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 16 / DS_ACC_WIDTH; ++q) {
+        const short i = ds_sg_gate_base(q);
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = t0 + ix[1];
         if (t < T) {
-            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            *(device half4 *) (yo + (ulong) t * a.ldo + cb * 32u + r) = half4((gt / (1.0f + exp(-gt))) * up);
+            const ds_acc_float gt = ds_acc_read(cT, i);
+            const ds_acc_float up = ds_acc_read(cT, i + DS_SG_UP_OFFSET);
+            *(device ds_acc_half *) (yo + (ulong) t * a.ldo + cb * 32u + r) = ds_acc_half((gt / (1.0f + exp(-gt))) * up);
         }
     }
 }
@@ -2652,19 +2672,25 @@ kernel void k_ds_markov_ctx_sg(device const ushort * RNN_W [[buffer(0)]],
         buf ^= 1u;
     }
     if (!on) return;
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 32 / DS_ACC_WIDTH; ++q) {
+        const short i = q * DS_ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = r0 + ix[0], t = t0 + ix[1];
         if (r < 3u * DS_RANK && t < T) {
-            float4 v = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+            ds_acc_float v = ds_acc_read(cT, i);
             if (a.add_frnn == 0u) {
+#if INK_ACC_WIDTH == 4
                 const ushort4 b4 = *(device const ushort4 *) (RNN_B + r);
                 v += float4(ds_bf16f(b4.x), ds_bf16f(b4.y), ds_bf16f(b4.z), ds_bf16f(b4.w));
+#else
+                const ushort2 b2 = *(device const ushort2 *) (RNN_B + r);
+                v += float2(ds_bf16f(b2.x), ds_bf16f(b2.y));
+#endif
             } else {
                 const uint b = t / a.n_spec;
-                v += *(device const float4 *) (FRNN_CTX + (ulong) b * (3u * DS_RANK) + r);
+                v += *(device const ds_acc_float *) (FRNN_CTX + (ulong) b * (3u * DS_RANK) + r);
             }
-            *(device float4 *) (OUT + (ulong) t * (3u * DS_RANK) + r) = v;
+            *(device ds_acc_float *) (OUT + (ulong) t * (3u * DS_RANK) + r) = v;
         }
     }
 }
@@ -2774,10 +2800,12 @@ kernel void k_ds_markov_argmax_q8_sg4(device const char * FOLD_QS [[buffer(0)]],
     auto tX = tensor((device half *) LATENT_H + (ulong) (on ? t0 : 0u) * DS_RANK, dextents<int32_t, 2>(DS_RANK, nt), array<int, 2>({1, DS_RANK}));
     DS_SGOP(mm);
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
-    ushort qr[4], qt[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = cT.get_multidimensional_index(4 * q); qr[q] = ix[0]; qt[q] = ix[1]; }
-    float bv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    uint bi[4] = {0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu};
+    constexpr short groups = 16 / DS_ACC_WIDTH;
+    ushort qr[groups], qt[groups];
+    for (short q = 0; q < groups; ++q) { const auto ix = cT.get_multidimensional_index(ds_sg_gate_base(q)); qr[q] = ix[0]; qt[q] = ix[1]; }
+    float bv[groups];
+    uint bi[groups];
+    for (short q = 0; q < groups; ++q) { bv[q] = -INFINITY; bi[q] = 0x7fffffffu; }
     const uint widx = tid * 16u, rr = widx / DS_HB_K, hp = (widx % DS_HB_K) / 16u;
 
     for (uint r0 = c0; r0 < c1; r0 += DS_HB_M) {
@@ -2807,20 +2835,20 @@ kernel void k_ds_markov_argmax_q8_sg4(device const char * FOLD_QS [[buffer(0)]],
             buf ^= 1u;
         }
         if (on) {
-            for (short q = 0; q < 4; ++q) {
+            for (short q = 0; q < groups; ++q) {
                 const uint t = t0 + qt[q];
                 if (t < B) {
                     const ulong base_row = ((ulong) t * a.n_spec + a.step) * a.n_vocab;
                     const uint r_lo = r0 + qr[q], r_hi = r_lo + 32u;
-                    for (uint d = 0u; d < 4u; d++) {
+                    for (uint d = 0u; d < (uint) DS_ACC_WIDTH; d++) {
                         const uint idx = r_lo + d;
                         if (idx < a.n_vocab) {
-                            const float v = cT[4 * q + d] + float(BASE_LOGITS[base_row + idx]) + FOLD_BIAS[idx];
+                            const float v = cT[ds_sg_gate_base(q) + d] + float(BASE_LOGITS[base_row + idx]) + FOLD_BIAS[idx];
                             if (v > bv[q] || (v == bv[q] && idx < bi[q])) { bv[q] = v; bi[q] = idx; }
                         }
                         const uint idx2 = r_hi + d;
                         if (idx2 < a.n_vocab) {
-                            const float v2 = cT[4 * q + 16 + d] + float(BASE_LOGITS[base_row + idx2]) + FOLD_BIAS[idx2];
+                            const float v2 = cT[ds_sg_gate_base(q) + DS_SG_UP_OFFSET + d] + float(BASE_LOGITS[base_row + idx2]) + FOLD_BIAS[idx2];
                             if (v2 > bv[q] || (v2 == bv[q] && idx2 < bi[q])) { bv[q] = v2; bi[q] = idx2; }
                         }
                     }
@@ -2831,7 +2859,7 @@ kernel void k_ds_markov_argmax_q8_sg4(device const char * FOLD_QS [[buffer(0)]],
     if (!on) return;
     for (int tt = 0; tt < nt; tt++) {
         float lv = -INFINITY; uint li = 0x7fffffffu;
-        for (short q = 0; q < 4; ++q) {
+        for (short q = 0; q < groups; ++q) {
             if (qt[q] == tt && (bv[q] > lv || (bv[q] == lv && bi[q] < li))) { lv = bv[q]; li = bi[q]; }
         }
         const float mv = simd_max(lv);
@@ -2929,14 +2957,15 @@ kernel void k_ds_markov_slice_q8_sg4(device const char * FOLD_QS [[buffer(0)]],
         buf ^= 1u;
     }
     if (!on) return;
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 32 / DS_ACC_WIDTH; ++q) {
+        const short i = q * DS_ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
         const uint rl = r_loc + ix[0], r = a.vstart + rl, t = t0 + ix[1];
         if (t < B && rl < a.vcount && r < a.n_vocab) {
             const ulong base_row = ((ulong) t * a.n_spec + a.step) * a.n_vocab;
-            for (uint d = 0u; d < 4u && (rl + d) < a.vcount && (r + d) < a.n_vocab; d++) {
+            for (uint d = 0u; d < (uint) DS_ACC_WIDTH && (rl + d) < a.vcount && (r + d) < a.n_vocab; d++) {
                 const uint vr = r + d;
-                SLICE[(ulong) t * a.vcount + rl + d] = cT[4 * q + d] + float(BASE_LOGITS[base_row + vr]) + FOLD_BIAS[vr];
+                SLICE[(ulong) t * a.vcount + rl + d] = cT[i + d] + float(BASE_LOGITS[base_row + vr]) + FOLD_BIAS[vr];
             }
         }
     }

@@ -2272,6 +2272,7 @@ impl Engine {
     /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
     /// (see the comment above k_gemm_sg in prefill.metal).
     fn layout_ok(&self) -> bool {
+        let width = self.gpu.accumulator_width;
         {
             let out_off = self.ba.get().yd;
             let cb = self.gpu.cmd();
@@ -2280,19 +2281,21 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 32);
             e.end(); cb.commit(); cb.waitUntilCompleted();
+            if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed { return false; }
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 32 * 64) };
             for t in 0..32 {
                 if o[t * 64 + 63] != 32 { return false; }
                 let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
-                for q in 0..8 {
-                    let (r0, t0) = rt(4 * q);
-                    if o[t * 64 + 4 * q] < 0 || r0 % 4 != 0 || t0 >= 16 { return false; }
-                    for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return false; } }
-                    if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return false; }
+                // k_layout_sg reports the gate half first, then the paired up half.
+                for i in (0..32).step_by(width) {
+                    let (row, token) = rt(i);
+                    if !(0..64).contains(&row) || row % width as i32 != 0 || token >= 16 { return false; }
+                    for d in 1..width { if rt(i + d) != (row + d as i32, token) { return false; } }
+                    if i < 16 && (row >= 32 || rt(i + 16) != (row + 32, token)) { return false; }
                 }
             }
         }
-        // attention P.V accumulators: 16 per thread, quads of 4 consecutive dims of one query row
+        // Attention P.V accumulators: each aligned vector must belong to one query row.
         {
             let out_off = self.ba.get().yd;
             let cb = self.gpu.cmd();
@@ -2301,13 +2304,15 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_att")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 256);
             e.end(); cb.commit(); cb.waitUntilCompleted();
+            if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed { return false; }
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 256 * 64) };
             for t in 0..256 {
                 if o[t * 64 + 63] != 16 { return false; }
-                for q in 0..4 {
-                    let (d0, r0) = (o[t * 64 + 4 * q] >> 16, o[t * 64 + 4 * q] & 0xffff);
-                    if o[t * 64 + 4 * q] < 0 || d0 % 4 != 0 { return false; }
-                    for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { return false; } }
+                for i in (0..16).step_by(width) {
+                    let group = &o[t * 64 + i..][..width];
+                    let (dim, row) = (group[0] >> 16, group[0] & 0xffff);
+                    if !(0..HD as i32).contains(&dim) || dim % width as i32 != 0 || row >= 32 { return false; }
+                    for d in 1..width { if group[d] != ((dim + d as i32) << 16 | row) { return false; } }
                 }
             }
         }
@@ -4455,3 +4460,6 @@ impl Engine {
         out
     }
 }
+
+#[cfg(test)]
+mod accumulator_tests;

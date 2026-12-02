@@ -515,45 +515,38 @@ kernel void k_moe_sg_lora(
     device half * act = (device half *) (A + a.out_off);
     device const half * b0e = ((la.flags & 1u) != 0u) ? (device const half *) (AD0 + la.b0_off + (ulong) e * la.b0_exp_bytes) : nullptr;
     device const half * b1e = ((la.flags & 2u) != 0u) ? (device const half *) (AD1 + la.b1_off + (ulong) e * la.b1_exp_bytes) : nullptr;
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+        const short i = sg_gate_base(q);
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = ts0 + ix[1];
         if (t < cnt) {
-            float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+            acc_float gt = acc_read(cT, i);
+            acc_float up = acc_read(cT, i + SG_UP_OFFSET);
             const uint rg = cb * 32u + r;
             const uint ru = FF + rg;
             if (b0e != nullptr) {
                 device const float * t0 = A + la.tmp_off + (ulong) (as0 + t) * 16u;
                 for (uint j = 0; j < la.r0; j++) {
                     const float tv = t0[j];
-                    gt.x += float(b0e[(ulong) (rg + 0u) * la.r0 + j]) * tv;
-                    gt.y += float(b0e[(ulong) (rg + 1u) * la.r0 + j]) * tv;
-                    gt.z += float(b0e[(ulong) (rg + 2u) * la.r0 + j]) * tv;
-                    gt.w += float(b0e[(ulong) (rg + 3u) * la.r0 + j]) * tv;
-                    up.x += float(b0e[(ulong) (ru + 0u) * la.r0 + j]) * tv;
-                    up.y += float(b0e[(ulong) (ru + 1u) * la.r0 + j]) * tv;
-                    up.z += float(b0e[(ulong) (ru + 2u) * la.r0 + j]) * tv;
-                    up.w += float(b0e[(ulong) (ru + 3u) * la.r0 + j]) * tv;
+                    for (short d = 0; d < ACC_WIDTH; ++d) {
+                        gt[d] += float(b0e[(ulong) (rg + d) * la.r0 + j]) * tv;
+                        up[d] += float(b0e[(ulong) (ru + d) * la.r0 + j]) * tv;
+                    }
                 }
             }
             if (b1e != nullptr) {
                 device const float * t1 = A + la.tmp_off + (ulong) (as0 + t) * 16u + 8u;
                 for (uint j = 0; j < la.r1; j++) {
                     const float tv = t1[j];
-                    gt.x += float(b1e[(ulong) (rg + 0u) * la.r1 + j]) * tv;
-                    gt.y += float(b1e[(ulong) (rg + 1u) * la.r1 + j]) * tv;
-                    gt.z += float(b1e[(ulong) (rg + 2u) * la.r1 + j]) * tv;
-                    gt.w += float(b1e[(ulong) (rg + 3u) * la.r1 + j]) * tv;
-                    up.x += float(b1e[(ulong) (ru + 0u) * la.r1 + j]) * tv;
-                    up.y += float(b1e[(ulong) (ru + 1u) * la.r1 + j]) * tv;
-                    up.z += float(b1e[(ulong) (ru + 2u) * la.r1 + j]) * tv;
-                    up.w += float(b1e[(ulong) (ru + 3u) * la.r1 + j]) * tv;
+                    for (short d = 0; d < ACC_WIDTH; ++d) {
+                        gt[d] += float(b1e[(ulong) (rg + d) * la.r1 + j]) * tv;
+                        up[d] += float(b1e[(ulong) (ru + d) * la.r1 + j]) * tv;
+                    }
                 }
             }
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
+            const acc_float su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+            const acc_float o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+            *(device acc_half *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = acc_half(o);
         }
     }
 }

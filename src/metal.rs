@@ -15,6 +15,7 @@ pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pub accumulator_width: usize,
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     psos: std::cell::RefCell<HashMap<String, Pso>>,
 }
@@ -23,24 +24,28 @@ impl Gpu {
     pub fn new(src: &str, kernels: &[&str]) -> Gpu {
         let dev = MTLCreateSystemDefaultDevice().expect("no Metal device");
         let queue = dev.newCommandQueue().expect("queue");
+        // Apple10 (M5) lays out 4 contiguous rows/lane in cooperative tensors; Apple7/8/9 (M1-M4) lay out 2.
+        let accumulator_width = if dev.supportsFamily(MTLGPUFamily::Apple10) { 4 } else { 2 };
+        let src = format!("#define INK_ACC_WIDTH {accumulator_width}\n{src}");
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Fast);
         opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
         let lib = dev
-            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
-        let g = Gpu { dev, queue, lib, psos: Default::default() };
+        let g = Gpu { dev, queue, accumulator_width, lib, psos: Default::default() };
         for k in kernels { g.pso(k); }
         g
     }
 
     /// Compile an auxiliary Metal 4 library on this device and return pre-built pipeline states.
     pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
+        let src = format!("#define INK_ACC_WIDTH {}\n{src}", self.accumulator_width);
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Fast);
         opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
         let lib = self.dev
-            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal aux compile failed:\n{}", e.localizedDescription()));
         let mut out = HashMap::new();
         for &name in kernels {
