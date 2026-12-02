@@ -2413,7 +2413,7 @@ pub struct SparseVerifyBuf {
 }
 
 #[derive(Clone, Copy)]
-pub struct PreparedSparseVerify {
+struct PreparedSparseVerify {
     pub cur_p0: usize,
     pub t: usize,
     pub cs_slot: u32,
@@ -2477,7 +2477,139 @@ pub struct Kv256kPool<'a> {
     pub verify_moe: VerifyMoeOpt,
 }
 
+/// Exclusive access to the pool's sparse verification scratch and one session.
+/// The pool discards any uncommitted verification when the callback ends.
+pub struct SparseVerifier<'pool, 'engine> {
+    pool: &'pool mut Kv256kPool<'engine>,
+    session: &'pool mut Kv256kSession,
+}
+
+impl SparseVerifier<'_, '_> {
+    pub fn position(&self) -> usize {
+        self.session.pos
+    }
+
+    pub fn verify_tokens(
+        &mut self, tokens: &[u32], capture_taps: bool,
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        let tree = crate::spec::TreeSpec::chain(tokens.len().saturating_sub(1));
+        self.verify_tree_tokens(&tree, tokens, capture_taps)
+    }
+
+    pub fn verify_tree_tokens(
+        &mut self, tree: &crate::spec::TreeSpec, tokens: &[u32], capture_taps: bool,
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.run_verify(tree, Some(tokens), capture_taps, |_, _| {})
+    }
+
+    pub(crate) fn verify_generated(
+        &mut self, tree: &crate::spec::TreeSpec, draft: impl FnOnce(&Enc, &Buf),
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.run_verify(tree, None, true, draft)
+    }
+
+    fn run_verify(
+        &mut self, tree: &crate::spec::TreeSpec, tokens: Option<&[u32]>,
+        capture_taps: bool, draft: impl FnOnce(&Enc, &Buf),
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.discard_pending()?;
+        let prep = self.pool.prepare_verify_step_tree(self.session, tree, tokens)?;
+        let cb = self.pool.eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        draft(&e, &self.pool.toks[0]);
+        self.pool.encode_verify_body(&e, &prep, capture_taps);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        Ok((self.read_verify_topk(tree.n_nodes), ms))
+    }
+
+    pub fn commit(&mut self, accepted: usize) -> Result<(), String> {
+        if accepted > 8 {
+            return Err("sparse verification can accept at most eight tokens".into());
+        }
+        let path: Vec<_> = (0..accepted).collect();
+        self.commit_path(&path)
+    }
+
+    pub fn commit_path(&mut self, path: &[usize]) -> Result<(), String> {
+        self.commit_path_and_run_fused(path, None, false, |_, _, _| {})?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_and_run_fused(
+        &mut self, accepted: usize, next: Option<(usize, Option<&[u32]>)>,
+        capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> Result<f64, String> {
+        let path: Vec<_> = (0..accepted).collect();
+        let chain = next.map(|(n, _)| crate::spec::TreeSpec::chain(n.saturating_sub(1)));
+        let next = chain.as_ref().zip(next.map(|(_, tokens)| tokens));
+        self.commit_path_and_run_fused(&path, next, capture_taps, after_commit)
+    }
+
+    pub(crate) fn commit_path_and_run_fused(
+        &mut self, path: &[usize], next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>,
+        capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> Result<f64, String> {
+        let pos = self.session.pos;
+        self.pool.commit_path_and_run_fused(self.session, pos, path, next, capture_taps, after_commit)
+    }
+
+    pub(crate) fn read_verify_topk(&self, n: usize) -> Vec<crate::spec::TopKLogits> {
+        self.pool.read_verify_topk(n)
+    }
+
+    fn discard_pending(&mut self) -> Result<(), String> {
+        if self.pool.verify_buf.as_ref().is_some_and(|buf| buf.pending_t != 0) {
+            self.commit_path_and_run_fused(&[], None, false, |_, _, _| {})?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SparseVerifier<'_, '_> {
+    fn drop(&mut self) {
+        // An empty commit only drops the prepared pages and pins.
+        let _ = self.discard_pending();
+    }
+}
+
 impl<'a> Kv256kPool<'a> {
+    /// Run verification with exclusive access to the pool and session.
+    ///
+    /// The callback borrows the verifier. Any pending verification is discarded
+    /// when the callback returns or unwinds, even if it forgets that borrow.
+    ///
+    /// ```compile_fail,E0500
+    /// use inkling::kv256k::{Kv256kPool, Kv256kSession};
+    /// fn interleave(pool: &mut Kv256kPool<'_>, a: &mut Kv256kSession, b: &mut Kv256kSession) {
+    ///     pool.with_verifier(a, |verifier| {
+    ///         verifier.verify_tokens(&[1], false).unwrap();
+    ///         pool.step_one(b, 2, true).unwrap();
+    ///         verifier.commit(1).unwrap();
+    ///     });
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use inkling::kv256k::{Kv256kPool, Kv256kSession};
+    /// fn escape(pool: &mut Kv256kPool<'_>, session: &mut Kv256kSession) {
+    ///     let _escaped = pool.with_verifier(session, |verifier| verifier);
+    /// }
+    /// ```
+    pub fn with_verifier<R>(
+        &mut self, session: &mut Kv256kSession,
+        run: impl for<'scope> FnOnce(&mut SparseVerifier<'scope, 'a>) -> R,
+    ) -> R {
+        if let Some(buf) = self.verify_buf.as_mut() {
+            // Ordinary prefill and decode also use the pool's metadata buffers.
+            buf.meta_cache_sess = usize::MAX;
+            buf.meta_cache_nfar = 0;
+        }
+        run(&mut SparseVerifier { pool: self, session })
+    }
+
     pub fn full_comp_page_bytes(page_toks: usize, kv_bits: u32) -> usize {
         N_FULL * NKV * page_toks * (kv_pair_payload_bytes(kv_bits) + 4)
     }
@@ -4296,13 +4428,16 @@ impl<'a> Kv256kPool<'a> {
 
     /// Prepare CPU page tables, SWA rings, and incremental `meta[0]` upload for a Sparse verify step
     /// with arbitrary tree topology `tree` (`1 <= tree.n_nodes <= 8`, linear chains included!).
-    pub fn prepare_verify_step_tree(
+    fn prepare_verify_step_tree(
         &mut self,
         sess: &mut Kv256kSession,
         tree: &crate::spec::TreeSpec,
         toks_opt: Option<&[u32]>,
     ) -> Result<PreparedSparseVerify, String> {
         let t = tree.n_nodes;
+        if toks_opt.is_some_and(|tokens| tokens.len() != t) {
+            return Err("sparse verification token count does not match the tree".into());
+        }
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
         }
@@ -4349,7 +4484,13 @@ impl<'a> Kv256kPool<'a> {
                 sess.page_hashes.push(None);
             }
             let lid = sess.logical_pages[lp];
-            let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = match self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_now);
+                    return Err(error);
+                }
+            };
             pinned_now.push(pid);
             local_pids.push(pid);
             if lp >= first_page {
@@ -4440,22 +4581,9 @@ impl<'a> Kv256kPool<'a> {
         })
     }
 
-    /// Linear-chain convenience wrapper around `prepare_verify_step_tree`.
-    pub fn prepare_verify_step(
-        &mut self,
-        sess: &mut Kv256kSession,
-        t: usize,
-        toks_opt: Option<&[u32]>,
-    ) -> Result<PreparedSparseVerify, String> {
-        if t == 0 || t > 8 {
-            return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
-        }
-        let chain = crate::spec::TreeSpec::chain(t - 1);
-        self.prepare_verify_step_tree(sess, &chain, toks_opt)
-    }
 
     /// Encode the complete 48-layer Sparse verify pass (chain OR tree!) + fused Q6_K LM head top-64 onto encoder `e`.
-    pub fn encode_verify_body(&self, e: &Enc, prep: &PreparedSparseVerify, capture_taps: bool) {
+    fn encode_verify_body(&self, e: &Enc, prep: &PreparedSparseVerify, capture_taps: bool) {
         let PreparedSparseVerify {
             cur_p0, t, cs_slot, old_inner_p0, nfar_lim,
             anc_mask_lo, anc_mask_hi, depth_lo, depth_hi, parent_lo, parent_hi,
@@ -5007,7 +5135,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     /// Read back tiny [T][128] top-64 buffer (<= 4 KiB) after verify CB completes.
-    pub fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
+    fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
         let act_ptr = self.act.contents().as_ptr() as *const f32;
         let mut out = Vec::with_capacity(t);
         for i in 0..t {
@@ -5025,40 +5153,12 @@ impl<'a> Kv256kPool<'a> {
         out
     }
 
-    pub fn verify_tree_tokens(
-        &mut self,
-        sess: &mut Kv256kSession,
-        tree: &crate::spec::TreeSpec,
-        toks: &[u32],
-        capture_taps: bool,
-    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
-        assert_eq!(toks.len(), tree.n_nodes);
-        let prep = self.prepare_verify_step_tree(sess, tree, Some(toks))?;
-        let cb = self.eng.gpu.cmd();
-        let e = Enc::new(&cb);
-        self.encode_verify_body(&e, &prep, capture_taps);
-        e.end();
-        cb.commit();
-        cb.waitUntilCompleted();
-        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
-        Ok((self.read_verify_topk(toks.len()), gpu_ms))
-    }
-
-    pub fn verify_tokens(
-        &mut self,
-        sess: &mut Kv256kSession,
-        toks: &[u32],
-        capture_taps: bool,
-    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
-        let chain = crate::spec::TreeSpec::chain(toks.len().saturating_sub(1));
-        self.verify_tree_tokens(sess, &chain, toks, capture_taps)
-    }
 
     /// True 1-CB fused Sparse tree/chain step: commits accepted `path[0..n_acc]` into SWA_INNER, CS_POOL, AND
     /// Full KV_COMP/KV_SCALES + inline page summarization + `after_commit(enc, taps_buf, toks_buf)` +
     /// optional `NEXT verify_tree_tokens` inside ONE SINGLE Metal command buffer (1 CPU–GPU sync/step!).
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_path_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
+    fn commit_path_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
         &mut self,
         sess: &mut Kv256kSession,
         p0: usize,
@@ -5068,256 +5168,230 @@ impl<'a> Kv256kPool<'a> {
         after_commit: F,
     ) -> Result<f64, String> {
         let n_acc = path.len();
-        let (pending_p0, pending_t, pending_max_depth, first_page, old_n_pages, pinned_old) = {
+        let (first_page, old_n_pages, mut pinned_old) = {
             let vb = self.verify_buf.as_mut().ok_or("commit_verify called before verify_tokens")?;
-            (vb.pending_p0, vb.pending_t, vb.pending_max_depth, vb.pending_first_page, vb.pending_old_pages, std::mem::take(&mut vb.pending_pinned))
-        };
-        assert_eq!(p0, pending_p0, "commit_verify p0 mismatch");
-        assert!(n_acc <= pending_max_depth + 1 && n_acc <= pending_t, "commit_verify n_acc ({n_acc}) exceeds pending tree");
-
-        let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
-        let mut sum_jobs: Vec<(u32, u32, u32)> = Vec::new();
-        let mut commit_write_pids: Vec<u32> = Vec::new();
-        let mut commit_cs_slot = 0u32;
-
-        if n_acc > 0 {
-            let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
-            commit_cs_slot = cs_slot;
-            let new_pos = p0 + n_acc;
-            let pt = self.cfg.page_toks;
-
-            // Compute exact Tiered-SWA graduations crossed by [p0 .. p0 + n_acc)
-            let old_inner_start = if p0 == 0 {
-                0usize
-            } else {
-                ((p0 - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1)
-            };
-            let new_inner_start = ((new_pos - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1);
-            if p0 > 0 && new_inner_start > old_inner_start {
-                for b in old_inner_start..new_inner_start {
-                    grad_jobs.push((
-                        sess.swa_pages[b % SWA_INNER_BLKS],
-                        sess.swa_outer_pages[b % SWA_OUTER_BLKS],
-                    ));
-                }
+            if vb.pending_t == 0 {
+                return Err("no pending verification for session".into());
             }
-
-            // Snapshot hot physical page IDs for k_full_commit_verify_sparse BEFORE next_prep mutates meta[0]!
-            let last_commit_page = (new_pos - 1) / pt;
-            for lp in first_page..=last_commit_page {
-                let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                commit_write_pids.push(hot_pid);
+            assert_eq!(p0, vb.pending_p0, "commit_verify p0 mismatch");
+            if n_acc > vb.pending_max_depth + 1 || path.iter().any(|&node| node >= vb.pending_t) {
+                return Err("sparse verification commit exceeds the pending tree".into());
             }
-
-            // Free any unused speculative spill full-KV page past (new_pos - 1) / pt
-            let used_pages = new_pos.div_ceil(pt);
-            while sess.logical_pages.len() > used_pages.max(old_n_pages) {
-                let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
-            }
-
-            // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
-            let completed_end = new_pos / pt;
-            for lp in first_page..completed_end {
-                if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
-                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    sum_jobs.push((hot_pid, spid, pt as u32));
-                    sess.sum_pages[lp] = spid;
-                }
-            }
-            sess.pos = new_pos;
-        } else {
-            while sess.logical_pages.len() > old_n_pages {
-                let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
-            }
-        }
-
-        // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
-        unsafe {
-            let mp0 = self.meta[0].contents().as_ptr() as *mut u32;
-            for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
-                *mp0.add(self.ml.swa_grad_src as usize + j) = sp;
-                *mp0.add(self.ml.swa_grad_dst as usize + j) = dp;
-            }
-            let mp1 = self.meta[1].contents().as_ptr() as *mut u32;
-            for (j, &(hp, sp, cnt)) in sum_jobs.iter().enumerate() {
-                *mp1.add(j) = hp;
-                *mp1.add(16 + j) = sp;
-                *mp1.add(32 + j) = cnt;
-            }
-            for (j, &hp) in commit_write_pids.iter().enumerate() {
-                *mp1.add(48 + j) = hp;
-            }
-        }
-
-        // Prepare NEXT verify step (superset of swa_inner_pt, never touches swa_grad_src/dst or meta[1]!)
-        let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
-            Some(self.prepare_verify_step_tree(sess, next_tree, toks_opt)?)
-        } else {
-            None
+            vb.pending_t = 0;
+            (vb.pending_first_page, vb.pending_old_pages, std::mem::take(&mut vb.pending_pinned))
         };
 
-        let (path_lo, path_hi) = crate::spec::pack_node_path(path);
-        let gpu_ms = {
-            let vb = self.verify_buf.as_ref().unwrap();
-            let cb = self.eng.gpu.cmd();
-            let e = Enc::new(&cb);
+        let result = (|| {
+            let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
+            let mut sum_jobs: Vec<(u32, u32, u32)> = Vec::new();
+            let mut commit_write_pids: Vec<u32> = Vec::new();
+            let mut commit_cs_slot = 0u32;
+
             if n_acc > 0 {
-                e.buf(&self.swa_inner, 0, 3);
-                e.buf(&self.cs_pool_hcs, 0, 4);
-                e.buf(&self.swa_inner_sc, 0, 6);
-                e.buf(&self.meta[0], 0, 7);
-                e.buf(&self.swa_outer_comp, 0, 8);
-                e.buf(&self.swa_outer_sc, 0, 9);
-                e.buf(&vb.swa_ver, 0, 11);
+                let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
+                commit_cs_slot = cs_slot;
+                let new_pos = p0 + n_acc;
+                let pt = self.cfg.page_toks;
 
-                if !grad_jobs.is_empty() {
-                    for s_idx in 0..N_SWA {
-                        let ga = SwaCompressArgs {
-                            n_jobs: grad_jobs.len() as u32,
-                            inner_cap: self.swa_inner_cap as u32,
-                            outer_cap: self.swa_outer_cap as u32,
-                            slot_start: s_idx as u32,
-                            inner_fp16: self.cfg.swa_inner_fp16 as u32,
-                            src_pid_off: self.ml.swa_grad_src,
-                            dst_pid_off: self.ml.swa_grad_dst,
-                            pad0: 0,
-                        };
-                        enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
+                // Compute exact Tiered-SWA graduations crossed by [p0 .. p0 + n_acc)
+                let old_inner_start = if p0 == 0 {
+                    0usize
+                } else {
+                    ((p0 - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1)
+                };
+                let new_inner_start = ((new_pos - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1);
+                if p0 > 0 && new_inner_start > old_inner_start {
+                    for b in old_inner_start..new_inner_start {
+                        grad_jobs.push((
+                            sess.swa_pages[b % SWA_INNER_BLKS],
+                            sess.swa_outer_pages[b % SWA_OUTER_BLKS],
+                        ));
                     }
                 }
 
-                let cm = SwaCommitChunkArgs {
-                    t: n_acc as u32,
-                    p0: p0 as u32,
-                    inner_cap: self.swa_inner_cap as u32,
-                    slot_idx: 0,
-                    inner_fp16: self.cfg.swa_inner_fp16 as u32,
-                    inner_pt_off: self.ml.swa_inner_pt,
-                    pad0: path_lo,
-                    pad1: path_hi,
-                };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
-
-                e.buf(&vb.cs_ring_hcs, 0, 8);
-                let ca = CsCommitArgs {
-                    n_acc: n_acc as u32,
-                    p0: p0 as u32,
-                    seq_cs: commit_cs_slot,
-                    max_batch: self.cfg.max_active_batch as u32,
-                    path_lo,
-                    path_hi,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
-
-                // Commit accepted path[0..n_acc] from sibling-safe FULL_VER_COMP/FULL_VER_SC into KV_COMP/KV_SCALES
-                // BEFORE summarizing any completed page!
-                e.buf(&self.kv_comp, 0, 3);
-                e.buf(&self.kv_scales, 0, 6);
-                e.buf(&self.meta[1], 0, 7);
-                e.buf(&vb.full_ver_comp, 0, 11);
-                e.buf(&vb.full_ver_sc, 0, 12);
-                let fca = FullCommitVerifyArgs {
-                    n_acc: n_acc as u32,
-                    p0: p0 as u32,
-                    pool_cap: self.lru.hot_cap as u32,
-                    page_toks: self.cfg.page_toks as u32,
-                    kv_bits: self.cfg.kv_bits,
-                    write_pid_off: 48,
-                    path_lo,
-                    path_hi,
-                };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
-
-                if !sum_jobs.is_empty() {
-                    let kname = if self.cfg.use_wht2_sketch { "k_page_summarize_wht2" } else { "k_page_summarize_kv" };
-                    e.pso(&self.eng.gpu.pso(kname));
-                    e.buf(&self.kv_sum, 0, 8);
-                    let sa = PageSumArgs {
-                        pool_cap: self.lru.hot_cap as u32,
-                        slot_idx: 0,
-                        page_toks: self.cfg.page_toks as u32,
-                        kv_bits: self.cfg.kv_bits,
-                        n_pages: sum_jobs.len() as u32,
-                        pid_list_off: 0,
-                        spid_list_off: 16,
-                        cnt_list_off: 32,
-                        sum_pool_cap: self.cfg.sum_pool_pages as u32,
-                        pad0: 0, pad1: 0, pad2: 0,
-                    };
-                    e.bytes(&sa, 5);
-                    e.dispatch((sum_jobs.len(), NKV, N_FULL), 128);
-                    e.barrier();
+                // Snapshot hot physical page IDs for k_full_commit_verify_sparse BEFORE next_prep mutates meta[0]!
+                let last_commit_page = (new_pos - 1) / pt;
+                for lp in first_page..=last_commit_page {
+                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                    commit_write_pids.push(hot_pid);
                 }
 
-                // Fused tail: DSpark ingest_context_kv_path + optional DSpark draft + GPU token handoff into toks[0]!
-                after_commit(&e, &vb.taps, &self.toks[0]);
+                // Free any unused speculative spill full-KV page past (new_pos - 1) / pt
+                let used_pages = new_pos.div_ceil(pt);
+                while sess.logical_pages.len() > used_pages.max(old_n_pages) {
+                    let lid = sess.logical_pages.pop().unwrap();
+                    sess.sum_pages.pop();
+                    sess.page_hashes.pop();
+                    if let Some(pid) = self.lru.peek_hot(lid) {
+                        pinned_old.retain(|&pinned| pinned != pid);
+                    }
+                    self.lru.free_logical(lid, &mut self.cold);
+                }
+
+                // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
+                let completed_end = new_pos / pt;
+                for lp in first_page..completed_end {
+                    if sess.sum_pages[lp] == u32::MAX {
+                        let spid = self.alloc_sum_page()?;
+                        let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                        sum_jobs.push((hot_pid, spid, pt as u32));
+                        sess.sum_pages[lp] = spid;
+                    }
+                }
+                sess.pos = new_pos;
+            } else {
+                while sess.logical_pages.len() > old_n_pages {
+                    let lid = sess.logical_pages.pop().unwrap();
+                    sess.sum_pages.pop();
+                    sess.page_hashes.pop();
+                    if let Some(pid) = self.lru.peek_hot(lid) {
+                        pinned_old.retain(|&pinned| pinned != pid);
+                    }
+                    self.lru.free_logical(lid, &mut self.cold);
+                }
             }
 
-            if let Some(ref prep) = next_prep {
-                e.barrier();
-                self.encode_verify_body(&e, prep, capture_taps);
+            // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
+            unsafe {
+                let mp0 = self.meta[0].contents().as_ptr() as *mut u32;
+                for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
+                    *mp0.add(self.ml.swa_grad_src as usize + j) = sp;
+                    *mp0.add(self.ml.swa_grad_dst as usize + j) = dp;
+                }
+                let mp1 = self.meta[1].contents().as_ptr() as *mut u32;
+                for (j, &(hp, sp, cnt)) in sum_jobs.iter().enumerate() {
+                    *mp1.add(j) = hp;
+                    *mp1.add(16 + j) = sp;
+                    *mp1.add(32 + j) = cnt;
+                }
+                for (j, &hp) in commit_write_pids.iter().enumerate() {
+                    *mp1.add(48 + j) = hp;
+                }
             }
 
-            e.end();
-            cb.commit();
-            cb.waitUntilCompleted();
-            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
-        };
+            // Prepare NEXT verify step (superset of swa_inner_pt, never touches swa_grad_src/dst or meta[1]!)
+            let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
+                Some(self.prepare_verify_step_tree(sess, next_tree, toks_opt)?)
+            } else {
+                None
+            };
 
-        for pid in pinned_old {
-            self.lru.unpin(pid);
-        }
-        Ok(gpu_ms)
+            let (path_lo, path_hi) = crate::spec::pack_node_path(path);
+            let gpu_ms = {
+                let vb = self.verify_buf.as_ref().unwrap();
+                let cb = self.eng.gpu.cmd();
+                let e = Enc::new(&cb);
+                if n_acc > 0 {
+                    e.buf(&self.swa_inner, 0, 3);
+                    e.buf(&self.cs_pool_hcs, 0, 4);
+                    e.buf(&self.swa_inner_sc, 0, 6);
+                    e.buf(&self.meta[0], 0, 7);
+                    e.buf(&self.swa_outer_comp, 0, 8);
+                    e.buf(&self.swa_outer_sc, 0, 9);
+                    e.buf(&vb.swa_ver, 0, 11);
+
+                    if !grad_jobs.is_empty() {
+                        for s_idx in 0..N_SWA {
+                            let ga = SwaCompressArgs {
+                                n_jobs: grad_jobs.len() as u32,
+                                inner_cap: self.swa_inner_cap as u32,
+                                outer_cap: self.swa_outer_cap as u32,
+                                slot_start: s_idx as u32,
+                                inner_fp16: self.cfg.swa_inner_fp16 as u32,
+                                src_pid_off: self.ml.swa_grad_src,
+                                dst_pid_off: self.ml.swa_grad_dst,
+                                pad0: 0,
+                            };
+                            enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
+                        }
+                    }
+
+                    let cm = SwaCommitChunkArgs {
+                        t: n_acc as u32,
+                        p0: p0 as u32,
+                        inner_cap: self.swa_inner_cap as u32,
+                        slot_idx: 0,
+                        inner_fp16: self.cfg.swa_inner_fp16 as u32,
+                        inner_pt_off: self.ml.swa_inner_pt,
+                        pad0: path_lo,
+                        pad1: path_hi,
+                    };
+                    enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
+
+                    e.buf(&vb.cs_ring_hcs, 0, 8);
+                    let ca = CsCommitArgs {
+                        n_acc: n_acc as u32,
+                        p0: p0 as u32,
+                        seq_cs: commit_cs_slot,
+                        max_batch: self.cfg.max_active_batch as u32,
+                        path_lo,
+                        path_hi,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    enc_go(self.eng, &e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
+
+                    // Commit accepted path[0..n_acc] from sibling-safe FULL_VER_COMP/FULL_VER_SC into KV_COMP/KV_SCALES
+                    // BEFORE summarizing any completed page!
+                    e.buf(&self.kv_comp, 0, 3);
+                    e.buf(&self.kv_scales, 0, 6);
+                    e.buf(&self.meta[1], 0, 7);
+                    e.buf(&vb.full_ver_comp, 0, 11);
+                    e.buf(&vb.full_ver_sc, 0, 12);
+                    let fca = FullCommitVerifyArgs {
+                        n_acc: n_acc as u32,
+                        p0: p0 as u32,
+                        pool_cap: self.lru.hot_cap as u32,
+                        page_toks: self.cfg.page_toks as u32,
+                        kv_bits: self.cfg.kv_bits,
+                        write_pid_off: 48,
+                        path_lo,
+                        path_hi,
+                    };
+                    enc_go(self.eng, &e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
+
+                    if !sum_jobs.is_empty() {
+                        let kname = if self.cfg.use_wht2_sketch { "k_page_summarize_wht2" } else { "k_page_summarize_kv" };
+                        e.pso(&self.eng.gpu.pso(kname));
+                        e.buf(&self.kv_sum, 0, 8);
+                        let sa = PageSumArgs {
+                            pool_cap: self.lru.hot_cap as u32,
+                            slot_idx: 0,
+                            page_toks: self.cfg.page_toks as u32,
+                            kv_bits: self.cfg.kv_bits,
+                            n_pages: sum_jobs.len() as u32,
+                            pid_list_off: 0,
+                            spid_list_off: 16,
+                            cnt_list_off: 32,
+                            sum_pool_cap: self.cfg.sum_pool_pages as u32,
+                            pad0: 0, pad1: 0, pad2: 0,
+                        };
+                        e.bytes(&sa, 5);
+                        e.dispatch((sum_jobs.len(), NKV, N_FULL), 128);
+                        e.barrier();
+                    }
+
+                    // Fused tail: DSpark ingest_context_kv_path + optional DSpark draft + GPU token handoff into toks[0]!
+                    after_commit(&e, &vb.taps, &self.toks[0]);
+                }
+
+                if let Some(ref prep) = next_prep {
+                    e.barrier();
+                    self.encode_verify_body(&e, prep, capture_taps);
+                }
+
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
+            };
+
+            Ok(gpu_ms)
+        })();
+        self.unpin_pids(&pinned_old);
+        result
     }
 
-    /// Linear-chain convenience wrapper around `commit_path_and_run_fused`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
-        &mut self,
-        sess: &mut Kv256kSession,
-        p0: usize,
-        n_acc: usize,
-        next_spec: Option<(usize, Option<&[u32]>)>,
-        capture_taps: bool,
-        after_commit: F,
-    ) -> Result<f64, String> {
-        let path: Vec<usize> = (0..n_acc).collect();
-        let next_chain = next_spec.map(|(nt, _)| crate::spec::TreeSpec::chain(nt.saturating_sub(1)));
-        let next_arg = next_spec.as_ref().zip(next_chain.as_ref()).map(|(&(_, toks), tr)| (tr, toks));
-        self.commit_path_and_run_fused(sess, p0, &path, next_arg, capture_taps, after_commit)
-    }
-
-    /// Commit an arbitrary accepted tree path `path[0..n_acc]` after `verify_tree_tokens`.
-    pub fn commit_verify_path(&mut self, sess: &mut Kv256kSession, p0: usize, path: &[usize]) -> Result<(), String> {
-        let _ = self.commit_path_and_run_fused(sess, p0, path, None, false, |_e, _taps, _toks| {})?;
-        Ok(())
-    }
-
-    /// Commit `n_acc` (`1 <= n_acc <= T`) accepted tokens after `verify_tokens(sess, toks)`.
-    pub fn commit_verify(&mut self, sess: &mut Kv256kSession, p0: usize, n_acc: usize) -> Result<(), String> {
-        self.commit_verify_with_tail(sess, p0, n_acc, |_e, _taps| {})
-    }
-
-    /// Same as `commit_verify`, executing `tail(enc, taps_buf)` inside the SAME Metal command buffer.
-    pub fn commit_verify_with_tail<F: FnOnce(&Enc, &Buf)>(
-        &mut self,
-        sess: &mut Kv256kSession,
-        p0: usize,
-        n_acc: usize,
-        tail: F,
-    ) -> Result<(), String> {
-        let _ = self.commit_and_run_fused(sess, p0, n_acc, None, false, |e, taps, _toks| tail(e, taps))?;
-        Ok(())
-    }
 
     /// Internal shared 48-layer decode encoder used by BOTH `upload_and_encode_decode_step` (batched argmax)
     /// and `step_single_logits` (B=1 full-vocab KL verification).
@@ -7704,6 +7778,42 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a GPU that supports sparse inference"]
+    fn scoped_verifier_releases_spill_pages_and_pins() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let eng = Engine::load(&model, 256);
+        let cfg = Kv256kConfig {
+            max_active_batch: 1, max_ctx: 256, page_toks: 64, kv_bits: 4,
+            top_k_pages: 4, use_centroids: true, use_wht2_sketch: true,
+            use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+            duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 2usize << 30,
+            sum_pool_pages: 16, hot_full_pages: 32, chunk_cap: 256,
+        };
+        let mut pool = Kv256kPool::try_new(&eng, cfg).unwrap();
+        let tokens: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .take(65).map(|token| token.parse().unwrap()).collect();
+        let mut session = Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut session, &tokens[..63], 256).unwrap();
+        let free = pool.lru.free_pids.len();
+        pool.with_verifier(&mut session, |verifier| {
+            assert_eq!(verifier.verify_tokens(&tokens[63..], false).unwrap().0.len(), 2);
+            #[allow(forgetting_references)]
+            std::mem::forget(verifier);
+        });
+        assert_eq!(session.pos, 63);
+        assert_eq!(session.logical_pages.len(), 1);
+        assert_eq!(pool.lru.free_pids.len(), free);
+        assert!(pool.lru.pin_count.iter().all(|&count| count == 0));
+        let mut other = Kv256kSession::new(1);
+        assert!(pool.with_verifier(&mut other, |verifier| verifier.commit(1)).is_err());
+        pool.with_verifier(&mut session, |verifier| {
+            verifier.verify_tokens(&tokens[63..64], false).unwrap();
+            verifier.commit(1).unwrap();
+        });
+        assert_eq!(session.pos, 64);
+    }
 
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
         for (i, &(na, oa, la)) in ranges.iter().enumerate() {
