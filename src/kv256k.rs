@@ -1764,10 +1764,16 @@ impl HotRamLruCache {
                 }
             }
             let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned!".to_string())?;
-            if let Some(old_lid) = self.hot_to_logical[vp].take() {
+            if let Some(old_lid) = self.hot_to_logical[vp] {
                 if self.dirty[vp] || !self.logical_to_cold.contains_key(&old_lid) {
-                    let cslot = *self.logical_to_cold.entry(old_lid).or_insert_with(|| cold.alloc_slot());
-                    cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap)?;
+                    let cslot = cold.alloc_slot();
+                    if let Err(error) = cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap) {
+                        cold.free_slot(cslot);
+                        return Err(error);
+                    }
+                    if let Some(old_slot) = self.logical_to_cold.insert(old_lid, cslot) {
+                        cold.free_slot(old_slot);
+                    }
                 }
                 self.logical_to_hot.remove(&old_lid);
                 self.evictions += 1;
@@ -1790,30 +1796,44 @@ impl HotRamLruCache {
     ) -> Result<(usize, usize), String> {
         let mut jobs: Vec<(u64, u32)> = Vec::new();
         let (mut hit, mut miss) = (0usize, 0usize);
-        for &lid in logical_ids {
-            if self.lookup_hot(lid).is_some() {
-                hit += 1;
-                self.hits += 1;
-            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
-                let pid = self.alloc_for_logical(lid, false, false, cold, kv_comp, kv_scales)?;
-                jobs.push((cslot, pid));
-                miss += 1;
-                self.misses += 1;
+        let result = (|| {
+            for &lid in logical_ids {
+                if self.lookup_hot(lid).is_some() {
+                    hit += 1;
+                    self.hits += 1;
+                } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
+                    let pid = self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales)?;
+                    jobs.push((cslot, pid));
+                    miss += 1;
+                    self.misses += 1;
+                }
+            }
+            if !jobs.is_empty() {
+                cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
+            }
+            Ok((hit, miss))
+        })();
+        for (_, pid) in jobs {
+            if result.is_ok() {
+                self.unpin(pid);
+            } else {
+                self.discard_hot_page(self.hot_to_logical[pid as usize].unwrap());
             }
         }
-        if !jobs.is_empty() {
-            cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
-        }
-        Ok((hit, miss))
+        result
     }
 
-    pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
+    fn discard_hot_page(&mut self, logical_id: u64) {
         if let Some(pid) = self.logical_to_hot.remove(&logical_id) {
             self.hot_to_logical[pid as usize] = None;
             self.pin_count[pid as usize] = 0;
             self.dirty[pid as usize] = false;
             self.free_pids.push(pid);
         }
+    }
+
+    pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
+        self.discard_hot_page(logical_id);
         if let Some(cslot) = self.logical_to_cold.remove(&logical_id) {
             cold.free_slot(cslot);
         }
@@ -2830,6 +2850,13 @@ impl<'a> Kv256kPool<'a> {
     }
 
     /// Pin local window pages for `sess` and ensure the active write page & SWA ring pages exist.
+    fn pin_local_page(&mut self, lid: u64, dirty: bool) -> Result<u32, String> {
+        if self.lru.peek_hot(lid).is_none() {
+            self.lru.demand_fetch_batch(&[lid], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        }
+        self.lru.alloc_for_logical(lid, true, dirty, &mut self.cold, &self.kv_comp, &self.kv_scales)
+    }
+
     fn ensure_session_decode_pages(&mut self, sess: &mut Kv256kSession) -> Result<u32, String> {
         if self.cfg.use_tiered_swa {
             let in_idx = (sess.pos / KV_BLK) % SWA_INNER_BLKS;
@@ -2861,7 +2888,7 @@ impl<'a> Kv256kPool<'a> {
             sess.page_hashes.push(None);
         }
         let write_lid = sess.logical_pages[p_idx];
-        let write_pid = self.lru.alloc_for_logical(write_lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        let write_pid = self.pin_local_page(write_lid, true)?;
         Ok(write_pid)
     }
 
@@ -3650,7 +3677,13 @@ impl<'a> Kv256kPool<'a> {
                     sess.page_hashes.push(None);
                 }
                 let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                let pid = match self.pin_local_page(lid, lp >= first_page) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        self.unpin_pids(&pinned_now);
+                        return Err(error);
+                    }
+                };
                 pinned_now.push(pid);
                 local_pids.push(pid);
                 if lp >= first_page { chunk_pids.push(pid); }
@@ -3919,7 +3952,13 @@ impl<'a> Kv256kPool<'a> {
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
+                    let spid = match self.alloc_sum_page() {
+                        Ok(spid) => spid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_now);
+                            return Err(error);
+                        }
+                    };
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                     self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
@@ -4054,7 +4093,13 @@ impl<'a> Kv256kPool<'a> {
                     sess.page_hashes.push(None);
                 }
                 let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                let pid = match self.pin_local_page(lid, lp >= first_page) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        self.unpin_pids(&pinned_now);
+                        return Err(error);
+                    }
+                };
                 pinned_now.push(pid);
                 local_pids.push(pid);
                 if lp >= first_page {
@@ -4453,7 +4498,13 @@ impl<'a> Kv256kPool<'a> {
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
+                    let spid = match self.alloc_sum_page() {
+                        Ok(spid) => spid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_now);
+                            return Err(error);
+                        }
+                    };
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                     self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
@@ -4558,7 +4609,13 @@ impl<'a> Kv256kPool<'a> {
                 sess.page_hashes.push(None);
             }
             let lid = sess.logical_pages[lp];
-            let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = match self.pin_local_page(lid, lp >= first_page) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_now);
+                    return Err(error);
+                }
+            };
             pinned_now.push(pid);
             local_pids.push(pid);
             if lp >= first_page {
@@ -5555,7 +5612,13 @@ impl<'a> Kv256kPool<'a> {
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
 
         for s in sessions.iter_mut() {
-            let wp = self.ensure_session_decode_pages(s)?;
+            let wp = match self.ensure_session_decode_pages(s) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_pids);
+                    return Err(error);
+                }
+            };
             pinned_pids.push(wp);
             write_pids.push(wp);
             // If Tiered SWA crosses a 32-token block boundary past inner capacity (pos >= 288 && pos % 32 == 0),
@@ -5571,7 +5634,13 @@ impl<'a> Kv256kPool<'a> {
             let cur_p = s.pos / pt;
             for lp in nfar..=cur_p {
                 if lp < s.logical_pages.len() {
-                    let pid = self.lru.alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                    let pid = match self.pin_local_page(s.logical_pages[lp], false) {
+                        Ok(pid) => pid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_pids);
+                            return Err(error);
+                        }
+                    };
                     pinned_pids.push(pid);
                 }
             }
