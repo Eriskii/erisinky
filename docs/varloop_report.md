@@ -43,13 +43,13 @@ This branch (`turbo-varloop`, branched cleanly from `erisinky v0.2.0` / `588b41e
   3. Once thinking reaches `1,536` tokens or invokes `python_exec` (`~100%` of Hard problems), call `mirror_pass_kv_cs_range(..., 2, 4, true)` (`<0.2 ms` pass copy, ring-buffer safe) and step up seamlessly to **`4L`** with zero KV discard.
   4. On `<|content_text|>`, drop back to **`3L`** (`+fast_emit`) so code typing runs at full `3L` speed.
 
-### E. Coding Harness Guards (`+sample_check`, AST Guard, Zero-RoPE `+wave`)
+### E. Inline `python_exec` Reasoning (`+tool`), Zero-RoPE Whiteboard Waves (`+wave`) & Coding Guards (`+sample_check`)
 - **Files:** `src/varloop_bench.rs`, `tools/public_sample_check.py`
-- **4 surgical coding fixes:**
+- **Inline `python_exec` inside thinking (`+tool`):** Interleaves native `<|content_invoke_tool_json|>` tool calls directly inside `<|content_thinking|>` and feeds `<|message_tool|>python_exec<|content_text|>...<|end_message|>` back into the active KV stream via `prefill_dense_append_with_dspark`, with 4 surgical hardening fixes:
   1. 1-turn pure-AST `ast.parse` syntax/empty guard (`<15 ms`, zero execution).
   2. Reset `in_thinking = false` on `<|content_invoke_tool_json|>` so `RepetitionGuard` never amputates JSON tool calls mid-string.
   3. Missing-quote JSON recovery in `extract_python_tool_code`.
-  4. Tightened `tool_ctx_ok` (`3072 → 1536`) + novelty-tracked `stale_tool_turns` nudge.
+  4. Tightened `tool_ctx_ok` (`3072 → 1536`) + novelty-tracked `stale_tool_turns` synthesis nudge.
 - **Blind Public-Sample Execution Guard (`+sample_check`):** Extracts **only** public examples already present inside the prompt text (`29/30` clean parse on `lcb_mix30`, fail-open, runs stdlib `python3` with 2.5s timeout to catch logic bugs and non-stdlib `numpy` imports) with up to 2 targeted repair turns.
 - **Zero-RoPE `<1 ms` Whiteboard Wave-Thinking (`+wave:stall_toks:max_waves`):** Snapshots `(cs, kv_swa)` after prefill (`swa_cap == EXT`), distills a 5-line Whiteboard State Card on stall, and `<1 ms` Zero-RoPE rewinds KV to `[Prompt + Whiteboard Card]`. Cut 5-Hard wall time **`1.9×`** (`39.4m → 20.8m`) under tight `ctx=16384`.
 
