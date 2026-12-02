@@ -2326,134 +2326,131 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
     };
 
     // Initial step: ONE fused command buffer for initial draft + GPU token handoff + first Sparse verify!
-    let rem0 = max_new_toks - out.len();
-    let max_k0 = if auto_k { DS_MAX_SPEC } else { fixed_k };
-    let (mut cur_prop, mut cur_used_sam, mut cur_top64, mut cur_ver_ms) = if let Some(prop) = try_sam(&sam, max_k0, rem0) {
-        stats.sam_hits += 1;
-        batch.clear();
-        batch.push(anchor_tok);
-        batch.extend_from_slice(&prop.tokens);
-        let (top64, v_ms) = pool.verify_tokens(sess, &batch, true)?;
-        stats.verify_ms += v_ms;
-        (prop, true, top64, v_ms)
-    } else {
-        let k0 = if auto_k { adapt.choose_k(rem0.min(DS_MAX_SPEC)) } else { fixed_k.min(rem0) };
-        let prep0 = pool.prepare_verify_step(sess, k0 + 1, None)?;
-        let cb0 = eng.gpu.cmd();
-        let e0 = Enc::new(&cb0);
-        dspark.encode_draft(eng, &e0, sess.pos, anchor_tok, k0, temp, top_p, top_k, rng);
-        dspark.encode_copy_verify_toks(&e0, &pool.toks[0], 0, anchor_tok, k0);
-        pool.encode_verify_body(&e0, &prep0, true);
-        e0.end();
-        cb0.commit();
-        cb0.waitUntilCompleted();
-        let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
-        let est_d = adapt.est_draft_ms(k0).min(gpu_ms * 0.30);
-        let est_v = (gpu_ms - est_d).max(1.0);
-        stats.draft_ms += est_d;
-        stats.verify_ms += est_v;
-        (dspark.read_draft_result(k0, temp, top_p, top_k), false, pool.read_verify_topk(k0 + 1), est_v)
-    };
-
-    while out.len() < max_new_toks {
-        let p0 = sess.pos;
-        let k_act = cur_prop.tokens.len();
-
-        let rep_mask = sam.as_deref().map_or(0u32, |s| s.repeat_mask_for_draft(&cur_prop.tokens));
-        let outcome = verify_draft_topk_with_policy_masked(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rep_mask, rng);
-        let n_commit_full = outcome.n_acc;
-        let n_draft_acc = n_commit_full - 1;
-        adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
-
-        let mut emit_count = 0usize;
-        let mut last_emitted = outcome.next_token;
-        let mut stop = false;
-        for &tok in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)) {
-            out.push(tok);
-            emit_count += 1;
-            last_emitted = tok;
-            if ts_on {
-                if tok == ts_cfg.think_id { in_think = true; }
-                else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
-            }
-            if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
-            if !on_token(tok) || out.len() >= max_new_toks {
-                stop = true;
-                break;
-            }
-        }
-        set_ts(in_think && !stop);
-
-        let next_p0 = p0 + emit_count;
-        let next_anchor = last_emitted;
-        let (next_sam_prop, next_gpu_k) = if stop {
-            (None, None)
-        } else {
-            let rem_next = max_new_toks - out.len();
-            let max_k = if auto_k { DS_MAX_SPEC } else { fixed_k };
-            if let Some(prop) = try_sam(&sam, max_k, rem_next) {
-                stats.sam_hits += 1;
-                (Some(prop), None)
-            } else {
-                let k_next = if auto_k { adapt.choose_k(rem_next.min(DS_MAX_SPEC)) } else { fixed_k.min(rem_next) };
-                (None, Some(k_next))
-            }
-        };
-
-        // ONE SINGLE SYNC PER STEP: fuse Sparse commit_verify + inline page summarize +
-        // DSpark ingest + (next draft + GPU tok handoff) + NEXT Sparse verify!
-        let next_spec = if let Some(ref prop) = next_sam_prop {
+    pool.with_verifier(sess, |verifier| {
+        let rem0 = max_new_toks - out.len();
+        let max_k0 = if auto_k { DS_MAX_SPEC } else { fixed_k };
+        let (mut cur_prop, mut cur_used_sam, mut cur_top64, mut cur_ver_ms) = if let Some(prop) = try_sam(&sam, max_k0, rem0) {
+            stats.sam_hits += 1;
             batch.clear();
-            batch.push(next_anchor);
+            batch.push(anchor_tok);
             batch.extend_from_slice(&prop.tokens);
-            Some((batch.len(), Some(batch.as_slice())))
-        } else if let Some(nk) = next_gpu_k {
-            Some((nk + 1, None))
+            let (top64, v_ms) = verifier.verify_tokens(&batch, true)?;
+            stats.verify_ms += v_ms;
+            (prop, true, top64, v_ms)
         } else {
-            None
-        };
-        let fused_ms = pool.commit_and_run_fused(sess, p0, emit_count, next_spec, true, |e, taps_buf, toks_buf| {
-            dspark.encode_ingest_context_kv_chunk(e, taps_buf, 8, 0, emit_count, p0, true);
-            if let Some(nk) = next_gpu_k {
-                e.barrier();
-                dspark.encode_draft(eng, e, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
-                dspark.encode_copy_verify_toks(e, toks_buf, 0, next_anchor, nk);
-            }
-        })?;
-
-        stats.steps += 1;
-        stats.tokens_drafted += k_act;
-        stats.tokens_accepted += emit_count.saturating_sub(1);
-        stats.tokens_emitted += emit_count;
-
-        anchor_tok = next_anchor;
-        stats.end_pos = sess.pos;
-        stats.pending_tok = Some(anchor_tok);
-        if stop {
-            stats.ingest_ms += fused_ms;
-            break;
-        }
-
-        if let Some(prop) = next_sam_prop {
-            stats.verify_ms += fused_ms;
-            cur_ver_ms = fused_ms;
-            cur_top64 = pool.read_verify_topk(prop.tokens.len() + 1);
-            cur_prop = prop;
-            cur_used_sam = true;
-        } else if let Some(nk) = next_gpu_k {
-            let est_d = adapt.est_draft_ms(nk).min(fused_ms * 0.30);
-            let est_v = (fused_ms - est_d).max(1.0);
+            let k0 = if auto_k { adapt.choose_k(rem0.min(DS_MAX_SPEC)) } else { fixed_k.min(rem0) };
+            let pos = verifier.position();
+            let (top64, gpu_ms) = verifier.verify_generated(&TreeSpec::chain(k0), |e, toks| {
+                dspark.encode_draft(eng, e, pos, anchor_tok, k0, temp, top_p, top_k, rng);
+                dspark.encode_copy_verify_toks(e, toks, 0, anchor_tok, k0);
+            })?;
+            let est_d = adapt.est_draft_ms(k0).min(gpu_ms * 0.30);
+            let est_v = (gpu_ms - est_d).max(1.0);
             stats.draft_ms += est_d;
             stats.verify_ms += est_v;
-            cur_ver_ms = est_v;
-            cur_prop = dspark.read_draft_result(nk, temp, top_p, top_k);
-            cur_top64 = pool.read_verify_topk(nk + 1);
-            cur_used_sam = false;
+            (dspark.read_draft_result(k0, temp, top_p, top_k), false, top64, est_v)
+        };
+
+        while out.len() < max_new_toks {
+            let p0 = verifier.position();
+            let k_act = cur_prop.tokens.len();
+
+            let rep_mask = sam.as_deref().map_or(0u32, |s| s.repeat_mask_for_draft(&cur_prop.tokens));
+            let outcome = verify_draft_topk_with_policy_masked(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rep_mask, rng);
+            let n_commit_full = outcome.n_acc;
+            let n_draft_acc = n_commit_full - 1;
+            adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
+
+            let mut emit_count = 0usize;
+            let mut last_emitted = outcome.next_token;
+            let mut stop = false;
+            for &tok in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)) {
+                out.push(tok);
+                emit_count += 1;
+                last_emitted = tok;
+                if ts_on {
+                    if tok == ts_cfg.think_id { in_think = true; }
+                    else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+                }
+                if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
+                if !on_token(tok) || out.len() >= max_new_toks {
+                    stop = true;
+                    break;
+                }
+            }
+            set_ts(in_think && !stop);
+
+            let next_p0 = p0 + emit_count;
+            let next_anchor = last_emitted;
+            let (next_sam_prop, next_gpu_k) = if stop {
+                (None, None)
+            } else {
+                let rem_next = max_new_toks - out.len();
+                let max_k = if auto_k { DS_MAX_SPEC } else { fixed_k };
+                if let Some(prop) = try_sam(&sam, max_k, rem_next) {
+                    stats.sam_hits += 1;
+                    (Some(prop), None)
+                } else {
+                    let k_next = if auto_k { adapt.choose_k(rem_next.min(DS_MAX_SPEC)) } else { fixed_k.min(rem_next) };
+                    (None, Some(k_next))
+                }
+            };
+
+            // ONE SINGLE SYNC PER STEP: fuse Sparse commit_verify + inline page summarize +
+            // DSpark ingest + (next draft + GPU tok handoff) + NEXT Sparse verify!
+            let next_spec = if let Some(ref prop) = next_sam_prop {
+                batch.clear();
+                batch.push(next_anchor);
+                batch.extend_from_slice(&prop.tokens);
+                Some((batch.len(), Some(batch.as_slice())))
+            } else if let Some(nk) = next_gpu_k {
+                Some((nk + 1, None))
+            } else {
+                None
+            };
+            let fused_ms = verifier.commit_and_run_fused(emit_count, next_spec, true, |e, taps_buf, toks_buf| {
+                dspark.encode_ingest_context_kv_chunk(e, taps_buf, 8, 0, emit_count, p0, true);
+                if let Some(nk) = next_gpu_k {
+                    e.barrier();
+                    dspark.encode_draft(eng, e, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
+                    dspark.encode_copy_verify_toks(e, toks_buf, 0, next_anchor, nk);
+                }
+            })?;
+
+            stats.steps += 1;
+            stats.tokens_drafted += k_act;
+            stats.tokens_accepted += emit_count.saturating_sub(1);
+            stats.tokens_emitted += emit_count;
+
+            anchor_tok = next_anchor;
+            stats.end_pos = verifier.position();
+            stats.pending_tok = Some(anchor_tok);
+            if stop {
+                stats.ingest_ms += fused_ms;
+                break;
+            }
+
+            if let Some(prop) = next_sam_prop {
+                stats.verify_ms += fused_ms;
+                cur_ver_ms = fused_ms;
+                cur_top64 = verifier.read_verify_topk(prop.tokens.len() + 1);
+                cur_prop = prop;
+                cur_used_sam = true;
+            } else if let Some(nk) = next_gpu_k {
+                let est_d = adapt.est_draft_ms(nk).min(fused_ms * 0.30);
+                let est_v = (fused_ms - est_d).max(1.0);
+                stats.draft_ms += est_d;
+                stats.verify_ms += est_v;
+                cur_ver_ms = est_v;
+                cur_prop = dspark.read_draft_result(nk, temp, top_p, top_k);
+                cur_top64 = verifier.read_verify_topk(nk + 1);
+                cur_used_sam = false;
+            }
         }
-    }
-    if ts_on { eng.think_steer_scales.set([0.0; 8]); }
-    stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
-    Ok((out, stats))
+        if ts_on { eng.think_steer_scales.set([0.0; 8]); }
+        stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        Ok((out, stats))
+    })
 }
 
 /// Lossless Width-2 Tree Speculative Decoding loop on Sparse 256K `Kv256kPool` using `DSpark` (+ optional `DualSamDrafter`).
@@ -2512,108 +2509,105 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
     };
 
     // Initial step: ONE fused CB for initial tree draft + GPU token handoff + first Sparse tree verify!
-    let rem0 = max_new_toks - out.len();
-    let (mut cur_prop, mut cur_top64) = if let Some(prop) = try_sam_tree(&sam, anchor_tok, rem0) {
-        stats.sam_hits += 1;
-        let (top64, v_ms) = pool.verify_tree_tokens(sess, &prop.tree, &prop.node_tokens, true)?;
-        stats.verify_ms += v_ms;
-        (prop, top64)
-    } else {
-        let tr0 = pick_tree(rem0);
-        let prep0 = pool.prepare_verify_step_tree(sess, &tr0, None)?;
-        let cb0 = eng.gpu.cmd();
-        let e0 = Enc::new(&cb0);
-        dspark.encode_draft_tree(eng, &e0, sess.pos, anchor_tok, &tr0, temp, top_p, top_k, rng);
-        dspark.encode_copy_tree_toks(&e0, &pool.toks[0], 0, anchor_tok, tr0.n_nodes);
-        pool.encode_verify_body(&e0, &prep0, true);
-        e0.end();
-        cb0.commit();
-        cb0.waitUntilCompleted();
-        let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
-        let est_d = est_tree_draft_ms(&tr0).min(gpu_ms * 0.30);
-        stats.draft_ms += est_d;
-        stats.verify_ms += (gpu_ms - est_d).max(1.0);
-        let prop = dspark.read_tree_draft_result(&tr0, anchor_tok, temp, top_p, top_k);
-        (prop, pool.read_verify_topk(tr0.n_nodes))
-    };
+    pool.with_verifier(sess, |verifier| {
+        let rem0 = max_new_toks - out.len();
+        let (mut cur_prop, mut cur_top64) = if let Some(prop) = try_sam_tree(&sam, anchor_tok, rem0) {
+            stats.sam_hits += 1;
+            let (top64, v_ms) = verifier.verify_tree_tokens(&prop.tree, &prop.node_tokens, true)?;
+            stats.verify_ms += v_ms;
+            (prop, top64)
+        } else {
+            let tr0 = pick_tree(rem0);
+            let pos = verifier.position();
+            let (top64, gpu_ms) = verifier.verify_generated(&tr0, |e, toks| {
+                dspark.encode_draft_tree(eng, e, pos, anchor_tok, &tr0, temp, top_p, top_k, rng);
+                dspark.encode_copy_tree_toks(e, toks, 0, anchor_tok, tr0.n_nodes);
+            })?;
+            let est_d = est_tree_draft_ms(&tr0).min(gpu_ms * 0.30);
+            stats.draft_ms += est_d;
+            stats.verify_ms += (gpu_ms - est_d).max(1.0);
+            let prop = dspark.read_tree_draft_result(&tr0, anchor_tok, temp, top_p, top_k);
+            (prop, top64)
+        };
 
-    while out.len() < max_new_toks {
-        let p0 = sess.pos;
-        let cur_depth = cur_prop.tree.max_depth;
-        let outcome = verify_tree_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rng);
+        while out.len() < max_new_toks {
+            let p0 = verifier.position();
+            let cur_depth = cur_prop.tree.max_depth;
+            let outcome = verify_tree_topk_with_policy(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rng);
 
-        let mut emit_count = 0usize;
-        let mut last_emitted = outcome.next_token;
-        let mut stop = false;
-        for &tok in outcome.accepted_drafts.iter().chain(std::iter::once(&outcome.next_token)) {
-            out.push(tok);
-            emit_count += 1;
-            last_emitted = tok;
-            if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
-            if !on_token(tok) || out.len() >= max_new_toks {
-                stop = true;
+            let mut emit_count = 0usize;
+            let mut last_emitted = outcome.next_token;
+            let mut stop = false;
+            for &tok in outcome.accepted_drafts.iter().chain(std::iter::once(&outcome.next_token)) {
+                out.push(tok);
+                emit_count += 1;
+                last_emitted = tok;
+                if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
+                if !on_token(tok) || out.len() >= max_new_toks {
+                    stop = true;
+                    break;
+                }
+            }
+            let commit_path = &outcome.path[..emit_count];
+            let next_p0 = p0 + emit_count;
+            let next_anchor = last_emitted;
+
+            let (next_sam_prop, next_gpu_tree) = if stop {
+                (None, None)
+            } else {
+                let rem_next = max_new_toks - out.len();
+                if let Some(prop) = try_sam_tree(&sam, next_anchor, rem_next) {
+                    stats.sam_hits += 1;
+                    (Some(prop), None)
+                } else {
+                    (None, Some(pick_tree(rem_next)))
+                }
+            };
+
+            let next_spec = if let Some(ref prop) = next_sam_prop {
+                Some((&prop.tree, Some(prop.node_tokens.as_slice())))
+            } else if let Some(ref tr) = next_gpu_tree {
+                Some((tr, None))
+            } else {
+                None
+            };
+
+            let fused_ms = verifier.commit_through_fused(commit_path.last().copied(), next_spec, true, |e, taps_buf, toks_buf| {
+                dspark.encode_ingest_context_kv_path(e, taps_buf, 8, commit_path, p0, true);
+                if let Some(ref tr) = next_gpu_tree {
+                    e.barrier();
+                    dspark.encode_draft_tree(eng, e, next_p0, next_anchor, tr, temp, top_p, top_k, rng);
+                    dspark.encode_copy_tree_toks(e, toks_buf, 0, next_anchor, tr.n_nodes);
+                }
+            })?;
+
+            stats.steps += 1;
+            stats.tokens_drafted += cur_depth;
+            stats.tokens_accepted += emit_count.saturating_sub(1);
+            stats.tokens_emitted += emit_count;
+            stats.end_pos = verifier.position();
+            stats.pending_tok = Some(next_anchor);
+            if stop {
+                stats.ingest_ms += fused_ms;
                 break;
             }
-        }
-        let commit_path = &outcome.path[..emit_count];
-        let next_p0 = p0 + emit_count;
-        let next_anchor = last_emitted;
 
-        let (next_sam_prop, next_gpu_tree) = if stop {
-            (None, None)
-        } else {
-            let rem_next = max_new_toks - out.len();
-            if let Some(prop) = try_sam_tree(&sam, next_anchor, rem_next) {
-                stats.sam_hits += 1;
-                (Some(prop), None)
-            } else {
-                (None, Some(pick_tree(rem_next)))
+            if let Some(prop) = next_sam_prop {
+                stats.verify_ms += fused_ms;
+                cur_top64 = verifier.read_verify_topk(prop.tree.n_nodes);
+                cur_prop = prop;
+            } else if let Some(tr) = next_gpu_tree {
+                let est_d = est_tree_draft_ms(&tr).min(fused_ms * 0.30);
+                stats.draft_ms += est_d;
+                stats.verify_ms += (fused_ms - est_d).max(1.0);
+                cur_prop = dspark.read_tree_draft_result(&tr, next_anchor, temp, top_p, top_k);
+                cur_top64 = verifier.read_verify_topk(tr.n_nodes);
             }
-        };
-
-        let next_spec = if let Some(ref prop) = next_sam_prop {
-            Some((&prop.tree, Some(prop.node_tokens.as_slice())))
-        } else if let Some(ref tr) = next_gpu_tree {
-            Some((tr, None))
-        } else {
-            None
-        };
-
-        let fused_ms = pool.commit_path_and_run_fused(sess, p0, commit_path, next_spec, true, |e, taps_buf, toks_buf| {
-            dspark.encode_ingest_context_kv_path(e, taps_buf, 8, commit_path, p0, true);
-            if let Some(ref tr) = next_gpu_tree {
-                e.barrier();
-                dspark.encode_draft_tree(eng, e, next_p0, next_anchor, tr, temp, top_p, top_k, rng);
-                dspark.encode_copy_tree_toks(e, toks_buf, 0, next_anchor, tr.n_nodes);
-            }
-        })?;
-
-        stats.steps += 1;
-        stats.tokens_drafted += cur_depth;
-        stats.tokens_accepted += emit_count.saturating_sub(1);
-        stats.tokens_emitted += emit_count;
-        stats.end_pos = sess.pos;
-        stats.pending_tok = Some(next_anchor);
-        if stop {
-            stats.ingest_ms += fused_ms;
-            break;
         }
-
-        if let Some(prop) = next_sam_prop {
-            stats.verify_ms += fused_ms;
-            cur_top64 = pool.read_verify_topk(prop.tree.n_nodes);
-            cur_prop = prop;
-        } else if let Some(tr) = next_gpu_tree {
-            let est_d = est_tree_draft_ms(&tr).min(fused_ms * 0.30);
-            stats.draft_ms += est_d;
-            stats.verify_ms += (fused_ms - est_d).max(1.0);
-            cur_prop = dspark.read_tree_draft_result(&tr, next_anchor, temp, top_p, top_k);
-            cur_top64 = pool.read_verify_topk(tr.n_nodes);
-        }
-    }
-    pool.eng.think_steer_scales.set([0.0; 8]);
-    stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
-    Ok((out, stats))
+        eng.think_steer_scales.set([0.0; 8]);
+        stats.total_wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        Ok((out, stats))
+    })
 }
 
 pub fn sample_full_logits(logits: &[f32], softcap: f32, temp: f32, top_p: f32, top_k: usize, rng: &mut u64) -> u32 {

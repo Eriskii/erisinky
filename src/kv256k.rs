@@ -14,7 +14,7 @@ use crate::engine::*;
 use crate::gguf::{T_BF16, T_Q6_K};
 use crate::metal::*;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -2393,6 +2393,87 @@ impl Kv256kSession {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SparsePageCounts {
+    full: usize,
+    inner: usize,
+    outer: usize,
+}
+
+impl SparsePageCounts {
+    fn allocated(session: &Kv256kSession) -> Self {
+        Self {
+            full: session.logical_pages.len(),
+            inner: session.swa_pages.len(),
+            outer: session.swa_outer_pages.len(),
+        }
+    }
+
+    fn cover(self, pos: usize, page_toks: usize) -> Self {
+        Self {
+            full: self.full.max(pos.div_ceil(page_toks)),
+            inner: self.inner.max(pos.div_ceil(KV_BLK).min(SWA_INNER_BLKS)),
+            outer: if pos > SWA_INNER_BLKS * KV_BLK { SWA_OUTER_BLKS } else { self.outer },
+        }
+    }
+}
+
+struct SparseCommitPlan {
+    pos: usize,
+    committed_pages: SparsePageCounts,
+    kept_pages: SparsePageCounts,
+    summaries: Vec<(usize, u32, u32)>,
+}
+
+struct SparseEncoder(Option<Enc>);
+
+impl Drop for SparseEncoder {
+    fn drop(&mut self) {
+        self.0.take().unwrap().end();
+    }
+}
+
+struct SparseCommit<'pool, 'engine> {
+    pool: &'pool mut Kv256kPool<'engine>,
+    session: &'pool mut Kv256kSession,
+    base: SparsePageCounts,
+    old_pins: Vec<u32>,
+    plan: SparseCommitPlan,
+    submitted: bool,
+    published: bool,
+}
+
+impl Drop for SparseCommit<'_, '_> {
+    fn drop(&mut self) {
+        self.pool.unpin_pids(&self.old_pins);
+        if self.published {
+            return;
+        }
+        for (_, _, spid) in self.plan.summaries.drain(..) {
+            self.pool.free_sum_page(spid);
+        }
+        self.pool.release_verify_pins();
+        if self.submitted {
+            // A failed command may have written part of the accepted state.
+            self.pool.reset_session(self.session);
+        } else {
+            self.pool.trim_verifier_pages(self.session, self.base);
+        }
+    }
+}
+
+fn sparse_gpu_time(cb: &CmdBuf) -> Result<f64, String> {
+    cb.waitUntilCompleted();
+    let status = cb.status();
+    if status != MTLCommandBufferStatus::Completed {
+        return Err(cb.error().map_or_else(
+            || format!("sparse verification command failed with status {status:?}"),
+            |error| error.localizedDescription().to_string(),
+        ));
+    }
+    Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+}
+
 /// Dedicated zero-corruption staging buffers (~6.7 MiB) for Sparse 256K speculative verification (chain & tree!).
 pub struct SparseVerifyBuf {
     pub cs_ring_hcs: Buf,    // [N_SLOT][NCH][8] half = 5.11 MiB
@@ -2403,8 +2484,9 @@ pub struct SparseVerifyBuf {
     pending_p0: usize,
     pending_t: usize,
     pending_max_depth: usize,
+    pending_parents: [i8; crate::spec::SPEC_MAX_T],
     pending_first_page: usize,
-    pending_old_pages: usize,
+    pending_base: SparsePageCounts,
     pending_pinned: Vec<u32>,
     meta_cache_sess: usize,
     meta_cache_nfar: usize,
@@ -2413,7 +2495,7 @@ pub struct SparseVerifyBuf {
 }
 
 #[derive(Clone, Copy)]
-pub struct PreparedSparseVerify {
+struct PreparedSparseVerify {
     pub cur_p0: usize,
     pub t: usize,
     pub cs_slot: u32,
@@ -2477,7 +2559,222 @@ pub struct Kv256kPool<'a> {
     pub verify_moe: VerifyMoeOpt,
 }
 
+/// Exclusive access to the pool's sparse verification scratch and one session.
+/// The pool discards any uncommitted verification when the callback ends.
+pub struct SparseVerifier<'pool, 'engine> {
+    pool: &'pool mut Kv256kPool<'engine>,
+    session: &'pool mut Kv256kSession,
+}
+
+/// A verified tree and its logits, borrowed inside `Kv256kPool::with_verified`.
+pub struct VerifiedDraft<'scope, 'pool, 'engine> {
+    verifier: &'scope mut SparseVerifier<'pool, 'engine>,
+    logits: Vec<crate::spec::TopKLogits>,
+}
+
+impl VerifiedDraft<'_, '_, '_> {
+    pub fn logits(&self) -> &[crate::spec::TopKLogits] {
+        &self.logits
+    }
+
+    pub fn commit_through(&mut self, node: usize) -> Result<(), String> {
+        self.commit(node, None)
+    }
+
+    pub fn commit_through_and_verify(
+        &mut self, node: usize, next_tree: &crate::spec::TreeSpec, next_tokens: &[u32],
+    ) -> Result<(), String> {
+        self.commit(node, Some((next_tree, Some(next_tokens))))
+    }
+
+    fn commit(&mut self, node: usize, next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>) -> Result<(), String> {
+        let result = self.verifier.commit_through_fused(Some(node), next, false, |_, _, _| {});
+        if result.is_ok() || !self.verifier.has_pending() {
+            self.logits = next.filter(|_| result.is_ok())
+                .map_or_else(Vec::new, |(tree, _)| self.verifier.read_verify_topk(tree.n_nodes));
+        }
+        result.map(|_| ())
+    }
+}
+
+impl SparseVerifier<'_, '_> {
+    pub fn position(&self) -> usize {
+        self.session.pos
+    }
+
+    pub fn verify_tokens(
+        &mut self, tokens: &[u32], capture_taps: bool,
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        if !(1..=crate::spec::SPEC_MAX_T).contains(&tokens.len()) {
+            return Err("sparse verification requires one to eight tokens".into());
+        }
+        let tree = crate::spec::TreeSpec::chain(tokens.len() - 1);
+        self.verify_tree_tokens(&tree, tokens, capture_taps)
+    }
+
+    pub fn verify_tree_tokens(
+        &mut self, tree: &crate::spec::TreeSpec, tokens: &[u32], capture_taps: bool,
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.run_verify(tree, Some(tokens), capture_taps, |_, _| {})
+    }
+
+    pub(crate) fn verify_generated(
+        &mut self, tree: &crate::spec::TreeSpec, draft: impl FnOnce(&Enc, &Buf),
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.run_verify(tree, None, true, draft)
+    }
+
+    fn run_verify(
+        &mut self, tree: &crate::spec::TreeSpec, tokens: Option<&[u32]>,
+        capture_taps: bool, draft: impl FnOnce(&Enc, &Buf),
+    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
+        self.discard_pending();
+        let base = SparsePageCounts::allocated(self.session);
+        let prep = match self.pool.prepare_verify_step_tree(self.session, self.session.pos, base, tree, tokens) {
+            Ok(prep) => prep,
+            Err(error) => {
+                self.pool.trim_verifier_pages(self.session, base);
+                return Err(error);
+            }
+        };
+        let cb = self.pool.eng.gpu.cmd();
+        {
+            let encoder = SparseEncoder(Some(Enc::new(&cb)));
+            let e = encoder.0.as_ref().unwrap();
+            draft(e, &self.pool.toks[0]);
+            self.pool.encode_verify_body(e, &prep, capture_taps);
+        }
+        cb.commit();
+        let ms = match sparse_gpu_time(&cb) {
+            Ok(ms) => ms,
+            Err(error) => {
+                self.discard_pending();
+                return Err(error);
+            }
+        };
+        Ok((self.read_verify_topk(tree.n_nodes), ms))
+    }
+
+    pub fn commit(&mut self, accepted: usize) -> Result<(), String> {
+        if accepted > 8 {
+            return Err("sparse verification can accept at most eight tokens".into());
+        }
+        if let Some(pending) = self.pool.verify_buf.as_ref() {
+            for node in 1..accepted {
+                if pending.pending_parents[node] != (node - 1) as i8 {
+                    return Err("use commit_through to accept a branch of a verified tree".into());
+                }
+            }
+        }
+        self.commit_through_fused(accepted.checked_sub(1), None, false, |_, _, _| {})?;
+        Ok(())
+    }
+
+    pub fn commit_through(&mut self, node: usize) -> Result<(), String> {
+        self.commit_through_fused(Some(node), None, false, |_, _, _| {})?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_and_run_fused(
+        &mut self, accepted: usize, next: Option<(usize, Option<&[u32]>)>,
+        capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> Result<f64, String> {
+        let chain = next.map(|(n, _)| crate::spec::TreeSpec::chain(n.saturating_sub(1)));
+        let next = chain.as_ref().zip(next.map(|(_, tokens)| tokens));
+        self.commit_through_fused(accepted.checked_sub(1), next, capture_taps, after_commit)
+    }
+
+    pub(crate) fn commit_through_fused(
+        &mut self, node: Option<usize>, next: Option<(&crate::spec::TreeSpec, Option<&[u32]>)>,
+        capture_taps: bool, after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> Result<f64, String> {
+        let pos = self.session.pos;
+        let mut path = [0; crate::spec::SPEC_MAX_T];
+        let mut start = path.len();
+        if let Some(mut node) = node {
+            let pending = self.pool.verify_buf.as_ref().ok_or("no pending verification")?;
+            if node >= pending.pending_t {
+                return Err("node is outside the pending verified tree".into());
+            }
+            loop {
+                start -= 1;
+                path[start] = node;
+                if node == 0 { break; }
+                node = pending.pending_parents[node] as usize;
+            }
+        }
+        self.pool.commit_path_and_run_fused(self.session, pos, &path[start..], next, capture_taps, after_commit)
+    }
+
+    pub(crate) fn read_verify_topk(&self, n: usize) -> Vec<crate::spec::TopKLogits> {
+        self.pool.read_verify_topk(n)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pool.verify_buf.as_ref().is_some_and(|buf| buf.pending_t != 0)
+    }
+
+    fn discard_pending(&mut self) {
+        if self.has_pending() {
+            let base = self.pool.verify_buf.as_ref().unwrap().pending_base;
+            self.pool.release_verify_pins();
+            self.pool.trim_verifier_pages(self.session, base);
+        }
+    }
+}
+
+impl Drop for SparseVerifier<'_, '_> {
+    fn drop(&mut self) {
+        self.discard_pending();
+    }
+}
+
 impl<'a> Kv256kPool<'a> {
+    pub fn with_verified<R>(
+        &mut self, session: &mut Kv256kSession,
+        tree: &crate::spec::TreeSpec, tokens: &[u32],
+        run: impl FnOnce(&mut VerifiedDraft<'_, '_, 'a>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.with_verifier(session, |verifier| {
+            let (logits, _) = verifier.verify_tree_tokens(tree, tokens, false)?;
+            run(&mut VerifiedDraft { verifier, logits })
+        })
+    }
+
+    /// Run verification with exclusive access to the pool and session.
+    ///
+    /// The callback borrows the verifier. Any pending verification is discarded
+    /// when the callback returns or unwinds, even if it forgets that borrow.
+    ///
+    /// ```compile_fail,E0500
+    /// use inkling::kv256k::{Kv256kPool, Kv256kSession};
+    /// fn interleave(pool: &mut Kv256kPool<'_>, a: &mut Kv256kSession, b: &mut Kv256kSession) {
+    ///     pool.with_verifier(a, |verifier| {
+    ///         verifier.verify_tokens(&[1], false).unwrap();
+    ///         pool.step_one(b, 2, true).unwrap();
+    ///         verifier.commit(1).unwrap();
+    ///     });
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use inkling::kv256k::{Kv256kPool, Kv256kSession};
+    /// fn escape(pool: &mut Kv256kPool<'_>, session: &mut Kv256kSession) {
+    ///     let _escaped = pool.with_verifier(session, |verifier| verifier);
+    /// }
+    /// ```
+    pub fn with_verifier<R>(
+        &mut self, session: &mut Kv256kSession,
+        run: impl for<'scope> FnOnce(&mut SparseVerifier<'scope, 'a>) -> R,
+    ) -> R {
+        if let Some(buf) = self.verify_buf.as_mut() {
+            // Ordinary prefill and decode also use the pool's metadata buffers.
+            buf.meta_cache_sess = usize::MAX;
+            buf.meta_cache_nfar = 0;
+        }
+        run(&mut SparseVerifier { pool: self, session })
+    }
+
     pub fn full_comp_page_bytes(page_toks: usize, kv_bits: u32) -> usize {
         N_FULL * NKV * page_toks * (kv_pair_payload_bytes(kv_bits) + 4)
     }
@@ -4282,8 +4579,9 @@ impl<'a> Kv256kPool<'a> {
                 pending_p0: 0,
                 pending_t: 0,
                 pending_max_depth: 0,
+                pending_parents: [-1; crate::spec::SPEC_MAX_T],
                 pending_first_page: 0,
-                pending_old_pages: 0,
+                pending_base: SparsePageCounts::default(),
                 pending_pinned: Vec::new(),
                 meta_cache_sess: usize::MAX,
                 meta_cache_nfar: 0,
@@ -4296,15 +4594,39 @@ impl<'a> Kv256kPool<'a> {
 
     /// Prepare CPU page tables, SWA rings, and incremental `meta[0]` upload for a Sparse verify step
     /// with arbitrary tree topology `tree` (`1 <= tree.n_nodes <= 8`, linear chains included!).
-    pub fn prepare_verify_step_tree(
+    fn prepare_verify_step_tree(
         &mut self,
         sess: &mut Kv256kSession,
+        cur_p0: usize,
+        base: SparsePageCounts,
         tree: &crate::spec::TreeSpec,
         toks_opt: Option<&[u32]>,
     ) -> Result<PreparedSparseVerify, String> {
         let t = tree.n_nodes;
+        if toks_opt.is_some_and(|tokens| tokens.len() != t) {
+            return Err("sparse verification token count does not match the tree".into());
+        }
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
+        }
+        let mut depths = [0u8; crate::spec::SPEC_MAX_T];
+        let mut ancestors = [0u8; crate::spec::SPEC_MAX_T];
+        ancestors[0] = 1;
+        if tree.parent[0] != -1 {
+            return Err("verified tree root must have no parent".into());
+        }
+        for node in 1..t {
+            let parent = tree.parent[node] as usize;
+            if parent >= node {
+                return Err("verified tree parent must precede its child".into());
+            }
+            depths[node] = depths[parent] + 1;
+            ancestors[node] = ancestors[parent] | (1 << node);
+        }
+        if tree.depth[..t] != depths[..t] || tree.anc_mask[..t] != ancestors[..t]
+            || tree.max_depth != usize::from(*depths[..t].iter().max().unwrap())
+        {
+            return Err("verified tree metadata does not match its parents".into());
         }
         if !self.cfg.use_tiered_swa {
             return Err("verify_tokens requires use_tiered_swa = true".to_string());
@@ -4312,7 +4634,6 @@ impl<'a> Kv256kPool<'a> {
         self.ensure_verify_buf()?;
 
         let pt = self.cfg.page_toks;
-        let cur_p0 = sess.pos;
         let max_advance = tree.max_depth + 1;
         let new_pos = cur_p0 + max_advance;
         let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
@@ -4334,7 +4655,6 @@ impl<'a> Kv256kPool<'a> {
         }
 
         // Pin local full-KV pages [local_p0_page ..= last_page] & allocate any spill write page
-        let old_n_pages = sess.logical_pages.len();
         let first_page = cur_p0 / pt;
         let last_page = (new_pos - 1) / pt;
         let local_p0_page = if cur_p0 + 1 > EXT { (cur_p0 + 1 - EXT) / pt } else { 0 };
@@ -4349,7 +4669,13 @@ impl<'a> Kv256kPool<'a> {
                 sess.page_hashes.push(None);
             }
             let lid = sess.logical_pages[lp];
-            let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = match self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_now);
+                    return Err(error);
+                }
+            };
             pinned_now.push(pid);
             local_pids.push(pid);
             if lp >= first_page {
@@ -4426,8 +4752,9 @@ impl<'a> Kv256kPool<'a> {
             vb.pending_p0 = cur_p0;
             vb.pending_t = t;
             vb.pending_max_depth = tree.max_depth;
+            vb.pending_parents = tree.parent;
             vb.pending_first_page = first_page;
-            vb.pending_old_pages = old_n_pages;
+            vb.pending_base = base;
             vb.pending_pinned = pinned_now;
             vb.meta_cache_sess = sess.id;
             vb.meta_cache_nfar = nfar_lim;
@@ -4440,22 +4767,9 @@ impl<'a> Kv256kPool<'a> {
         })
     }
 
-    /// Linear-chain convenience wrapper around `prepare_verify_step_tree`.
-    pub fn prepare_verify_step(
-        &mut self,
-        sess: &mut Kv256kSession,
-        t: usize,
-        toks_opt: Option<&[u32]>,
-    ) -> Result<PreparedSparseVerify, String> {
-        if t == 0 || t > 8 {
-            return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
-        }
-        let chain = crate::spec::TreeSpec::chain(t - 1);
-        self.prepare_verify_step_tree(sess, &chain, toks_opt)
-    }
 
     /// Encode the complete 48-layer Sparse verify pass (chain OR tree!) + fused Q6_K LM head top-64 onto encoder `e`.
-    pub fn encode_verify_body(&self, e: &Enc, prep: &PreparedSparseVerify, capture_taps: bool) {
+    fn encode_verify_body(&self, e: &Enc, prep: &PreparedSparseVerify, capture_taps: bool) {
         let PreparedSparseVerify {
             cur_p0, t, cs_slot, old_inner_p0, nfar_lim,
             anc_mask_lo, anc_mask_hi, depth_lo, depth_hi, parent_lo, parent_hi,
@@ -5007,7 +5321,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     /// Read back tiny [T][128] top-64 buffer (<= 4 KiB) after verify CB completes.
-    pub fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
+    fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
         let act_ptr = self.act.contents().as_ptr() as *const f32;
         let mut out = Vec::with_capacity(t);
         for i in 0..t {
@@ -5025,40 +5339,36 @@ impl<'a> Kv256kPool<'a> {
         out
     }
 
-    pub fn verify_tree_tokens(
-        &mut self,
-        sess: &mut Kv256kSession,
-        tree: &crate::spec::TreeSpec,
-        toks: &[u32],
-        capture_taps: bool,
-    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
-        assert_eq!(toks.len(), tree.n_nodes);
-        let prep = self.prepare_verify_step_tree(sess, tree, Some(toks))?;
-        let cb = self.eng.gpu.cmd();
-        let e = Enc::new(&cb);
-        self.encode_verify_body(&e, &prep, capture_taps);
-        e.end();
-        cb.commit();
-        cb.waitUntilCompleted();
-        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
-        Ok((self.read_verify_topk(toks.len()), gpu_ms))
+
+    fn trim_verifier_pages(&mut self, sess: &mut Kv256kSession, keep: SparsePageCounts) {
+        while sess.logical_pages.len() > keep.full {
+            let lid = sess.logical_pages.pop().unwrap();
+            sess.sum_pages.pop();
+            sess.page_hashes.pop();
+            self.lru.free_logical(lid, &mut self.cold);
+        }
+        for pid in sess.swa_pages.drain(keep.inner..) {
+            self.free_swa_page(pid);
+        }
+        for pid in sess.swa_outer_pages.drain(keep.outer..) {
+            self.free_swa_outer_page(pid);
+        }
     }
 
-    pub fn verify_tokens(
-        &mut self,
-        sess: &mut Kv256kSession,
-        toks: &[u32],
-        capture_taps: bool,
-    ) -> Result<(Vec<crate::spec::TopKLogits>, f64), String> {
-        let chain = crate::spec::TreeSpec::chain(toks.len().saturating_sub(1));
-        self.verify_tree_tokens(sess, &chain, toks, capture_taps)
+    fn release_verify_pins(&mut self) {
+        let vb = self.verify_buf.as_mut().unwrap();
+        vb.pending_t = 0;
+        vb.meta_cache_sess = usize::MAX;
+        vb.meta_cache_nfar = 0;
+        let pins = std::mem::take(&mut vb.pending_pinned);
+        self.unpin_pids(&pins);
     }
 
     /// True 1-CB fused Sparse tree/chain step: commits accepted `path[0..n_acc]` into SWA_INNER, CS_POOL, AND
     /// Full KV_COMP/KV_SCALES + inline page summarization + `after_commit(enc, taps_buf, toks_buf)` +
     /// optional `NEXT verify_tree_tokens` inside ONE SINGLE Metal command buffer (1 CPU–GPU sync/step!).
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_path_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
+    fn commit_path_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
         &mut self,
         sess: &mut Kv256kSession,
         p0: usize,
@@ -5068,23 +5378,49 @@ impl<'a> Kv256kPool<'a> {
         after_commit: F,
     ) -> Result<f64, String> {
         let n_acc = path.len();
-        let (pending_p0, pending_t, pending_max_depth, first_page, old_n_pages, pinned_old) = {
+        let (first_page, base, pinned_old) = {
             let vb = self.verify_buf.as_mut().ok_or("commit_verify called before verify_tokens")?;
-            (vb.pending_p0, vb.pending_t, vb.pending_max_depth, vb.pending_first_page, vb.pending_old_pages, std::mem::take(&mut vb.pending_pinned))
+            if vb.pending_t == 0 {
+                return Err("no pending verification for session".into());
+            }
+            assert_eq!(p0, vb.pending_p0, "commit_verify p0 mismatch");
+            if n_acc > vb.pending_max_depth + 1 || path.iter().any(|&node| node >= vb.pending_t) {
+                return Err("sparse verification commit exceeds the pending tree".into());
+            }
+            vb.pending_t = 0;
+            (vb.pending_first_page, vb.pending_base, std::mem::take(&mut vb.pending_pinned))
         };
-        assert_eq!(p0, pending_p0, "commit_verify p0 mismatch");
-        assert!(n_acc <= pending_max_depth + 1 && n_acc <= pending_t, "commit_verify n_acc ({n_acc}) exceeds pending tree");
 
+        if n_acc == 0 && next_spec.is_none() {
+            self.unpin_pids(&pinned_old);
+            self.trim_verifier_pages(sess, base);
+            return Ok(0.0);
+        }
+        let committed_pages = base.cover(p0 + n_acc, self.cfg.page_toks);
+        let mut transaction = SparseCommit {
+            pool: self,
+            session: sess,
+            base,
+            old_pins: pinned_old,
+            plan: SparseCommitPlan {
+                pos: p0 + n_acc,
+                committed_pages,
+                kept_pages: committed_pages,
+                summaries: Vec::new(),
+            },
+            submitted: false,
+            published: false,
+        };
+        let SparseCommit { pool, session: sess, plan, submitted, old_pins, .. } = &mut transaction;
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
-        let mut sum_jobs: Vec<(u32, u32, u32)> = Vec::new();
         let mut commit_write_pids: Vec<u32> = Vec::new();
         let mut commit_cs_slot = 0u32;
 
         if n_acc > 0 {
             let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
             commit_cs_slot = cs_slot;
-            let new_pos = p0 + n_acc;
-            let pt = self.cfg.page_toks;
+            let new_pos = plan.pos;
+            let pt = pool.cfg.page_toks;
 
             // Compute exact Tiered-SWA graduations crossed by [p0 .. p0 + n_acc)
             let old_inner_start = if p0 == 0 {
@@ -5105,69 +5441,85 @@ impl<'a> Kv256kPool<'a> {
             // Snapshot hot physical page IDs for k_full_commit_verify_sparse BEFORE next_prep mutates meta[0]!
             let last_commit_page = (new_pos - 1) / pt;
             for lp in first_page..=last_commit_page {
-                let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                 commit_write_pids.push(hot_pid);
-            }
-
-            // Free any unused speculative spill full-KV page past (new_pos - 1) / pt
-            let used_pages = new_pos.div_ceil(pt);
-            while sess.logical_pages.len() > used_pages.max(old_n_pages) {
-                let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
             }
 
             // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
-                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    sum_jobs.push((hot_pid, spid, pt as u32));
-                    sess.sum_pages[lp] = spid;
+                    let spid = pool.alloc_sum_page()?;
+                    let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                    plan.summaries.push((lp, hot_pid, spid));
                 }
-            }
-            sess.pos = new_pos;
-        } else {
-            while sess.logical_pages.len() > old_n_pages {
-                let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
             }
         }
 
         // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
         unsafe {
-            let mp0 = self.meta[0].contents().as_ptr() as *mut u32;
+            let mp0 = pool.meta[0].contents().as_ptr() as *mut u32;
             for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
-                *mp0.add(self.ml.swa_grad_src as usize + j) = sp;
-                *mp0.add(self.ml.swa_grad_dst as usize + j) = dp;
+                *mp0.add(pool.ml.swa_grad_src as usize + j) = sp;
+                *mp0.add(pool.ml.swa_grad_dst as usize + j) = dp;
             }
-            let mp1 = self.meta[1].contents().as_ptr() as *mut u32;
-            for (j, &(hp, sp, cnt)) in sum_jobs.iter().enumerate() {
+            let mp1 = pool.meta[1].contents().as_ptr() as *mut u32;
+            for (j, &(_, hp, sp)) in plan.summaries.iter().enumerate() {
                 *mp1.add(j) = hp;
                 *mp1.add(16 + j) = sp;
-                *mp1.add(32 + j) = cnt;
+                *mp1.add(32 + j) = pool.cfg.page_toks as u32;
             }
             for (j, &hp) in commit_write_pids.iter().enumerate() {
                 *mp1.add(48 + j) = hp;
             }
         }
 
-        // Prepare NEXT verify step (superset of swa_inner_pt, never touches swa_grad_src/dst or meta[1]!)
+        // Plan the next verification against the proposed position. Keep the
+        // session at p0 until both operations finish on the GPU.
         let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
-            Some(self.prepare_verify_step_tree(sess, next_tree, toks_opt)?)
+            let prep = pool.prepare_verify_step_tree(sess, plan.pos, plan.committed_pages, next_tree, toks_opt)?;
+            plan.kept_pages = plan.committed_pages.cover(plan.pos + next_tree.max_depth + 1, pool.cfg.page_toks);
+            Some(prep)
         } else {
             None
         };
 
+        let cb = pool.encode_sparse_step(
+            p0, path, &grad_jobs, commit_cs_slot, &plan.summaries,
+            next_prep.as_ref().map(|prep| (prep, capture_taps)), after_commit,
+        );
+        *submitted = true;
+        cb.commit();
+        let gpu_ms = sparse_gpu_time(&cb)?;
+        for (lp, _, spid) in plan.summaries.drain(..) {
+            sess.sum_pages[lp] = spid;
+        }
+        pool.unpin_pids(&std::mem::take(old_pins));
+        pool.trim_verifier_pages(sess, plan.kept_pages);
+        sess.pos = plan.pos;
+        transaction.published = true;
+        Ok(gpu_ms)
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sparse_step(
+        &self,
+        p0: usize,
+        path: &[usize],
+        grad_jobs: &[(u32, u32)],
+        commit_cs_slot: u32,
+        sum_jobs: &[(usize, u32, u32)],
+        next: Option<(&PreparedSparseVerify, bool)>,
+        after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> CmdBuf {
+        let n_acc = path.len();
         let (path_lo, path_hi) = crate::spec::pack_node_path(path);
-        let gpu_ms = {
+        let cb = self.eng.gpu.cmd();
+        {
             let vb = self.verify_buf.as_ref().unwrap();
-            let cb = self.eng.gpu.cmd();
-            let e = Enc::new(&cb);
+            let encoder = SparseEncoder(Some(Enc::new(&cb)));
+            let e = encoder.0.as_ref().unwrap();
             if n_acc > 0 {
                 e.buf(&self.swa_inner, 0, 3);
                 e.buf(&self.cs_pool_hcs, 0, 4);
@@ -5189,7 +5541,7 @@ impl<'a> Kv256kPool<'a> {
                             dst_pid_off: self.ml.swa_grad_dst,
                             pad0: 0,
                         };
-                        enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
+                        enc_go(self.eng, e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
                     }
                 }
 
@@ -5203,7 +5555,7 @@ impl<'a> Kv256kPool<'a> {
                     pad0: path_lo,
                     pad1: path_hi,
                 };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
+                enc_go(self.eng, e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
 
                 e.buf(&vb.cs_ring_hcs, 0, 8);
                 let ca = CsCommitArgs {
@@ -5216,7 +5568,7 @@ impl<'a> Kv256kPool<'a> {
                     pad0: 0,
                     pad1: 0,
                 };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
+                enc_go(self.eng, e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
 
                 // Commit accepted path[0..n_acc] from sibling-safe FULL_VER_COMP/FULL_VER_SC into KV_COMP/KV_SCALES
                 // BEFORE summarizing any completed page!
@@ -5235,7 +5587,7 @@ impl<'a> Kv256kPool<'a> {
                     path_lo,
                     path_hi,
                 };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
+                enc_go(self.eng, e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
 
                 if !sum_jobs.is_empty() {
                     let kname = if self.cfg.use_wht2_sketch { "k_page_summarize_wht2" } else { "k_page_summarize_kv" };
@@ -5259,64 +5611,14 @@ impl<'a> Kv256kPool<'a> {
                 }
 
                 // Fused tail: DSpark ingest_context_kv_path + optional DSpark draft + GPU token handoff into toks[0]!
-                after_commit(&e, &vb.taps, &self.toks[0]);
+                after_commit(e, &vb.taps, &self.toks[0]);
             }
-
-            if let Some(ref prep) = next_prep {
+            if let Some((prep, capture_taps)) = next {
                 e.barrier();
-                self.encode_verify_body(&e, prep, capture_taps);
+                self.encode_verify_body(e, prep, capture_taps);
             }
-
-            e.end();
-            cb.commit();
-            cb.waitUntilCompleted();
-            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
-        };
-
-        for pid in pinned_old {
-            self.lru.unpin(pid);
         }
-        Ok(gpu_ms)
-    }
-
-    /// Linear-chain convenience wrapper around `commit_path_and_run_fused`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_and_run_fused<F: FnOnce(&Enc, &Buf, &Buf)>(
-        &mut self,
-        sess: &mut Kv256kSession,
-        p0: usize,
-        n_acc: usize,
-        next_spec: Option<(usize, Option<&[u32]>)>,
-        capture_taps: bool,
-        after_commit: F,
-    ) -> Result<f64, String> {
-        let path: Vec<usize> = (0..n_acc).collect();
-        let next_chain = next_spec.map(|(nt, _)| crate::spec::TreeSpec::chain(nt.saturating_sub(1)));
-        let next_arg = next_spec.as_ref().zip(next_chain.as_ref()).map(|(&(_, toks), tr)| (tr, toks));
-        self.commit_path_and_run_fused(sess, p0, &path, next_arg, capture_taps, after_commit)
-    }
-
-    /// Commit an arbitrary accepted tree path `path[0..n_acc]` after `verify_tree_tokens`.
-    pub fn commit_verify_path(&mut self, sess: &mut Kv256kSession, p0: usize, path: &[usize]) -> Result<(), String> {
-        let _ = self.commit_path_and_run_fused(sess, p0, path, None, false, |_e, _taps, _toks| {})?;
-        Ok(())
-    }
-
-    /// Commit `n_acc` (`1 <= n_acc <= T`) accepted tokens after `verify_tokens(sess, toks)`.
-    pub fn commit_verify(&mut self, sess: &mut Kv256kSession, p0: usize, n_acc: usize) -> Result<(), String> {
-        self.commit_verify_with_tail(sess, p0, n_acc, |_e, _taps| {})
-    }
-
-    /// Same as `commit_verify`, executing `tail(enc, taps_buf)` inside the SAME Metal command buffer.
-    pub fn commit_verify_with_tail<F: FnOnce(&Enc, &Buf)>(
-        &mut self,
-        sess: &mut Kv256kSession,
-        p0: usize,
-        n_acc: usize,
-        tail: F,
-    ) -> Result<(), String> {
-        let _ = self.commit_and_run_fused(sess, p0, n_acc, None, false, |e, taps, _toks| tail(e, taps))?;
-        Ok(())
+        cb
     }
 
     /// Internal shared 48-layer decode encoder used by BOTH `upload_and_encode_decode_step` (batched argmax)
@@ -7704,6 +8006,79 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a GPU that supports sparse inference"]
+    fn scoped_verifier_releases_spill_pages_and_pins() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let eng = Engine::load(&model, 256);
+        let cfg = Kv256kConfig {
+            max_active_batch: 1, max_ctx: 256, page_toks: 64, kv_bits: 4,
+            top_k_pages: 4, use_centroids: true, use_wht2_sketch: true,
+            use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+            duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 2usize << 30,
+            sum_pool_pages: 16, hot_full_pages: 32, chunk_cap: 256,
+        };
+        let mut pool = Kv256kPool::try_new(&eng, cfg).unwrap();
+        let tokens: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .take(65).map(|token| token.parse().unwrap()).collect();
+        let mut session = Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut session, &tokens[..63], 256).unwrap();
+        let free = pool.lru.free_pids.len();
+        pool.with_verifier(&mut session, |verifier| {
+            assert_eq!(verifier.verify_tokens(&tokens[63..], false).unwrap().0.len(), 2);
+            #[allow(forgetting_references)]
+            std::mem::forget(verifier);
+        });
+        assert_eq!(session.pos, 63);
+        assert_eq!(session.logical_pages.len(), 1);
+        assert_eq!(pool.lru.free_pids.len(), free);
+        assert!(pool.lru.pin_count.iter().all(|&count| count == 0));
+        let mut other = Kv256kSession::new(1);
+        assert!(pool.with_verifier(&mut other, |verifier| verifier.commit(1)).is_err());
+        let free_summaries = pool.free_sum.len();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.with_verifier(&mut session, |verifier| {
+                verifier.verify_tokens(&tokens[63..64], false).unwrap();
+                verifier.commit_and_run_fused(
+                    1, Some((1, Some(&tokens[64..65]))), false,
+                    |_, _, _| panic!("unwind after preparing the next draft"),
+                ).unwrap();
+            });
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(session.pos, 63);
+        assert_eq!(session.logical_pages.len(), 1);
+        assert_eq!(pool.free_sum.len(), free_summaries);
+        assert_eq!(pool.lru.free_pids.len(), free);
+        assert!(pool.lru.pin_count.iter().all(|&count| count == 0));
+        pool.cfg.max_ctx = 64;
+        pool.with_verifier(&mut session, |verifier| {
+            verifier.verify_tokens(&tokens[63..64], false).unwrap();
+            let error = verifier.commit_and_run_fused(
+                1, Some((1, Some(&tokens[64..65]))), false,
+                |_, _, _| panic!("the failed step must not encode the commit"),
+            ).unwrap_err();
+            assert!(error.contains("exceeds max_ctx"), "{error}");
+        });
+        assert_eq!(session.pos, 63);
+        assert_eq!(session.sum_pages, [u32::MAX]);
+        assert_eq!(pool.free_sum.len(), free_summaries);
+        assert_eq!(pool.lru.free_pids.len(), free);
+        assert!(pool.lru.pin_count.iter().all(|&count| count == 0));
+        pool.cfg.max_ctx = 65;
+        let root = crate::spec::TreeSpec::chain(0);
+        pool.with_verified(&mut session, &root, &tokens[63..64], |draft| {
+            assert!(draft.commit_through(1).is_err());
+            assert_eq!(draft.logits().len(), 1);
+            draft.commit_through_and_verify(0, &root, &tokens[64..65])?;
+            assert_eq!(draft.logits().len(), 1);
+            draft.commit_through(0)?;
+            assert!(draft.logits().is_empty());
+            Ok(())
+        }).unwrap();
+        assert_eq!(session.pos, 65);
+    }
 
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
         for (i, &(na, oa, la)) in ranges.iter().enumerate() {

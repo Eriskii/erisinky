@@ -2357,6 +2357,18 @@ fn run_fast_read_probe(o: &Opts) {
 /// Phase 1 Spec-Decode Parity Gate: verifies 100% Top-1 & logit parity across mixed partial accepts
 /// (`n_acc = 3/8, 1/6, 5/5, 7/7`) past `EXT = 1024` (live SWA ring wrap + far Full KV + page boundaries!)
 /// on BOTH Dense (`verify_tokens_dense`) AND Sparse 256K (`Kv256kPool::verify_tokens`).
+#[track_caller]
+fn verify_sparse_chain(
+    pool: &mut kv256k::Kv256kPool<'_>, session: &mut kv256k::Kv256kSession,
+    tokens: &[u32], capture_taps: bool, accepted: usize,
+) -> (Vec<spec::TopKLogits>, f64) {
+    pool.with_verifier(session, |verifier| {
+        let verified = verifier.verify_tokens(tokens, capture_taps).expect("verify sparse chain");
+        verifier.commit(accepted).expect("commit sparse chain");
+        verified
+    })
+}
+
 fn run_check_verify(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx.max(4096));
     let tk = Tokenizer::load(&eng.g);
@@ -2519,16 +2531,19 @@ fn run_check_verify(o: &Opts) {
                 batch.push((sp_ref_toks[sp_off + n_acc] + 211 + j as u32) % (eng.n_vocab as u32));
             }
         }
-        let (top64, ms) = pool.verify_tokens(&mut sp_sess2, &batch, true).expect("verify_tokens");
-        for j in 0..n_acc {
-            let got_id = top64[j].ids[0];
-            let exp_id = sp_ref_toks[sp_off + j + 1];
-            let diff = (top64[j].vals[0] - sp_ref_vals[sp_off + j]).abs();
-            sp_max_diff = sp_max_diff.max(diff);
-            if got_id == exp_id { sp_ok += 1; }
-            else { eprintln!("  [SPARSE MISMATCH] pos={} got={got_id} ({:.3}) exp={exp_id} ({:.3})", p0 + j, top64[j].vals[0], sp_ref_vals[sp_off + j]); }
-        }
-        pool.commit_verify(&mut sp_sess2, p0, n_acc).expect("commit_verify");
+        let ms = pool.with_verifier(&mut sp_sess2, |verifier| {
+            let (top64, ms) = verifier.verify_tokens(&batch, true).expect("verify_tokens");
+            for j in 0..n_acc {
+                let got_id = top64[j].ids[0];
+                let exp_id = sp_ref_toks[sp_off + j + 1];
+                let diff = (top64[j].vals[0] - sp_ref_vals[sp_off + j]).abs();
+                sp_max_diff = sp_max_diff.max(diff);
+                if got_id == exp_id { sp_ok += 1; }
+                else { eprintln!("  [SPARSE MISMATCH] pos={} got={got_id} ({:.3}) exp={exp_id} ({:.3})", p0 + j, top64[j].vals[0], sp_ref_vals[sp_off + j]); }
+            }
+            verifier.commit(n_acc).expect("commit_verify");
+            ms
+        });
         println!("  [SPARSE] batch T={t_len} commit n_acc={n_acc} at pos={p0} -> {}: {ms:.2} ms | max_top1_diff={sp_max_diff:.4}", sp_sess2.pos);
         sp_off += n_acc;
     }
@@ -2543,9 +2558,7 @@ fn run_check_verify(o: &Opts) {
     {
         let mut cur_t = first_tok;
         for _ in 0..16 {
-            let p0 = sp_t1_sess.pos;
-            let (top64, _) = pool.verify_tokens(&mut sp_t1_sess, &[cur_t], false).expect("t1 ver");
-            pool.commit_verify(&mut sp_t1_sess, p0, 1).expect("t1 commit");
+            let (top64, _) = verify_sparse_chain(&mut pool, &mut sp_t1_sess, &[cur_t], false, 1);
             t1_vals.push(top64[0].vals[0]);
             cur_t = top64[0].ids[0];
             t1_toks.push(cur_t);
@@ -2576,21 +2589,24 @@ fn run_check_verify(o: &Opts) {
         for (step_i, &node) in path.iter().enumerate() {
             toks8[node] = t1_toks[tr_off + step_i];
         }
-        let (top64, ms) = pool.verify_tree_tokens(&mut sp_tree_sess, &tree8, &toks8, true).expect("verify_tree");
-        let mut step_diffs = Vec::new();
-        for (step_i, &node) in path.iter().enumerate() {
-            let got_id = top64[node].ids[0];
-            let exp_id = t1_toks[tr_off + step_i + 1];
-            let diff = (top64[node].vals[0] - t1_vals[tr_off + step_i]).abs();
-            step_diffs.push((node, diff));
-            tree_max_diff = tree_max_diff.max(diff);
-            if got_id == exp_id { tree_ok += 1; }
-            else {
-                eprintln!("  [TREE MISMATCH] pos={} node={node} got={got_id} ({:.3}) exp={exp_id} ({:.3})",
-                          p0 + step_i, top64[node].vals[0], t1_vals[tr_off + step_i]);
+        let (ms, step_diffs) = pool.with_verifier(&mut sp_tree_sess, |verifier| {
+            let (top64, ms) = verifier.verify_tree_tokens(&tree8, &toks8, true).expect("verify_tree");
+            let mut step_diffs = Vec::new();
+            for (step_i, &node) in path.iter().enumerate() {
+                let got_id = top64[node].ids[0];
+                let exp_id = t1_toks[tr_off + step_i + 1];
+                let diff = (top64[node].vals[0] - t1_vals[tr_off + step_i]).abs();
+                step_diffs.push((node, diff));
+                tree_max_diff = tree_max_diff.max(diff);
+                if got_id == exp_id { tree_ok += 1; }
+                else {
+                    eprintln!("  [TREE MISMATCH] pos={} node={node} got={got_id} ({:.3}) exp={exp_id} ({:.3})",
+                              p0 + step_i, top64[node].vals[0], t1_vals[tr_off + step_i]);
+                }
             }
-        }
-        pool.commit_verify_path(&mut sp_tree_sess, p0, path).expect("commit_verify_path");
+            verifier.commit_through(*path.last().unwrap()).expect("commit verified branch");
+            (ms, step_diffs)
+        });
         println!("  [TREE  ] width2_t8 path={path:?} at pos={p0} -> {}: {ms:.2} ms | per_node={step_diffs:?}", sp_tree_sess.pos);
         tr_off += path.len();
     }
@@ -2621,37 +2637,45 @@ fn run_check_verify(o: &Opts) {
     let mut pool16 = kv256k::Kv256kPool::try_new(&eng, cfg_fp16).expect("init fp16 pool");
     let mut s16_ch = kv256k::Kv256kSession::new(0);
     pool16.prefill_append_chunked(&mut s16_ch, &ptoks, 256).expect("prefill16 chain");
-    let p_ch = s16_ch.pos;
     let chain3 = [t1_toks[0], t1_toks[1], t1_toks[2]];
-    let (ch_top, _) = pool16.verify_tokens(&mut s16_ch, &chain3, false).expect("ch3");
-    pool16.commit_verify(&mut s16_ch, p_ch, 3).expect("ch3 commit");
-    let (ch_next, _) = pool16.verify_tokens(&mut s16_ch, &[t1_toks[3]], false).expect("ch next");
+    let (ch_top, _) = verify_sparse_chain(&mut pool16, &mut s16_ch, &chain3, false, 3);
+    let (ch_next, _) = pool16.with_verifier(&mut s16_ch, |verifier| {
+        verifier.verify_tokens(&[t1_toks[3]], false).expect("ch next")
+    });
     pool16.reset_session(&mut s16_ch);
 
     let mut s16_tr = kv256k::Kv256kSession::new(1);
     pool16.prefill_append_chunked(&mut s16_tr, &ptoks, 256).expect("prefill16 tree");
-    let p_tr = s16_tr.pos;
     let mut toks8 = [0u32; 8];
     for i in 0..8 { toks8[i] = (t1_toks[0] + 777 + (i as u32) * 53) % (eng.n_vocab as u32); }
     toks8[0] = chain3[0];
     toks8[2] = chain3[1];
     toks8[5] = chain3[2];
-    let (tr_top, _) = pool16.verify_tree_tokens(&mut s16_tr, &tree8, &toks8, false).expect("tr8");
-    pool16.commit_verify_path(&mut s16_tr, p_tr, &[0, 2, 5]).expect("tr8 commit");
-    let (tr_next, _) = pool16.verify_tokens(&mut s16_tr, &[t1_toks[3]], false).expect("tr next");
+    let tr_top = pool16.with_verifier(&mut s16_tr, |verifier| {
+        let (tr_top, _) = verifier.verify_tree_tokens(&tree8, &toks8, false).expect("tr8");
+        verifier.commit_through(5).expect("tr8 commit");
+        tr_top
+    });
+    let (tr_next, _) = pool16.with_verifier(&mut s16_tr, |verifier| {
+        verifier.verify_tokens(&[t1_toks[3]], false).expect("tr next")
+    });
     pool16.reset_session(&mut s16_tr);
 
     let mut s16_tr2 = kv256k::Kv256kSession::new(2);
     pool16.prefill_append_chunked(&mut s16_tr2, &ptoks, 256).expect("prefill16 tree2");
-    let p_tr2 = s16_tr2.pos;
     let mut toks8_alt = [0u32; 8];
     for i in 0..8 { toks8_alt[i] = (t1_toks[0] + 19991 + (i as u32) * 397) % (eng.n_vocab as u32); }
     toks8_alt[0] = chain3[0];
     toks8_alt[2] = chain3[1];
     toks8_alt[5] = chain3[2];
-    let (tr_top2, _) = pool16.verify_tree_tokens(&mut s16_tr2, &tree8, &toks8_alt, false).expect("tr8 alt");
-    pool16.commit_verify_path(&mut s16_tr2, p_tr2, &[0, 2, 5]).expect("tr8 alt commit");
-    let (tr_next2, _) = pool16.verify_tokens(&mut s16_tr2, &[t1_toks[3]], false).expect("tr next2");
+    let tr_top2 = pool16.with_verifier(&mut s16_tr2, |verifier| {
+        let (tr_top2, _) = verifier.verify_tree_tokens(&tree8, &toks8_alt, false).expect("tr8 alt");
+        verifier.commit_through(5).expect("tr8 alt commit");
+        tr_top2
+    });
+    let (tr_next2, _) = pool16.with_verifier(&mut s16_tr2, |verifier| {
+        verifier.verify_tokens(&[t1_toks[3]], false).expect("tr next2")
+    });
     pool16.reset_session(&mut s16_tr2);
 
     let mut sib_diffs = [0.0f32; 3];
@@ -2875,13 +2899,10 @@ fn run_bench_verify(o: &Opts) {
     println!("\n=== BENCH-VERIFY [2] Sparse {}K (KV4·P64·TopK={}): B=1 decode = {sp_b1:.2} ms ({:.1} tok/s) ===", pos_sp / 1024, pool.cfg.top_k_pages, 1000.0 / sp_b1);
     for t in [1usize, 2, 3, 4, 5, 6, 8] {
         let batch = &dummy[..t];
-        let p0 = sess.pos;
-        let _ = pool.verify_tokens(&mut sess, batch, true).expect("warm ver");
-        pool.commit_verify(&mut sess, p0, 0).expect("abort warm");
+        verify_sparse_chain(&mut pool, &mut sess, batch, true, 0);
         let mut ts = Vec::new();
         for _ in 0..5 {
-            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("ver");
-            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            let (_, ms) = verify_sparse_chain(&mut pool, &mut sess, batch, true, 0);
             ts.push(ms);
         }
         let m = med(ts);
@@ -2890,30 +2911,22 @@ fn run_bench_verify(o: &Opts) {
     // Isolated per-class breakdown on Sparse 128K T=3 & T=4 (exact kernel ms profile!)
     for t_chk in [3usize, 4usize] {
         let batch = &dummy[..t_chk];
-        let p0 = sess.pos;
         eng.skip.set(0);
         let base = med((0..5).map(|_| {
-            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp base");
-            pool.commit_verify(&mut sess, p0, 0).expect("abort");
-            ms
+            verify_sparse_chain(&mut pool, &mut sess, batch, true, 0).1
         }).collect());
         eng.skip.set(u32::MAX);
         let empty = med((0..3).map(|_| {
-            let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp empty");
-            pool.commit_verify(&mut sess, p0, 0).expect("abort");
-            ms
+            verify_sparse_chain(&mut pool, &mut sess, batch, true, 0).1
         }).collect());
         println!("  [Sparse 128K T={t_chk} isolated breakdown] total = {base:.2} ms (empty={empty:.2} ms):");
         let mut tot = 0.0;
         for (c, name) in engine::CLS_NAMES.iter().enumerate() {
             eng.skip.set(0);
-            let _ = pool.verify_tokens(&mut sess, batch, true).expect("sp warm");
-            pool.commit_verify(&mut sess, p0, 0).expect("abort");
+            verify_sparse_chain(&mut pool, &mut sess, batch, true, 0);
             eng.skip.set(!(1u32 << c) & !(1u32 << 21));
             let d = (med((0..3).map(|_| {
-                let (_, ms) = pool.verify_tokens(&mut sess, batch, true).expect("sp cls");
-                pool.commit_verify(&mut sess, p0, 0).expect("abort");
-                ms
+                verify_sparse_chain(&mut pool, &mut sess, batch, true, 0).1
             }).collect()) - empty).max(0.0);
             tot += d;
             if d > 0.15 { println!("    {name:>12}: {d:6.2} ms ({:4.1}%)", d / base * 100.0); }
@@ -3084,9 +3097,7 @@ fn run_check_spec(o: &Opts) {
     {
         let mut cur = first_sp;
         for _ in 1..n_sp {
-            let p0 = sp_t1.pos;
-            let (t64, _) = pool.verify_tokens(&mut sp_t1, &[cur], false).expect("sp t1");
-            pool.commit_verify(&mut sp_t1, p0, 1).expect("sp t1 commit");
+            let (t64, _) = verify_sparse_chain(&mut pool, &mut sp_t1, &[cur], false, 1);
             cur = t64[0].ids[0];
             sp_ref_toks.push(cur);
             sp_ref_top2.push((t64[0].vals[0], t64[0].ids[1], t64[0].vals[1]));
@@ -3318,8 +3329,7 @@ fn run_bench_spec(o: &Opts) {
                 ds.ingest_context_kv(&eng, tb, t, 0, t, p0, false);
             }).expect("prefill 128k taps");
             let p_last = sess.pos;
-            let (top64, _) = pool.verify_tokens(&mut sess, &[last_ptok], true).expect("last prompt tok");
-            pool.commit_verify(&mut sess, p_last, 1).expect("commit last prompt tok");
+            let (top64, _) = verify_sparse_chain(pool, &mut sess, &[last_ptok], true, 1);
             if let Some(tb) = pool.verify_taps_buf() {
                 ds.ingest_context_kv(&eng, tb, 8, 0, 1, p_last, true);
             }
@@ -3616,8 +3626,7 @@ fn run_bench_turbo(o: &Opts) {
                 ds.ingest_context_kv(&eng, tb, t, 0, t, p0, false);
             }).expect("prefill taps");
             let p_last = sess.pos;
-            let (top64, _) = pool.verify_tokens(&mut sess, &[last_ptok], true).expect("last tok");
-            pool.commit_verify(&mut sess, p_last, 1).expect("commit last tok");
+            let (top64, _) = verify_sparse_chain(pool, &mut sess, &[last_ptok], true, 1);
             if let Some(tb) = pool.verify_taps_buf() {
                 ds.ingest_context_kv(&eng, tb, 8, 0, 1, p_last, true);
             }
@@ -3671,18 +3680,19 @@ fn run_bench_turbo(o: &Opts) {
         let mut idx = 0usize;
         while idx < total {
             let chunk = (total - idx).min(8);
-            let p0 = sess.pos;
-            let (top64, _) = pool.verify_tokens(&mut sess, &out_toks[idx..idx + chunk], false).expect("ref score");
-            for j in 0..chunk {
-                let target_tok = out_toks[idx + j + 1];
-                let q = spec::filtered_target_dist(&top64[j], 1.0, 0.95, 64, eff_sc);
-                if top64[j].ids[0] == target_tok { top1_hits += 1; }
-                let in_64 = top64[j].ids[..top64[j].k].contains(&target_tok);
-                if in_64 { top64_hits += 1; }
-                let p_t = q.iter().find(|&&(id, _)| id == target_tok).map_or(1e-5f32, |&(_, p)| p.max(1e-5));
-                nll_sum -= (p_t as f64).ln();
-            }
-            pool.commit_verify(&mut sess, p0, chunk).expect("ref commit");
+            pool.with_verifier(&mut sess, |verifier| {
+                let (top64, _) = verifier.verify_tokens(&out_toks[idx..idx + chunk], false).expect("ref score");
+                for j in 0..chunk {
+                    let target_tok = out_toks[idx + j + 1];
+                    let q = spec::filtered_target_dist(&top64[j], 1.0, 0.95, 64, eff_sc);
+                    if top64[j].ids[0] == target_tok { top1_hits += 1; }
+                    let in_64 = top64[j].ids[..top64[j].k].contains(&target_tok);
+                    if in_64 { top64_hits += 1; }
+                    let p_t = q.iter().find(|&&(id, _)| id == target_tok).map_or(1e-5f32, |&(_, p)| p.max(1e-5));
+                    nll_sum -= (p_t as f64).ln();
+                }
+                verifier.commit(chunk).expect("ref commit");
+            });
             idx += chunk;
         }
         pool.reset_session(&mut sess);
@@ -4737,7 +4747,9 @@ fn run_check_loopcd(o: &Opts) {
         let mut s2 = kv256k::Kv256kSession::new(1);
         pool.prefill_append_chunked(&mut s2, &toks[..n_pf - 1], 64).expect("sp pf2");
         eng.set_loopcd(cfg);
-        let (vtk, vms) = pool.verify_tokens(&mut s2, &[toks[n_pf - 1]], false).expect("sp ver");
+        let (vtk, vms) = pool.with_verifier(&mut s2, |verifier| {
+            verifier.verify_tokens(&[toks[n_pf - 1]], false).expect("sp ver")
+        });
         pool.reset_session(&mut s2);
 
         println!(
