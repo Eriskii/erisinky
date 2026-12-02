@@ -51,8 +51,46 @@ inline void deq16_q4k(device const uchar * row, uint k0, thread half * out) {
     o[3] = half4(fma(float4(nib4((v.w >> sh) & 0x0F0F0F0Fu)), df, -mf));
 }
 
+inline void deq16_q3k(device const uchar * row, uint k0, thread half * out) {
+    device const block_q3_K * b = (device const block_q3_K *) (row + (ulong) (k0 / 256u) * 110ul);
+    const uint sb = (k0 % 256u) / 16u;
+    const uint n  = sb >> 3;
+    const uint g  = (sb & 7u) >> 1;
+    const uint hp = sb & 1u;
+    const uint qsh = 2u * g;
+    const uint hsh = 4u * n + g;
+    const float dl = float(b->d) * scale_k3((int) sb, b->scales);
+    device const packed_uchar4 * qp  = (device const packed_uchar4 *) (b->qs + 32u * n + 16u * hp);
+    device const packed_uchar4 * hp4 = (device const packed_uchar4 *) (b->hmask + 16u * hp);
+    thread half4 * o = (thread half4 *) out;
+    for (int i = 0; i < 4; i++) {
+        const uchar4 ql = (uchar4(qp[i]) >> qsh) & uchar4(3);
+        const uchar4 qh = ((uchar4(hp4[i]) >> hsh) & uchar4(1)) ^ uchar4(1);
+        o[i] = half4(float4(int4(ql) - int4(qh << 2)) * dl);
+    }
+}
+
+inline void deq16_q2k(device const uchar * row, uint k0, thread half * out) {
+    device const block_q2_K * b = (device const block_q2_K *) (row + (ulong) (k0 / 256u) * 84ul);
+    const uint sb = (k0 % 256u) / 16u;
+    const uint n  = sb >> 3;
+    const uint g  = (sb & 7u) >> 1;
+    const uint hp = sb & 1u;
+    const uint qsh = 2u * g;
+    const uchar sc = b->scales[sb];
+    const float dl = float(b->d) * float(sc & 0xFu);
+    const float ml = float(b->dmin) * float(sc >> 4);
+    device const packed_uchar4 * qp = (device const packed_uchar4 *) (b->qs + 32u * n + 16u * hp);
+    thread half4 * o = (thread half4 *) out;
+    for (int i = 0; i < 4; i++) {
+        o[i] = half4(fma(float4((uchar4(qp[i]) >> qsh) & uchar4(3)), dl, -ml));
+    }
+}
+
 inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * out) {
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
+    if (wtype == 11) { deq16_q3k(row, k0, out); return; }
+    if (wtype == 10) { deq16_q2k(row, k0, out); return; }
     if (wtype == 2) {           // Q4_0: (nibble - 8) * d; qs is 2-byte aligned (18 B / 32 weights)
         device const uchar * bp = row + (k0 / 32) * 18u;
         const half d = *(device const half *) bp;
@@ -294,7 +332,11 @@ kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[b
     device const float * lg = A + a.logits_off + t * NEXP;
     device const float * bias = (device const float *) (PB + a.bias_off);
     float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    for (int i = 0; i < 4; i++) {
+        const int e = lane * 4 + i;
+        if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+        else { pr[i] = 0.0f; sel[i] = -INFINITY; }
+    }
     float wsum = 0, myw = 0; int myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;

@@ -12,9 +12,13 @@ using namespace metal;
 #define HD     128
 #define NREL   16
 #define EXT    1024
+#ifndef NEXP
 #define NEXP   128
+#endif
 #define TOPK   8
+#ifndef FF
 #define FF     1152
+#endif
 #define QK_CLIP 22.627416610717773f
 #define REL_CLIP 8.0f
 
@@ -57,9 +61,12 @@ typedef half4 kvw_t;
 #endif
 
 struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };
+struct block_q2_K { uchar scales[16]; uchar qs[64]; half d; half dmin; };
+struct block_q3_K { uchar hmask[32]; uchar qs[64]; uchar scales[12]; half d; };
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q5_0 { half d; uchar qh[4]; uchar qs[16]; };
+struct block_q4_0 { half d; uchar qs[16]; };
 
 inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -100,6 +107,80 @@ inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgrou
 inline void scale_min_k4(int j, device const uchar * q, thread float & sc, thread float & m) {
     if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
     else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+inline float scale_k3(int sb, device const uchar * s) {
+    const uint lo4 = (sb < 8) ? (s[sb] & 0xFu) : (s[sb - 8] >> 4);
+    const uint hi2 = (s[8 + (sb & 3)] >> (2 * (sb >> 2))) & 3u;
+    return float(int(lo4 | (hi2 << 4)) - 32);
+}
+
+// Alignment-safe, 4-way block-parallel Q2_K dot product (84 bytes/256 weights -> 4-byte aligned).
+template <int NR>
+inline void dot_q2k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8]; float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) { xv[b] = *(device const float4 *)(xb + b * 32); sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w); }
+        for (int r = 0; r < NR; r++) {
+            device const block_q2_K * bk = (device const block_q2_K *)(w[r] + (ulong)ib * 84ul);
+            const uchar4 q0 = as_type<uchar4>(*(device const uint *)(bk->qs + j0));
+            const uchar4 q1 = as_type<uchar4>(*(device const uint *)(bk->qs + 32 + j0));
+            float acc_d = 0.0f, acc_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uchar sc0 = bk->scales[2 * b + hp];
+                const uchar sc1 = bk->scales[2 * (b + 4) + hp];
+                acc_d += float(sc0 & 0xFu) * dot(float4((q0 >> (2 * b)) & uchar4(3)), xv[b]);
+                acc_m += float(sc0 >> 4)   * sx[b];
+                acc_d += float(sc1 & 0xFu) * dot(float4((q1 >> (2 * b)) & uchar4(3)), xv[b + 4]);
+                acc_m += float(sc1 >> 4)   * sx[b + 4];
+            }
+            sumf[r] += float(bk->d) * acc_d - float(bk->dmin) * acc_m;
+        }
+    }
+}
+
+// Alignment-safe, 4-way block-parallel Q3_K dot product (110 bytes/256 weights -> 2-byte aligned).
+template <int NR>
+inline void dot_q3k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) xv[b] = *(device const float4 *)(xb + b * 32);
+        for (int r = 0; r < NR; r++) {
+            device const block_q3_K * bk = (device const block_q3_K *)(w[r] + (ulong)ib * 110ul);
+            device const ushort * hm16 = (device const ushort *)(bk->hmask + j0);
+            device const ushort * q016 = (device const ushort *)(bk->qs + j0);
+            device const ushort * q116 = (device const ushort *)(bk->qs + 32 + j0);
+            device const ushort * sc16 = (device const ushort *)(bk->scales);
+            const uchar4 hm = as_type<uchar4>(uint(hm16[0]) | (uint(hm16[1]) << 16));
+            const uchar4 q0 = as_type<uchar4>(uint(q016[0]) | (uint(q016[1]) << 16));
+            const uchar4 q1 = as_type<uchar4>(uint(q116[0]) | (uint(q116[1]) << 16));
+            ushort sraw[6];
+            #pragma unroll
+            for (int k = 0; k < 6; k++) sraw[k] = sc16[k];
+            thread const uchar * sc8 = (thread const uchar *)sraw;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const int sb0 = 2 * b + hp;
+                const float dl0 = float(int((sc8[sb0] & 0xFu) | (((sc8[8 + (sb0 & 3)] >> (2 * (sb0 >> 2))) & 3u) << 4)) - 32);
+                const float4 w0 = float4(int4((q0 >> (2 * b)) & uchar4(3)) - int4((((hm >> b) & uchar4(1)) ^ uchar4(1)) << 2));
+                acc += dl0 * dot(w0, xv[b]);
+
+                const int sb1 = 2 * (b + 4) + hp;
+                const float dl1 = float(int((sc8[sb1 - 8] >> 4) | (((sc8[8 + (sb1 & 3)] >> (2 * (sb1 >> 2))) & 3u) << 4)) - 32);
+                const float4 w1 = float4(int4((q1 >> (2 * b)) & uchar4(3)) - int4((((hm >> (b + 4)) & uchar4(1)) ^ uchar4(1)) << 2));
+                acc += dl1 * dot(w1, xv[b + 4]);
+            }
+            sumf[r] += float(bk->d) * acc;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -336,7 +417,11 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
     device const float * lg = A + logits_off;
     device const float * bias = (device const float *) (PB + bias_off);
     float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    for (int i = 0; i < 4; i++) {
+        const int e = lane * 4 + i;
+        if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+        else { pr[i] = 0.0f; sel[i] = -INFINITY; }
+    }
     float wsum = 0, myw = 0; int myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
@@ -389,6 +474,8 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     float sumf[MV_NR] = {0, 0};
     device const float * x = A + S.in_off;
     if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 11) dot_q3k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 10) dot_q2k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     if (S.epi == 2) {
@@ -732,7 +819,7 @@ struct MoeArgs {
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
-    uint convw_off, pad0, pad1, pad2;
+    uint convw_off, gu_type, pad1, pad2;
 };
 
 #define GU_NSG 4
@@ -742,7 +829,11 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     device const float * lg = A + a.logits_off;
     device const float * bias = (device const float *) (PB + a.bias_off);
     float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    for (int i = 0; i < 4; i++) {
+        const int e = lane * 4 + i;
+        if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+        else { pr[i] = 0.0f; sel[i] = -INFINITY; }
+    }
     float wsum = 0, myw = 0; int myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
@@ -760,22 +851,39 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     }
 }
 
-// grid: (FF / GU_NSG, TOPK); each simdgroup computes gate row i and up row i of one expert -> SiTU
-kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                     constant MoeArgs & a [[buffer(5)]],
-                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+// Specialized MoE gate_up kernels (avoids cross-dtype register bloat on Q4_K).
+template <int WTYPE>
+inline void moe_gu_impl(device const uchar * W, device float * A, constant MoeArgs & a, uint2 tgp, ushort sg, ushort lane) {
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
     const uint i = tgp.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (WTYPE == 10)      dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (WTYPE == 11) dot_q3k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else                  dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
         A[a.act_off + k * FF + i] = act;
     }
+}
+
+kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                     constant MoeArgs & a [[buffer(5)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<12>(W, A, a, tgp, sg, lane);
+}
+kernel void k_moe_gu_q3k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                         constant MoeArgs & a [[buffer(5)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<11>(W, A, a, tgp, sg, lane);
+}
+kernel void k_moe_gu_q2k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                         constant MoeArgs & a [[buffer(5)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<10>(W, A, a, tgp, sg, lane);
 }
 
 // down projection for all TOPK experts at once + weighted sum + post-conv + residual. Q8_0 or Q5_0 rows (K = FF).
@@ -810,14 +918,60 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
     }
 }
 
-kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                       device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
-                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+template <int WTYPE>
+inline void moe_down_kquant(device const uchar * W, device const uchar * PB, device float * A, device float * CS,
+                            constant MoeArgs & a, uint tg, ushort sg, ushort lane) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_NR] = {0, 0};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+    for (int k = 0; k < TOPK; k++) {
+        const int e = (int) A[a.sel_off + k];
+        const float wk = A[a.sel_off + TOPK + k];
+        device const uchar * eb = W + base + (ulong) e * a.dn_expert_bytes;
+        device const uchar * wp[DN_NR];
+        for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
+        float sf[DN_NR] = {0, 0};
+        if (WTYPE == 10)      dot_q2k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        else if (WTYPE == 11) dot_q3k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        else                  dot_q4k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        for (int rr = 0; rr < DN_NR; rr++) acc[rr] += wk * sf[rr];
+    }
+    for (int rr = 0; rr < DN_NR; rr++) {
+        const float y = simd_sum(acc[rr]);
+        if (lane == 0) {
+            const uint row = row0 + rr;
+            device float * h = CS + a.cs_off + row * 3;
+            device const float * w = (device const float *) (PB + a.convw_off) + row * 4;
+            const float h0 = h[0], h1 = h[1], h2 = h[2];
+            const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+            h[0] = h1; h[1] = h2; h[2] = y;
+            A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+        }
+    }
+}
+
+kernel void k_moe_down_q3k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                           device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_kquant<11>(W, PB, A, CS, a, tg, sg, lane);
+}
+kernel void k_moe_down_q2k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                           device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_kquant<10>(W, PB, A, CS, a, tg, sg, lane);
+}
+
+kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                       device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.dn_type == 12) { moe_down_kquant<12>(W, PB, A, CS, a, tg, sg, lane); return; }
+    const uint row0 = (tg * DN_NSG + sg) * DN_NR;
+    const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    float acc[DN_NR] = {0, 0};
+    const int nb = FF / 32;
+    const int total = TOPK * nb;
+    for (int f = lane; f < total; f += 32) {
+        const int k = f / nb, b = f % nb;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];

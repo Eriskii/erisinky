@@ -323,7 +323,9 @@ kernel void k_moe_gu_lora(
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (a.gu_type == 10u) dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (a.gu_type == 11u) dot_q3k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         if ((la.flags & 1u) != 0u) {
@@ -370,13 +372,30 @@ kernel void k_moe_down_lora(
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_NR] = {0, 0};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
-        device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
-        float4 xv[8];
-        for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    if (a.dn_type == 10u || a.dn_type == 11u || a.dn_type == 12u) {
+        for (int k = 0; k < TOPK; k++) {
+            const int e = (int) A[a.sel_off + k];
+            const float wk = A[a.sel_off + TOPK + k];
+            device const uchar * eb = W + base + (ulong) e * a.dn_expert_bytes;
+            device const uchar * wp[DN_NR];
+            for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
+            float sf[DN_NR] = {0, 0};
+            if (a.dn_type == 10u) dot_q2k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else if (a.dn_type == 11u) dot_q3k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else dot_q4k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            for (int rr = 0; rr < DN_NR; rr++) acc[rr] += wk * sf[rr];
+        }
+    } else {
+        const int nb = FF / 32;
+        const int total = TOPK * nb;
+        for (int f = lane; f < total; f += 32) {
+            const int k = f / nb, b = f % nb;
+            device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = x4[i];
+            const int e = (int) A[a.sel_off + k];
+            down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         float y = simd_sum(acc[rr]);
@@ -565,7 +584,7 @@ kernel void k_plora_moe_a2_pf(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float xs[1152];
+    threadgroup float xs[FF];
     const uint t = tgp.x, k = tgp.y;
     if (t >= a.T || k >= TOPK) return;
     const uint e = (uint) A[a.sel_off + (ulong) t * 16u + k];

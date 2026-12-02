@@ -148,7 +148,37 @@ kernel void k_moe_dir_gu(device const uchar * W [[buffer(0)]], device float * A 
     const int nb = a.K / 256;
     float sumf[2][NT];
     for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
-    for (int ib = ix; ib < nb; ib += 4) {
+    if (a.wtype == 10 || a.wtype == 11) {
+        const int nb32 = a.K / 32;
+        for (int ib = lane; ib < nb32; ib += 32) {
+            half gh0[16], gh1[16], uh0[16], uh1[16];
+            if (a.wtype == 10) {
+                deq16_q2k(wp[0], (uint) (ib * 32), gh0); deq16_q2k(wp[0], (uint) (ib * 32 + 16), gh1);
+                deq16_q2k(wp[1], (uint) (ib * 32), uh0); deq16_q2k(wp[1], (uint) (ib * 32 + 16), uh1);
+            } else {
+                deq16_q3k(wp[0], (uint) (ib * 32), gh0); deq16_q3k(wp[0], (uint) (ib * 32 + 16), gh1);
+                deq16_q3k(wp[1], (uint) (ib * 32), uh0); deq16_q3k(wp[1], (uint) (ib * 32 + 16), uh1);
+            }
+            const thread half4 * g0 = (const thread half4 *) gh0, * g1 = (const thread half4 *) gh1;
+            const thread half4 * u0 = (const thread half4 *) uh0, * u1 = (const thread half4 *) uh1;
+            float4 wg[8], wu[8];
+            for (int i = 0; i < 4; i++) {
+                wg[i] = float4(g0[i]); wg[4 + i] = float4(g1[i]);
+                wu[i] = float4(u0[i]); wu[4 + i] = float4(u1[i]);
+            }
+            for (int t = 0; t < NT; t++) {
+                device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + (ulong) ib * 32ul);
+                float sg_v = 0.0f, su_v = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    const float4 xv = float4(xp[i]);
+                    sg_v += dot(xv, wg[i]);
+                    su_v += dot(xv, wu[i]);
+                }
+                sumf[0][t] += sg_v;
+                sumf[1][t] += su_v;
+            }
+        }
+    } else for (int ib = ix; ib < nb; ib += 4) {
         float yl[NT][16], yh[NT][16];
         float4 sumy[NT];
         const uint xoff = ib * 256 + 64 * iq + 8 * ir;
@@ -228,7 +258,20 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 2) {
+            if (a.wtype == 10 || a.wtype == 11 || a.wtype == 12) {
+                half wh0[16], wh1[16];
+                if (a.wtype == 10) { deq16_q2k(rowp, (uint) (ib * 32), wh0); deq16_q2k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else if (a.wtype == 11) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+                const thread half4 * w0 = (const thread half4 *) wh0, * w1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(w0[i]); wv[4 + i] = float4(w1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0.0f;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 2) {
                 device const uchar * bp = rowp + (ulong) ib * 18ul;
                 const float d = float(*(device const half *) bp);
                 const ushort4 qa = ushort4(((device const packed_ushort4 *) (bp + 2))[0]);

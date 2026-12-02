@@ -200,10 +200,56 @@ kernel void k_moe_dir_gu_dyn(device const uchar * W [[buffer(0)]], device float 
     if (row >= FF || cnt == 0u) return;
 
     const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
-    device const block_q4_K * wg = (device const block_q4_K *) (W + ebase + (ulong) row * a.row_bytes);
-    device const block_q4_K * wu = (device const block_q4_K *) (W + ebase + (ulong) (FF + row) * a.row_bytes);
+    device const uchar * rg = W + ebase + (ulong) row * a.row_bytes;
+    device const uchar * ru = W + ebase + (ulong) (FF + row) * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * act = (device half *) (A + a.out_off);
+
+    if (a.wtype == 10u || a.wtype == 11u) {
+        const int nb32 = (int) (a.K / 32u);
+        float sumg[MAX_NT], sumu[MAX_NT];
+        for (uint t = 0u; t < (uint) MAX_NT; t++) { sumg[t] = 0.0f; sumu[t] = 0.0f; }
+        for (int ib = lane; ib < nb32; ib += 32) {
+            half gh0[16], gh1[16], uh0[16], uh1[16];
+            if (a.wtype == 10u) {
+                deq16_q2k(rg, (uint) (ib * 32), gh0); deq16_q2k(rg, (uint) (ib * 32 + 16), gh1);
+                deq16_q2k(ru, (uint) (ib * 32), uh0); deq16_q2k(ru, (uint) (ib * 32 + 16), uh1);
+            } else {
+                deq16_q3k(rg, (uint) (ib * 32), gh0); deq16_q3k(rg, (uint) (ib * 32 + 16), gh1);
+                deq16_q3k(ru, (uint) (ib * 32), uh0); deq16_q3k(ru, (uint) (ib * 32 + 16), uh1);
+            }
+            const thread half4 * g0 = (const thread half4 *) gh0, * g1 = (const thread half4 *) gh1;
+            const thread half4 * u0 = (const thread half4 *) uh0, * u1 = (const thread half4 *) uh1;
+            float4 wg_v[8], wu_v[8];
+            for (int i = 0; i < 4; i++) {
+                wg_v[i] = float4(g0[i]); wg_v[4 + i] = float4(g1[i]);
+                wu_v[i] = float4(u0[i]); wu_v[4 + i] = float4(u1[i]);
+            }
+            for (uint t = 0u; t < cnt; t++) {
+                device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + (ulong) ib * 32ul);
+                float sg_v = 0.0f, su_v = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    const float4 xv = float4(xp[i]);
+                    sg_v += dot(xv, wg_v[i]);
+                    su_v += dot(xv, wu_v[i]);
+                }
+                sumg[t] += sg_v;
+                sumu[t] += su_v;
+            }
+        }
+        for (uint t = 0u; t < cnt; t++) {
+            const float gt = simd_sum(sumg[t]), up = simd_sum(sumu[t]);
+            if (lane == 0) {
+                const float su = a.lbeta > 0.0f ? a.lbeta * tanh(up / a.lbeta) : up;
+                const float o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                act[(ulong) (as0 + t) * FF + row] = half(o);
+            }
+        }
+        return;
+    }
+
+    device const block_q4_K * wg = (device const block_q4_K *) rg;
+    device const block_q4_K * wu = (device const block_q4_K *) ru;
 
     const int j = lane / 8, l0 = 4 * (lane % 8);
     const int nb = (int) (a.K / 256u);
@@ -342,6 +388,31 @@ kernel void k_moe_dir_dn_dyn(device const uchar * W [[buffer(0)]], device float 
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);
     const int nb = (int) (a.K / 32u);
+
+    if (a.wtype == 10u || a.wtype == 11u || a.wtype == 12u) {
+        float sumf[MAX_NT];
+        for (uint t = 0u; t < (uint) MAX_NT; t++) sumf[t] = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            half wh0[16], wh1[16];
+            if (a.wtype == 10u) { deq16_q2k(rowp, (uint) (ib * 32), wh0); deq16_q2k(rowp, (uint) (ib * 32 + 16), wh1); }
+            else if (a.wtype == 11u) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+            else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+            const thread half4 * w0 = (const thread half4 *) wh0, * w1 = (const thread half4 *) wh1;
+            float4 wv[8];
+            for (int i = 0; i < 4; i++) { wv[i] = float4(w0[i]); wv[4 + i] = float4(w1[i]); }
+            for (uint t = 0u; t < cnt; t++) {
+                device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + (ulong) ib * 32ul);
+                float s = 0.0f;
+                for (int i = 0; i < 8; i++) s += dot(float4(xp[i]), wv[i]);
+                sumf[t] += s;
+            }
+        }
+        for (uint t = 0u; t < cnt; t++) {
+            const float y = simd_sum(sumf[t]);
+            if (lane == 0) yd[(ulong) (as0 + t) * a.ldo + row] = half(y);
+        }
+        return;
+    }
 
     if (cnt == 1u) {
         float s0 = 0.0f;
@@ -758,13 +829,30 @@ kernel void k_moe_down_hcs(device const uchar * W [[buffer(0)]], device const uc
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_NR] = {0.0f, 0.0f};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
-        device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
-        float4 xv[8];
-        for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    if (a.dn_type == 10u || a.dn_type == 11u || a.dn_type == 12u) {
+        for (int k = 0; k < TOPK; k++) {
+            const int e = (int) A[a.sel_off + k];
+            const float wk = A[a.sel_off + TOPK + k];
+            device const uchar * eb = W + base + (ulong) e * a.dn_expert_bytes;
+            device const uchar * wp[DN_NR];
+            for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
+            float sf[DN_NR] = {0.0f, 0.0f};
+            if (a.dn_type == 10u) dot_q2k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else if (a.dn_type == 11u) dot_q3k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else dot_q4k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            for (int rr = 0; rr < DN_NR; rr++) acc[rr] += wk * sf[rr];
+        }
+    } else {
+        const int nb = FF / 32;
+        const int total = TOPK * nb;
+        for (int f = lane; f < total; f += 32) {
+            const int k = f / nb, b = f % nb;
+            device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = x4[i];
+            const int e = (int) A[a.sel_off + k];
+            down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
     }
     const float y0 = simd_sum(acc[0]);
     const float y1 = simd_sum(acc[1]);

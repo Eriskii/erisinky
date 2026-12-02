@@ -804,7 +804,20 @@ kernel void kb_dir_dn(device const uchar * W [[buffer(0)]], device float * A [[b
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 8) {
+            if (a.wtype == 10 || a.wtype == 11 || a.wtype == 12) {
+                half wh0[16], wh1[16];
+                if (a.wtype == 10) { deq16_q2k(rowp, (uint) (ib * 32), wh0); deq16_q2k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else if (a.wtype == 11) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+                const thread half4 * w0 = (const thread half4 *) wh0, * w1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(w0[i]); wv[4 + i] = float4(w1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 8) {
                 device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
                 const float d = float(bq->d);
                 device const packed_char4 * q = (device const packed_char4 *) bq->qs;

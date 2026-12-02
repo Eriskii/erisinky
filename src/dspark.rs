@@ -477,6 +477,12 @@ impl DSpark {
 
     /// Extended loader allowing `fold_q8 = true` (keeps folded Markov projection at Q8_32 while backbone uses Q4_32).
     pub fn load_with_opts(eng: &Engine, path: &str, max_ctx: usize, use_q8: bool, fold_q8: bool) -> Result<Self, String> {
+        if !eng.geom.is_stock_topology() {
+            return Err(format!(
+                "DSpark requires 24-layer 3-pass topology (taps at visits 5, 23, 41, 48), got {}L/{}p",
+                eng.geom.n_phys, eng.geom.n_pass
+            ));
+        }
         let t0 = Instant::now();
         let psos = eng.gpu.compile_lib(include_str!("dspark.metal"), DSPARK_KERNELS);
         let use_q4 = use_q8;

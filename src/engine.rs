@@ -23,6 +23,60 @@ pub const N_PASS: usize = 3;
 pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
+
+/// Per-Engine model geometry loaded from GGUF metadata (no process-wide mutable state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelGeom {
+    pub nexp: usize,
+    pub ff: usize,
+    pub n_phys: usize,
+    pub n_pass: usize,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub block_size: usize,
+    pub n_slot: usize,
+    pub n_full: usize,
+    pub n_swa: usize,
+    pub is_varloop: bool,
+}
+
+impl ModelGeom {
+    pub const fn stock() -> Self {
+        Self {
+            nexp: NEXP, ff: FF, n_phys: N_PHYS, n_pass: N_PASS,
+            loop_start: LOOP_START, loop_end: LOOP_END, block_size: BLOCK,
+            n_slot: N_SLOT, n_full: 8, n_swa: N_SLOT - 8, is_varloop: false,
+        }
+    }
+    #[inline]
+    pub fn slot_of(&self, pass: usize, ip: usize) -> usize {
+        if pass == 0 || !(self.loop_start..self.loop_end).contains(&ip) {
+            ip
+        } else {
+            self.n_phys + (pass - 1) * (self.loop_end - self.loop_start) + (ip - self.loop_start)
+        }
+    }
+    #[inline]
+    pub fn phys_of_slot(&self, slot: usize) -> usize {
+        if slot < self.n_phys {
+            slot
+        } else {
+            self.loop_start + (slot - self.n_phys) % (self.loop_end - self.loop_start)
+        }
+    }
+    /// True when the engine matches the 24-layer, 3-pass, 48-slot / 8-full-attention topology
+    /// required by fixed-layout pools (Kv256kPool, BatchEngine, MsEngine, OffloadEngine, DSpark).
+    #[inline]
+    pub fn is_stock_topology(&self) -> bool {
+        self.n_phys == N_PHYS
+            && self.n_pass == N_PASS
+            && self.loop_start == LOOP_START
+            && self.loop_end == LOOP_END
+            && self.block_size == BLOCK
+            && self.n_slot == N_SLOT
+            && self.n_full == 8
+    }
+}
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
@@ -81,7 +135,9 @@ pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crat
 
 pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
+    "k_moe_gu", "k_moe_gu_q3k", "k_moe_gu_q2k",
+    "k_moe_down", "k_moe_down_q3k", "k_moe_down_q2k",
+    "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
@@ -119,7 +175,10 @@ pub const KERNELS: &[&str] = &[
     "k_postconv_stash_verify_f32", "k_moe_comb_post_verify_f32",
     "k_postconv_stash_verify_hcs", "k_moe_comb_post_verify_hcs",
     "k_ctrl_gf_verify", "k_ver_topk_part", "k_ver_topk_final",
-    "k_gemm_tc16_bk64_4l", "k_gemm_u_4l", "k_moe_u_gu_p", "k_moe_u_dn_p", "k_router_topk_route_verify",
+    "k_gemm_tc16_bk64_4l", "k_gemm_u_4l",
+    "k_moe_u_gu_p", "k_moe_u_gu_p_q2k", "k_moe_u_gu_p_q3k",
+    "k_moe_u_dn_p", "k_moe_u_dn_p_q2k", "k_moe_u_dn_p_q3k", "k_moe_u_dn_p_q4k",
+    "k_router_topk_route_verify",
     "k_score_chunk_pages_wht2_s1", "k_score_chunk_pages_wht2_s2",
     "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_6", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
     "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_6", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
@@ -361,7 +420,7 @@ pub struct BArena {
 impl BArena {
     /// offsets for a batch of up to `t` tokens. `lean`: the fp16 path, which never touches the f32 intermediates of the
     /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
-    fn new(start: u32, t: usize, lean: bool, kvb: usize) -> BArena {
+    fn new(start: u32, t: usize, lean: bool, kvb: usize, geom: ModelGeom) -> BArena {
         let mut o = start;
         let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
         let fb = |n: usize| if lean { 0 } else { n };      // only the fallback paths use it
@@ -379,18 +438,18 @@ impl BArena {
         for i in 0..3 { b.xh[i] = take(t * E / 2); }
         b.agh = take(t * NH * HD / 2);
         b.xgh = take(t * TOPK * E / 2);
-        b.acth = take(t * TOPK * FF / 2);
+        b.acth = take(t * TOPK * geom.ff / 2);
         for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
         for i in 0..4 { b.ctrlg[i] = take(t * 64); }
         b.wo_y = take(t * E); b.ffn_y = take(t * E);
-        b.rlog = take(t * NEXP); b.sel = take(t * 16);
-        b.tl = [take((t * TOPK / 128 + NEXP + 1) * 4), take((NEXP + 1) * 4)];
-        b.tl2 = take((NEXP + 1) * 4);
+        b.rlog = take(t * geom.nexp); b.sel = take(t * 16);
+        b.tl = [take((t * TOPK / 128 + geom.nexp + 1) * 4), take((geom.nexp + 1) * 4)];
+        b.tl2 = take((geom.nexp + 1) * 4);
         b.ind = take(64); b.aw = take(t * TOPK); b.fh = take(t * E / 2);
         // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
         b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
-        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
-        b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
+        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + geom.nexp + 1) * 4)); b.ntiles = take(64);
+        b.act = take(fb(t * TOPK * geom.ff)); b.yd = take(hf(t * TOPK * E));
         b.plora_tmp = take(t * 256);
         b.ver_part = take(8 * NH * 32 * (HD + 2));
         b.ver_lm_slice = take(8 * 65536);
@@ -492,7 +551,7 @@ const N_VEC: usize = 16;
 pub(crate) const B_NVEC: usize = 10;
 
 impl Arena {
-    fn new(max_split: usize, vocab_pad: usize) -> Arena {
+    fn new(max_split: usize, vocab_pad: usize, geom: ModelGeom) -> Arena {
         let mut o = (N_VEC * E) as u32;
         let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
         let q = take(NH * HD); let gate = take(NH * HD); let k = take(NKV * HD); let v = take(NKV * HD);
@@ -505,7 +564,7 @@ impl Arena {
         let ssp = [take(128), take(128), take(128), take(128)];
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
         let fin = take(E); let finc = take(E); let fout = take(E);
-        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let rlog = take(geom.nexp); let sel = take(2 * TOPK); let sel_log = take(geom.n_slot.max(64) * 16); let act = take(TOPK * geom.ff);
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
@@ -655,6 +714,7 @@ pub struct Engine {
     /// then run FULL Pass 1 (`slot_of(1)`) + Pass 2 (`slot_of(2)`) + Coda (36 visits, 100% `.ikv` & DSpark tap compatible!).
     pub skip_pass0: std::cell::Cell<bool>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    pub geom: ModelGeom,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -676,29 +736,54 @@ pub fn stage_of_slot(slot: usize) -> usize {
 }
 
 impl Engine {
-    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
+    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with_loops(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed), None) }
+    /// Load with default `KV8` flag and an optional `--loops N` override.
+    pub fn load_loops(path: &str, max_ctx: usize, loops_override: Option<usize>) -> Engine {
+        Engine::load_with_loops(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed), loops_override)
+    }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
-    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine { Engine::load_with_loops(path, max_ctx, kv8, None) }
+    /// Load with an optional explicit `--loops N` override (validated against `loop.varying` unless `INK_ALLOW_NON_VARLOOP=1`).
+    pub fn load_with_loops(path: &str, max_ctx: usize, kv8: bool, loops_override: Option<usize>) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
         assert_eq!(g.u(&a("embedding_length")) as usize, E);
-        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
-        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
+        let n_phys = g.u(&a("block_count")) as usize;
+        let nexp = g.u(&a("expert_count")) as usize;
         assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
-        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
-        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
-        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
-        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
+        let loop_start = g.u(&a("loop.start")) as usize;
+        let loop_end = g.u(&a("loop.end")) as usize;
+        let gguf_pass = g.u(&a("loop.count")) as usize;
+        let is_varloop = g.b_opt(&a("loop.varying")).unwrap_or(false);
+        let n_pass = if let Some(ov) = loops_override {
+            assert!((1..=8).contains(&ov), "--loops {ov} out of supported range 1..=8");
+            if !is_varloop && ov != gguf_pass && std::env::var("INK_ALLOW_NON_VARLOOP").is_err() {
+                panic!("--loops {ov} requested on a non-varloop checkpoint (loop.varying=false, loop.count={gguf_pass}); set INK_ALLOW_NON_VARLOOP=1 to force");
+            }
+            ov
+        } else {
+            gguf_pass
+        };
+        let block_size = g.u(&a("attn_res.block_size")) as usize;
+        assert!(n_phys >= 4 && n_phys <= 32, "unsupported block_count {n_phys}");
+        assert!(nexp >= TOPK && nexp <= 128 && nexp % 4 == 0, "unsupported expert_count {nexp} (must be 8..=128 and divisible by 4)");
+        assert!(loop_start < loop_end && loop_end <= n_phys, "invalid loop bounds {loop_start}..{loop_end} for {n_phys} layers");
+        assert!(block_size > 0 && n_phys % block_size == 0, "block_count {n_phys} not divisible by attn_res.block_size {block_size}");
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+        assert_eq!(swa_pat.len(), n_phys, "sliding_window_pattern len {} != block_count {n_phys}", swa_pat.len());
+
+        let gu0 = g.tensor("blk.0.ffn_gate_up_exps.weight");
+        let ff = gu0.ne[1] as usize / 2;
+        assert!(ff >= 256 && ff % 32 == 0, "unsupported expert FFN width {ff}");
 
         let mut pb = Pb { data: Vec::new() };
-        let mut layers = Vec::new();
-        for i in 0..N_PHYS {
+        let mut layers = Vec::with_capacity(n_phys);
+        for i in 0..n_phys {
             let n = |s: &str| format!("blk.{i}.{s}");
             let swa = swa_pat[i];
             let opt_f32 = |pb: &mut Pb, s: &str| -> i32 { if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 } };
@@ -735,14 +820,17 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
+            assert!(matches!(layer.gu.ty, T_Q2_K | T_Q3_K | T_Q4_K), "gate_up type {}", type_name(layer.gu.ty));
+            assert!(matches!(layer.dn.ty, T_Q2_K | T_Q3_K | T_Q4_K | T_Q5_0 | T_Q8_0), "down type {}", type_name(layer.dn.ty));
+            if matches!(layer.dn.ty, T_Q2_K | T_Q3_K | T_Q4_K) {
+                assert!(ff % 256 == 0, "K-quant down projection ({}) requires FF ({ff}) divisible by 256", type_name(layer.dn.ty));
+            }
             for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
             assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
             layers.push(layer);
         }
         let mut loops = Vec::new();
-        for i in LOOP_START..LOOP_END {
+        for i in loop_start..loop_end {
             let n = |s: &str| format!("blk.{i}.{s}");
             let names = ["q", "k", "v", "ffn"];
             let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
@@ -763,7 +851,22 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let n_slot = n_phys + (n_pass - 1) * (loop_end - loop_start);
+        let mut slot_kind = Vec::with_capacity(n_slot);
+        let (mut n_swa, mut n_full) = (0usize, 0usize);
+        for s in 0..n_slot {
+            let phys = if s < n_phys { s } else { loop_start + (s - n_phys) % (loop_end - loop_start) };
+            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
+        }
+        let geom = ModelGeom { nexp, ff, n_phys, n_pass, loop_start, loop_end, block_size, n_slot, n_full, n_swa, is_varloop };
+
+        let src = format!(
+            "#define NEXP {nexp}\n#define FF {ff}\n{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            if kv8 { "#define KV8 1\n" } else { "" },
+            include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"),
+            include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"),
+            include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal")
+        );
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -771,29 +874,22 @@ impl Engine {
         let pbuf = gpu.buffer_with(&pb.data);
 
         let max_split = MAX_SPLIT;
-        let ar = Arena::new(max_split, n_vocab_pad);
+        let ar = Arena::new(max_split, n_vocab_pad, geom);
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
-        // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
-        // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
-        let mut slot_kind = Vec::new();
-        let (mut n_swa, mut n_full) = (0usize, 0usize);
-        for s in 0..N_SLOT {
-            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
-            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
-        }
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
         let cap0 = KV_CAP0.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
-        let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs = gpu.buffer(n_slot * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
-            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params, {}L/{}p/{}E/FF={}, exps={}/{}, acc_w={}) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64,
+            n_phys, n_pass, nexp, ff, type_name(layers[0].gu.ty), type_name(layers[0].dn.ty), gpu.accumulator_width, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
@@ -821,12 +917,13 @@ impl Engine {
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
-            skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
+            skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
+            geom,
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -889,9 +986,22 @@ impl Engine {
             rank: u32, pad0: u32, pad1: u32, pad2: u32,
         }
         let t0 = std::time::Instant::now();
-        let blocks_per_layer = NEXP * E * (FF / 32);
+        let n_phys = self.geom.n_phys;
+        let nexp = self.geom.nexp;
+        let ff = self.geom.ff;
+        let mut eligible_mask = 0u32;
+        for (ip, l) in self.layers.iter().enumerate() {
+            if matches!(l.dn.ty, T_Q8_0 | T_Q5_0) {
+                eligible_mask |= 1u32 << ip;
+            }
+        }
+        if eligible_mask == 0 {
+            *self.dn_q4.borrow_mut() = None;
+            return;
+        }
+        let blocks_per_layer = nexp * E * (ff / 32);
         let layer_bytes = (blocks_per_layer * 18) as u64;
-        let total_bytes = (N_PHYS as u64 * layer_bytes) as usize;
+        let total_bytes = (n_phys as u64 * layer_bytes) as usize;
 
         let mut base_flags = 0u32;
         if mse { base_flags |= 1u32; }
@@ -900,7 +1010,7 @@ impl Engine {
         // in the QuaRot `wht32` basis, Walsh-Hadamard already equalizes energy across all 32 bins.
         let imat_buf = if !wht32 {
             if let Some(im) = imatrix {
-                assert_eq!(im.len(), N_PHYS * FF, "imatrix must have N_PHYS * FF elements");
+                assert_eq!(im.len(), n_phys * ff, "imatrix must have n_phys * ff elements");
                 base_flags |= 4u32;
                 Some(self.gpu.buffer_with(bytemuck_f32_slice(im)))
             } else {
@@ -910,7 +1020,7 @@ impl Engine {
             None
         };
         let gain_buf = if let Some(rg) = row_gain {
-            assert_eq!(rg.len(), N_PHYS * E, "row_gain must have N_PHYS * E elements");
+            assert_eq!(rg.len(), n_phys * E, "row_gain must have n_phys * E elements");
             base_flags |= 8u32;
             Some(self.gpu.buffer_with(bytemuck_f32_slice(rg)))
         } else {
@@ -918,7 +1028,7 @@ impl Engine {
         };
         let (v_safe_buf, ae_z_buf) = if let Some(ae) = alphaedit {
             let vb = self.gpu.buffer_with(bytemuck_f32_slice(&ae.v_safe));
-            let zb = self.gpu.buffer(NEXP * (ae.rank as usize).max(1) * FF * 4);
+            let zb = self.gpu.buffer(nexp * (ae.rank as usize).max(1) * ff * 4);
             (Some(vb), Some(zb))
         } else {
             (None, None)
@@ -926,20 +1036,25 @@ impl Engine {
 
         let mut slot = self.dn_q4.borrow_mut();
         let (dst_buf, offs) = if let Some(ref mut st) = *slot {
+            st.active = true;
+            st.mse = mse;
+            st.wht32 = wht32;
+            st.layer_mask = eligible_mask;
             (&st.buf, st.offs.clone())
         } else {
             let dst = self.gpu.buffer(total_bytes);
-            let mut offs = Vec::with_capacity(N_PHYS);
-            for ip in 0..N_PHYS {
+            let mut offs = Vec::with_capacity(n_phys);
+            for ip in 0..n_phys {
                 offs.push((ip as u64) * layer_bytes);
             }
-            *slot = Some(DnQ4State { buf: dst, offs: offs.clone(), active: true, mse, wht32, layer_mask: (1u32 << N_PHYS) - 1 });
+            *slot = Some(DnQ4State { buf: dst, offs: offs.clone(), active: true, mse, wht32, layer_mask: eligible_mask });
             (&slot.as_ref().unwrap().buf, offs)
         };
 
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
         for (ip, l) in self.layers.iter().enumerate() {
+            if (eligible_mask & (1u32 << ip)) == 0 { continue; }
             let mut lflags = base_flags;
             let mut v_off = 0u32;
             let mut ae_rank = 0u32;
@@ -964,7 +1079,7 @@ impl Engine {
                     e.buf(v_safe_buf.as_ref().unwrap(), 0, 1);
                     e.buf(ae_z_buf.as_ref().unwrap(), 0, 2);
                     e.bytes(&za, 5);
-                    e.dispatch((FF / 32, NEXP, 1), 32);
+                    e.dispatch((ff / 32, nexp, 1), 32);
                     e.barrier();
                 }
             }
@@ -977,7 +1092,7 @@ impl Engine {
                 n_blocks: blocks_per_layer as u32,
                 src_type: l.dn.ty,
                 flags: lflags,
-                imat_off: (ip * FF) as u32,
+                imat_off: (ip * ff) as u32,
                 gain_off: (ip * E) as u32,
                 v_off,
                 ae_rank,
@@ -1151,15 +1266,16 @@ impl Engine {
             unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, n_f32 * 4); }
             b
         };
+        let (n_phys, ff, nexp) = (self.geom.n_phys, self.geom.ff, self.geom.nexp);
         *self.ws_harvest.borrow_mut() = Some(crate::ws_edit::WsHarvestGpu {
             prelude: mk(8 * E),
             b0: [mk(8 * E), mk(8 * E), mk(8 * E)],
             b1: [mk(8 * E), mk(8 * E), mk(8 * E)],
             fout: mk(8 * E),
-            layer_h: mk(if capture_layers { N_PHYS * 8 * E } else { 8 * E }),
-            act_sq: mk(N_PHYS * FF),
-            yd_sq: mk(N_PHYS * E),
-            exp_mass: mk(N_PHYS * NEXP),
+            layer_h: mk(if capture_layers { n_phys * 8 * E } else { 8 * E }),
+            act_sq: mk(n_phys * ff),
+            yd_sq: mk(n_phys * E),
+            exp_mass: mk(n_phys * nexp),
             capture_layers,
         });
     }
@@ -1396,7 +1512,7 @@ impl Engine {
         }
     }
     pub fn moe_down_q4_mask(&self) -> u32 {
-        self.dn_q4.borrow().as_ref().map_or((1u32 << N_PHYS) - 1, |v| v.layer_mask)
+        self.dn_q4.borrow().as_ref().map_or((1u32 << self.geom.n_phys) - 1, |v| v.layer_mask)
     }
 
     pub fn moe_down_q4_active(&self) -> bool {
@@ -1428,7 +1544,7 @@ impl Engine {
     #[inline]
     pub fn effective_decode_softcap(&self) -> f32 {
         let cfg = self.loopcd.get();
-        let n_pass = self.n_pass_override.get().clamp(1, N_PASS);
+        let n_pass = self.n_pass_override.get().clamp(1, self.geom.n_pass);
         if cfg.is_logits() && cfg.active_ref_pass(n_pass).is_some() {
             0.0
         } else {
@@ -1441,7 +1557,7 @@ impl Engine {
         if self.loopcd_buf.borrow().is_some() {
             return;
         }
-        let n_coda = N_PHYS - LOOP_END; // 6
+        let n_coda = self.geom.n_phys - self.geom.loop_end; // 6 on stock 24L
         let vocab_stride = (self.output.rows as usize).max(self.n_vocab).div_ceil(64) * 64;
         *self.loopcd_buf.borrow_mut() = Some(LoopCdBuf {
             coda_cs_f32: self.gpu.buffer(n_coda * NCH * 3 * 4),
@@ -1611,8 +1727,8 @@ impl Engine {
             *buf.borrow_mut() = nb;
             capc.set(cap);
         };
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
+        let n_swa = self.geom.n_swa;
+        let n_full = self.geom.n_full;
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
@@ -1621,7 +1737,7 @@ impl Engine {
     pub fn ensure_batch(&self, t: usize) {
         let t = t.div_ceil(64) * 64;
         if t <= self.ba.get().cap { return; }
-        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kvb);
+        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kvb, self.geom);
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
@@ -1646,10 +1762,10 @@ impl Engine {
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_swa = self.geom.n_swa;
         let cap0 = KV_CAP0.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
-        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer(self.geom.n_full * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
     }
@@ -1670,21 +1786,18 @@ impl Engine {
     // ======================================================================== disk tier of the K/V cache (--kv-disk)
     pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
     fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, self.geom.n_swa) } else { (&self.kv_full, &self.full_cap, self.geom.n_full) }
     }
     /// what the cache would hold in memory for `n` positions without the tier, bytes
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+        (self.geom.n_swa * n.min(EXT) + self.geom.n_full * n) * REC
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
         let Some(t) = &self.tier else { return 0 };
         if !t.on.get() { return 0; }
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
-        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * REC
+        (self.geom.n_swa * cold(0, n.saturating_sub(EXT)) + self.geom.n_full * cold(1, 0)) * REC
     }
     /// (bytes read from the K/V file, time spent reading) since the engine was loaded
     pub fn tier_io(&self) -> (u64, std::time::Duration) { self.tier.as_ref().map_or((0, Default::default()), |t| (t.read_bytes.get(), t.read_time.get())) }
@@ -1912,9 +2025,9 @@ impl Engine {
         let half_recs = t.stg.borrow().length() / 2 / REC;
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
-        let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
-        order.extend(LOOP_END..N_PHYS);
+        let mut order: Vec<usize> = (0..self.geom.loop_start).collect();
+        for pass in 0..self.geom.n_pass { for ip in self.geom.loop_start..self.geom.loop_end { order.push(self.geom.slot_of(pass, ip)); } }
+        order.extend(self.geom.loop_end..self.geom.n_phys);
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
             let kind = if swa { 0 } else { 1 };
@@ -2098,7 +2211,7 @@ impl Engine {
     pub fn kv_screen(&self, n: usize, nq: usize, margins: &[f32]) -> Vec<(f32, f64, f64)> {
         assert!(!self.kv8, "this dev tool reads the fp16 cache");
         let b = self.ba.get();
-        let slot = N_PHYS - 1;
+        let slot = self.geom.n_phys - 1;
         assert!(!self.slot_kind[slot].0, "last layer is expected to be a full-attention layer");
         let (kb, _, cap) = self.kv_slot(slot);
         let h2f = |h: u16| -> f32 { let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
@@ -2139,7 +2252,7 @@ impl Engine {
                 let mut h = ((exp as u32) << 10 | mant) + if rem > 0x1000 || (rem == 0x1000 && mant & 1 == 1) { 1 } else { 0 };
                 if h >= 0x7c00 { h = 0x7bff; }
                 sign | h as u16 } };
-        for slot in 0..N_SLOT {
+        for slot in 0..self.geom.n_slot {
             let (is_swa, _) = self.slot_kind[slot];
             let (kb, vb, cap) = self.kv_slot(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
@@ -2177,7 +2290,7 @@ impl Engine {
     pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
         assert!(!self.kv8, "this dev tool reads the fp16 cache");
         let (mut swa, mut full) = (Vec::new(), Vec::new());
-        for slot in 0..N_SLOT {
+        for slot in 0..self.geom.n_slot {
             let (is_swa, _) = self.slot_kind[slot];
             let (kb, vb, cap) = self.kv_slot(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
@@ -2199,7 +2312,7 @@ impl Engine {
     /// Copy loop-pass KV cache (Full positions `0..n_toks` + full SWA ring) and conv state `cs`
     /// from `src_pass` into `dst_pass` for `ip in LOOP_START..LOOP_END`. GPU must be idle.
     pub fn copy_loop_pass_state(&self, src_pass: usize, dst_pass: usize, n_toks: usize) {
-        assert!(src_pass < N_PASS && dst_pass < N_PASS && src_pass != dst_pass);
+        assert!(src_pass < self.geom.n_pass && dst_pass < self.geom.n_pass && src_pass != dst_pass);
         assert!(!self.tier_on(), "copy_loop_pass_state requires in-memory KV");
         let kvb = self.kvb;
         let full_buf = self.kv_full.borrow();
@@ -2208,9 +2321,9 @@ impl Engine {
         let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
         let cs_ptr = self.cs.contents().as_ptr() as *mut u8;
         let cs_slot_bytes = NCH * 3 * 4;
-        for ip in LOOP_START..LOOP_END {
-            let s_src = slot_of(src_pass, ip);
-            let s_dst = slot_of(dst_pass, ip);
+        for ip in self.geom.loop_start..self.geom.loop_end {
+            let s_src = self.geom.slot_of(src_pass, ip);
+            let s_dst = self.geom.slot_of(dst_pass, ip);
             let (is_swa, _) = self.slot_kind[s_src];
             let (kb_s, _, cap_s) = self.kv_slot(s_src);
             let (kb_d, _, cap_d) = self.kv_slot(s_dst);
@@ -2249,16 +2362,18 @@ impl Engine {
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        assert!(start + toks.len() <= self.max_ctx + 8, "set_tokens out of bounds: {}..{} > {}", start, start + toks.len(), self.max_ctx + 8);
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }
-    /// expert ids chosen by each of the 48 layer executions of the last decode step
+    /// expert ids chosen by each of the layer executions of the last decode step
     pub fn routes(&self) -> Vec<[u8; TOPK]> {
-        let v = self.arena(self.ar.sel_log, 48 * 16);
-        (0..48).map(|l| { let mut r = [0u8; TOPK]; for k in 0..TOPK { r[k] = v[l * 16 + k] as u8; } r }).collect()
+        let n_slot = self.geom.n_slot;
+        let v = self.arena(self.ar.sel_log, n_slot * 16);
+        (0..n_slot).map(|l| { let mut r = [0u8; TOPK]; for k in 0..TOPK { r[k] = v[l * 16 + k] as u8; } r }).collect()
     }
     /// dev: MoE tiles of the last prefilled layer: per width class (128, 64, 32) the per-tile token counts
     pub fn moe_tiles(&self) -> [Vec<u32>; NTC] {
@@ -2335,10 +2450,11 @@ impl Engine {
             self.bind(&e);
             e.pso(&self.gpu.pso(name));
             let mut bytes = 0usize;
-            for l in 0..N_PHYS {
+            let n_groups = (self.geom.nexp / 8).max(1);
+            for l in 0..self.geom.n_phys {
                 for chunk in 0..4 {
                     let gu = &self.layers[l].gu;
-                    let off = gu.off + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
+                    let off = gu.off + ((rep * 4 + chunk) % n_groups) as u64 * 8 * gu.expert_bytes;
                     let a = BenchArgs { w_lo: off as u32, w_hi: (off >> 32) as u32, row_bytes: gu.row_bytes, nrows: rows as u32, k: E as u32,
                                         x_off: Arena::vec(1), out_off: self.ar.logits, pad: 0 };
                     e.bytes(&a, 5);
@@ -2359,10 +2475,12 @@ impl Engine {
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
     pub fn kbench_down(&self, name: &str, rows_per_tg: usize, tg_threads: usize, only_type: u32) -> f64 {
         let ar = self.ar;
+        let ff = self.geom.ff;
+        let nexp = self.geom.nexp;
         // synthetic act + selection
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
         unsafe {
-            for i in 0..TOPK * FF { *a.add(ar.act as usize + i) = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5; }
+            for i in 0..TOPK * ff { *a.add(ar.act as usize + i) = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5; }
             for k in 0..TOPK { *a.add(ar.sel as usize + TOPK + k) = 0.125; }
         }
         let mut best = f64::MAX;
@@ -2372,7 +2490,7 @@ impl Engine {
             self.bind(&e);
             let mut bytes = 0usize;
             let mut sels = Vec::new();
-            for l in 0..N_PHYS {
+            for l in 0..self.geom.n_phys {
                 if only_type != 0 && self.layers[l].dn.ty != only_type { continue; }
                 for it in 0..4 {
                     let dn = &self.layers[l].dn;
@@ -2389,7 +2507,7 @@ impl Engine {
             }
             unsafe {
                 for (j, &so) in sels.iter().enumerate() {
-                    for k in 0..TOPK { *a.add(so as usize + k) = (((j * 37 + k * 13 + rep * 5) % 128) as f32).max(0.0); *a.add(so as usize + TOPK + k) = 0.125; }
+                    for k in 0..TOPK { *a.add(so as usize + k) = (((j * 37 + k * 13 + rep * 5) % nexp) as f32).max(0.0); *a.add(so as usize + TOPK + k) = 0.125; }
                 }
             }
             e.end();
@@ -2444,6 +2562,7 @@ impl Engine {
     /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
     pub fn kbench_moe(&self, which: &str, grid: (usize, usize), tgs: usize) -> f64 {
         let ar = self.ar;
+        let nexp = self.geom.nexp;
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
         let mut best = 0.0f64;
         for rep in 0..5 {
@@ -2451,18 +2570,23 @@ impl Engine {
             let e = Enc::new(&cb);
             self.bind(&e);
             let mut bytes = 0usize;
-            for l in 0..N_PHYS {
+            for l in 0..self.geom.n_phys {
                 for it in 0..2 {
                     let sel = ar.logits + 100000 + ((l * 2 + it) as u32) * 16;
                     unsafe { for k in 0..TOPK {
-                        *a.add(sel as usize + k) = (((l * 2 + it) * 53 + k * 17 + rep * 29) % 128) as f32;
+                        *a.add(sel as usize + k) = (((l * 2 + it) * 53 + k * 17 + rep * 29) % nexp) as f32;
                         *a.add(sel as usize + TOPK + k) = 0.125; } }
                     let ld = &self.layers[l];
                     let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
                         gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
                         dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
-                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
-                    e.pso(&self.gpu.pso(which));
+                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, pad: [ld.gu.ty, 0, 0], ..Default::default() };
+                    let kname = if which == "k_moe_gu" {
+                        match ld.gu.ty { T_Q2_K => "k_moe_gu_q2k", T_Q3_K => "k_moe_gu_q3k", _ => which }
+                    } else if which == "k_moe_down" {
+                        match ld.dn.ty { T_Q2_K => "k_moe_down_q2k", T_Q3_K => "k_moe_down_q3k", _ => which }
+                    } else { which };
+                    e.pso(&self.gpu.pso(kname));
                     e.bytes(&ma, 5);
                     e.dispatch((grid.0, grid.1, 1), tgs);
                     e.barrier();
@@ -2525,6 +2649,7 @@ impl Engine {
     /// (real routing, gathered inputs already in place): (gate/up TFLOPs, down TFLOPs)
     pub fn kbench_moe_pf(&self, t: usize) -> (f64, f64) {
         let b = self.ba.get();
+        let ff = self.geom.ff;
         let mut res = [0.0f64; 2];
         for which in 0..2 {
             for _ in 0..3 {
@@ -2535,11 +2660,11 @@ impl Engine {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * ff) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: ff as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         } } else { MoeGemmHArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                            wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            wtype: l.dn.ty, nrows: E as u32, k: ff as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                         } };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
@@ -2548,7 +2673,7 @@ impl Engine {
                     e.barrier();
                 }
                 e.end(); cb.commit(); cb.waitUntilCompleted();
-                let flops = self.layers.len() as f64 * (t * TOPK) as f64 * 2.0 * (E * FF) as f64 * if which == 0 { 2.0 } else { 1.0 };
+                let flops = self.layers.len() as f64 * (t * TOPK) as f64 * 2.0 * (E * ff) as f64 * if which == 0 { 2.0 } else { 1.0 };
                 res[which] = res[which].max(flops / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
             }
         }
@@ -2661,7 +2786,8 @@ impl Engine {
         struct BatchProbeArgs { w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, xh_off: u32, out_off: u32, cnt: u32, nexp: u32, pad: u32 }
         let run_gu = |name: &str, cnt: usize, bm: usize, tg: usize| -> (f64, f64) {
             let mut best = f64::MAX;
-            let nexp = 64usize;
+            let nexp = self.geom.nexp.min(64);
+            let ff = self.geom.ff;
             for rep in 0..3 {
                 let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
                 e.pso(&self.gpu.pso(name));
@@ -2677,7 +2803,7 @@ impl Engine {
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes = 6.0 * nexp as f64 * self.layers[0].gu.expert_bytes as f64;
-            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * (2 * FF) as f64 * E as f64;
+            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * (2 * ff) as f64 * E as f64;
             (bytes / best / 1e9, flops / best / 1e12)
         };
         println!("\n--- MoE gate_up (Q4_K, K=2304, N=2304) ---");
@@ -2695,7 +2821,8 @@ impl Engine {
         }
         let run_dn = |name: &str, cnt: usize, bm: usize, tg: usize| -> (f64, f64) {
             let mut best = f64::MAX;
-            let nexp = 64usize;
+            let nexp = self.geom.nexp.min(64);
+            let ff = self.geom.ff;
             for rep in 0..3 {
                 let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
                 e.pso(&self.gpu.pso(name));
@@ -2711,7 +2838,7 @@ impl Engine {
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes: f64 = (0..6).map(|l| nexp as f64 * self.layers[l].dn.expert_bytes as f64).sum();
-            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * E as f64 * FF as f64;
+            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * E as f64 * ff as f64;
             (bytes / best / 1e9, flops / best / 1e12)
         };
         println!("\n--- MoE down (Q8_0/Q5_0, K=1152, N=2304) ---");
@@ -2934,7 +3061,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START {
+        for ip in 0..self.geom.loop_start {
             if ip == 5 { cap_tap(&cx.e, Arena::vec(cur), 0); } // visit 5
             cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
@@ -2942,7 +3069,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { self.geom.n_pass } else { self.n_pass_override.get().clamp(1, self.geom.n_pass) };
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if logits {
@@ -2985,10 +3112,10 @@ impl Engine {
                 }
                 p
             };
-            for ip in LOOP_START..LOOP_END {
+            for ip in self.geom.loop_start..self.geom.loop_end {
                 if pass == 1 && ip == 11 { cap_tap(&cx.e, Arena::vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(&cx.e, Arena::vec(cur), 2); } // visit 41
-                cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer(cx, pos, self.geom.slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if need_p0_ref == Some(pass) {
@@ -3020,8 +3147,8 @@ impl Engine {
                 let mut ref_cur = rb1;
                 if loopcd.use_coda {
                     let coda_cs_args = CodaCsF32Args {
-                        base_off: (LOOP_END * NCH * 3) as u32,
-                        n: ((N_PHYS - LOOP_END) * NCH * 3) as u32,
+                        base_off: (self.geom.loop_end * NCH * 3) as u32,
+                        n: ((self.geom.n_phys - self.geom.loop_end) * NCH * 3) as u32,
                         restore: 0,
                         pad0: 0,
                     };
@@ -3033,7 +3160,7 @@ impl Engine {
                     }
                     let saved_done = self.done.get();
                     let ref_pin = [prelude, final_b0, final_b1];
-                    for ip in LOOP_END..N_PHYS {
+                    for ip in self.geom.loop_end..self.geom.n_phys {
                         ref_cur = self.layer(cx, pos, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin);
                     }
                     self.done.set(saved_done);
@@ -3060,7 +3187,7 @@ impl Engine {
                 loopcd_logits_ready = true;
             }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in self.geom.loop_end..self.geom.n_phys { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let e = &cx.e;
         if logits {
@@ -3124,7 +3251,7 @@ impl Engine {
         let e = &cx.e;
         let l = &self.layers[ip];
         let ar = self.ar;
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &self.loops[ip - self.geom.loop_start]);
         let cs_slot = (slot * NCH * 3) as u32;
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
@@ -3241,7 +3368,7 @@ impl Engine {
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % self.geom.block_size == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let wo_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_attn_lora());
@@ -3283,7 +3410,7 @@ impl Engine {
         // ---- router with fused top-k (last threadgroup)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
+        self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, self.geom.nexp as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
@@ -3295,7 +3422,7 @@ impl Engine {
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
-            convw_off: l.ffn_post_conv, pad: [0; 3],
+            convw_off: l.ffn_post_conv, pad: [l.gu.ty, 0, 0],
         };
         // ---- experts
         let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
@@ -3307,7 +3434,7 @@ impl Engine {
             e.pso(&self.gpu.pso("k_moe_gu_lora"));
             e.bytes(&ma, 5);
             e.bytes(&la_gu, 8);
-            e.dispatch((FF / 4, TOPK, 1), 128);
+            e.dispatch((self.geom.ff / 4, TOPK, 1), 128);
             e.barrier();
 
             p.encode_moe_a_dec(self, e, ip, true, sel, ar.act, ar.plora_tmp);
@@ -3318,8 +3445,10 @@ impl Engine {
             e.dispatch((E / 4, 1, 1), 64);
             e.barrier();
         } else {
-            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            let gu_k = match l.gu.ty { T_Q2_K => "k_moe_gu_q2k", T_Q3_K => "k_moe_gu_q3k", _ => "k_moe_gu" };
+            let dn_k = match l.dn.ty { T_Q2_K => "k_moe_down_q2k", T_Q3_K => "k_moe_down_q3k", _ => "k_moe_down" };
+            self.go(e, C_GU, gu_k, &ma, (self.geom.ff / 4, TOPK, 1), 128);
+            self.go(e, C_DOWN, dn_k, &ma, (E / 4, 1, 1), 64);
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
@@ -3490,13 +3619,13 @@ impl Engine {
                 self.go(e, C_EMBED, "k_tap_capture_f16", &tc, (E.div_ceil(256), t, 1), 256);
             }
         };
-        let mut trim = [0usize; N_PHYS];
-        if taps_buf.is_none() && self.hgemm && self.tail.get() && t > 16 { trim[N_PHYS - 1] = t - 8; }
+        let mut trim = vec![0usize; self.geom.n_phys];
+        if taps_buf.is_none() && self.hgemm && self.tail.get() && t > 16 { trim[self.geom.n_phys - 1] = t - 8; }
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
         self.done.set(0);
-        for ip in 0..LOOP_START {
+        for ip in 0..self.geom.loop_start {
             if ip == 5 { cap_tap(&e, b.vec(cur), 0); } // visit 5
             cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]);
         }
@@ -3504,7 +3633,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { self.geom.n_pass } else { self.n_pass_override.get().clamp(1, self.geom.n_pass) };
         let start_pass = if skip_p0 {
             if self.ws_p0_bridge_active() {
                 let mut live = prelude_blocks.clone();
@@ -3525,14 +3654,14 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in self.geom.loop_start..self.geom.loop_end {
                 if pass == 1 && ip == 11 { cap_tap(&e, b.vec(cur), 1); } // visit 23
                 if pass == 2 && ip == 17 { cap_tap(&e, b.vec(cur), 2); } // visit 41
-                cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
+                cur = self.layer_b(&e, p0, t, self.geom.slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in self.geom.loop_end..self.geom.n_phys { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if taps_buf.is_some() {
             // Compute final AttnRes + output_norm for ALL t tokens into b.inp[0] and capture visit 48!
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
@@ -3570,7 +3699,7 @@ impl Engine {
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &self.loops[ip - self.geom.loop_start]);
         let cs_slot = (slot * NCH * 3) as u32;
         let tt = t as u32;
         let es = E as u32;
@@ -3727,7 +3856,7 @@ impl Engine {
         } else {
             self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % self.geom.block_size == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
@@ -3753,30 +3882,31 @@ impl Engine {
             b.fin
         };
         // ---- router + top-k + expert grouping
-        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_BF16, nrows: NEXP as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
-                        ldo: NEXP as u32, wsrc: 1, ..Default::default() };
-        if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
+        let nexp = self.geom.nexp;
+        let ff = self.geom.ff;
+        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_BF16, nrows: nexp as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
+                        ldo: nexp as u32, wsrc: 1, ..Default::default() };
+        if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, nexp as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
         if self.hgemm {
-            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
+            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (ff / 32) as u32,
                                   dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
             self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
         }
-        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let max_tiles = (t * TOPK).div_ceil(tile) + nexp;
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
-            out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+            wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            out_off: b.act, ldo: ff as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
         let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
         if self.hgemm {
-            // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
             e.barrier();
@@ -3791,8 +3921,8 @@ impl Engine {
                     for (c, (_, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: ff as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         p.encode_moe_gu_pf_lora(self, e, ip, &g, lora_names[c], (b.ind as usize + c * 4) * 4, *tg, b.plora_tmp);
                     }
@@ -3801,8 +3931,8 @@ impl Engine {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: ff as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
@@ -3814,7 +3944,7 @@ impl Engine {
                 for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                     let d = MoeGemmHArgs {
                         w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                        wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                        wtype: l.dn.ty, nrows: es, k: ff as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
@@ -3823,10 +3953,10 @@ impl Engine {
                 e.barrier();
             }
         } else {
-        self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
+        self.go(e, C_GU, mg, &gu, (ff / 32, max_tiles, 1), 128);
         let dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            wtype: l.dn.ty, nrows: es, k: ff as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
         self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
@@ -3857,10 +3987,9 @@ impl Engine {
     pub fn ensure_verify_buf(&self) {
         let mut vb = self.verify_buf.borrow_mut();
         if vb.is_none() {
-            let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
             *vb = Some(DenseVerifyBuf {
-                cs_ring: self.gpu.buffer(N_SLOT * NCH * 8 * 4),
-                swa_ver: self.gpu.buffer(n_swa * 2 * NKV * 8 * HD * 2),
+                cs_ring: self.gpu.buffer(self.geom.n_slot * NCH * 8 * 4),
+                swa_ver: self.gpu.buffer(self.geom.n_swa * 2 * NKV * 8 * HD * 2),
                 taps: self.gpu.buffer(4 * 8 * E * 2),
             });
         }
@@ -3915,7 +4044,7 @@ impl Engine {
         let mut cur = 0usize;
         self.done.set(0);
 
-        for ip in 0..LOOP_START {
+        for ip in 0..self.geom.loop_start {
             if ip == 5 { cap_tap(e, b.vec(cur), 0); } // visit 5
             cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
         }
@@ -3929,7 +4058,7 @@ impl Engine {
         }
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { self.geom.n_pass } else { self.n_pass_override.get().clamp(1, self.geom.n_pass) };
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if skip_p0 {
@@ -3967,11 +4096,11 @@ impl Engine {
                 }
                 p
             };
-            for ip in LOOP_START..LOOP_END {
+            for ip in self.geom.loop_start..self.geom.loop_end {
                 if pass == 1 && ip == 11 { cap_tap(e, b.vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(e, b.vec(cur), 2); } // visit 41
                 let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
-                cur = self.layer_verify_dense(e, p0, t, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vb);
+                cur = self.layer_verify_dense(e, p0, t, self.geom.slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vb);
             }
             if self.think_steer_cfg.get().scale.abs() > 1e-6 {
                 e.buf(&self.toks, 0, 6);
@@ -4012,7 +4141,7 @@ impl Engine {
                 let mut ref_cur = rb1;
                 if loopcd.use_coda {
                     let ref_pin = [prelude, final_b0, final_b1];
-                    for ip in LOOP_END..N_PHYS {
+                    for ip in self.geom.loop_end..self.geom.n_phys {
                         ref_cur = self.layer_verify_dense(e, p0, t, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin, vb);
                     }
                 }
@@ -4033,7 +4162,7 @@ impl Engine {
                 loopcd_logits_ready = true;
             }
         }
-        for ip in LOOP_END..N_PHYS {
+        for ip in self.geom.loop_end..self.geom.n_phys {
             cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
         }
 
@@ -4205,11 +4334,11 @@ impl Engine {
         if n_acc == 0 { return; }
         let vb_ref = self.verify_buf.borrow();
         let vb = vb_ref.as_ref().expect("encode_commit_verify_dense called before verify_tokens_dense");
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_swa = self.geom.n_swa;
         e.buf(&self.cs, 0, 4);
         e.buf(&vb.cs_ring, 0, 8);
         let ca = CsCommitArgs { n_acc: n_acc as u32, p0: p0 as u32, seq_cs: 0, max_batch: 1, path_lo: 0x0302_0100, path_hi: 0x0706_0504, pad0: 0, pad1: 0 };
-        self.go(e, C_KVPREP, "k_cs_commit_f32", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
+        self.go(e, C_KVPREP, "k_cs_commit_f32", &ca, (NCH.div_ceil(256), self.geom.n_slot, 1), 256);
 
         e.buf(&self.kv_swa.borrow(), 0, 3);
         e.buf(&vb.swa_ver, 0, 8);
@@ -4237,12 +4366,12 @@ impl Engine {
     ) -> usize {
         let l = &self.layers[ip];
         if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {
-            if ip % BLOCK == 0 { blocks.push(cur); }
+            if ip % self.geom.block_size == 0 { blocks.push(cur); }
             return cur;
         }
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &self.loops[ip - self.geom.loop_start]);
         let cs_slot = (slot * NCH * 3) as u32;
         let tt = t as u32;
         let es = E as u32;
@@ -4330,7 +4459,7 @@ impl Engine {
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
         self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk);
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % self.geom.block_size == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         e.buf(&vb.cs_ring, 0, 8);
@@ -4374,22 +4503,24 @@ impl Engine {
             w_off: l.router, xh_off: b.fh, logits_off: b.rlog, bias_off: l.exp_bias,
             sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv,
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
-            gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
+            gu_y: (self.geom.ff / 8) as u32, dn_y: (E / 16) as u32,
             ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
             wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
-        self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+        self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (self.geom.nexp / 4, 1, 1), 128);
 
+        let ff = self.geom.ff;
         if self.skip.get() & (1 << C_GU) == 0 {
             let g = MoeGemmHArgs {
                 w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
+                wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es,
                 xh_off: b.fh, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.acth, ldo: b.perm,
                 situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
             };
-            e.pso(&self.gpu.pso("k_moe_u_gu_p"));
+            let gu_k = match l.gu.ty { T_Q2_K => "k_moe_u_gu_p_q2k", T_Q3_K => "k_moe_u_gu_p_q3k", _ => "k_moe_u_gu_p" };
+            e.pso(&self.gpu.pso(gu_k));
             e.bytes(&g, 5);
             e.dispatch_indirect(&self.act.borrow(), b.ind as usize * 4, 64);
             e.barrier();
@@ -4401,26 +4532,32 @@ impl Engine {
             if use_wht32 {
                 #[repr(C)] #[derive(Clone, Copy)]
                 struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
-                let wa = Wht32ActArgs { xh_off: b.acth, nrows: (t * TOPK) as u32, k: FF as u32, pad0: 0 };
+                let wa = Wht32ActArgs { xh_off: b.acth, nrows: (t * TOPK) as u32, k: ff as u32, pad0: 0 };
                 e.pso(&self.gpu.pso("k_wht32_act"));
                 e.bytes(&wa, 5);
-                e.dispatch((FF / 32, t * TOPK, 1), 32);
+                e.dispatch((ff / 32, t * TOPK, 1), 32);
                 e.barrier();
             }
             let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
                 let st = dn_q4_ref.as_ref().unwrap();
                 e.buf(&st.buf, 0, 0);
-                let rb = ((FF / 32) * 18) as u32;
+                let rb = ((ff / 32) * 18) as u32;
                 (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
             } else {
                 (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
             };
             let d = MoeGemmHArgs {
                 w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                wtype: w_ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[0], ntiles_off: b.ind,
+                wtype: w_ty, nrows: es, k: ff as u32, xh_off: b.acth, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
             };
-            e.pso(&self.gpu.pso("k_moe_u_dn_p"));
+            let dn_k = match w_ty {
+                T_Q2_K => "k_moe_u_dn_p_q2k",
+                T_Q3_K => "k_moe_u_dn_p_q3k",
+                T_Q4_K => "k_moe_u_dn_p_q4k",
+                _ => "k_moe_u_dn_p",
+            };
+            e.pso(&self.gpu.pso(dn_k));
             e.bytes(&d, 5);
             e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
             e.barrier();
@@ -4458,6 +4595,48 @@ impl Engine {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod geom_tests {
+    use super::*;
+
+    #[test]
+    fn model_geom_compressed_and_varloop_layouts() {
+        let stock = ModelGeom::stock();
+        assert!(stock.is_stock_topology());
+        assert_eq!((stock.n_slot, stock.n_full, stock.n_swa), (48, 8, 40));
+
+        // Width/expert-compressed 24L/3p models keep stock topology -> eligible for Kv256k/Batch/DSpark
+        let ff1024 = ModelGeom { ff: 1024, ..stock };
+        assert!(ff1024.is_stock_topology());
+        assert_eq!(ff1024.n_slot, 48);
+
+        let e96 = ModelGeom { nexp: 96, ff: 1024, ..stock };
+        assert!(e96.is_stock_topology());
+        assert_eq!(e96.n_slot, 48);
+
+        // Variable-loop 4p/5p and depth-pruned 20L/16L models are standalone-only (non-stock topology)
+        let loop4 = ModelGeom { n_pass: 4, n_slot: 60, n_full: 10, n_swa: 50, is_varloop: true, ..stock };
+        assert!(!loop4.is_stock_topology());
+        assert_eq!((loop4.n_slot, loop4.n_full, loop4.n_swa), (60, 10, 50));
+        assert_eq!(loop4.slot_of(0, 6), 6);
+        assert_eq!(loop4.slot_of(3, 6), 24 + 2 * 12);
+        assert_eq!(loop4.slot_of(3, 17), 59);
+        assert_eq!(loop4.phys_of_slot(59), 17);
+
+        let depth20 = ModelGeom { n_phys: 20, loop_start: 4, loop_end: 16, n_slot: 44, n_swa: 36, ..stock };
+        assert!(!depth20.is_stock_topology());
+        assert_eq!(depth20.n_slot, 44);
+
+        // Arena and BArena size monotonically and independently per geometry (no process-global state)
+        let a_stock = Arena::new(64, 201_024, stock);
+        let a_e96 = Arena::new(64, 201_024, e96);
+        assert!(a_e96.total < a_stock.total);
+        let b_stock = BArena::new(a_stock.total, 512, false, 2, stock);
+        let b_e96 = BArena::new(a_e96.total, 512, false, 2, e96);
+        assert!(b_e96.end < b_stock.end);
     }
 }
 

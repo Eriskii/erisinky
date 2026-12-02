@@ -18,7 +18,7 @@ use crate::batch::{BatchEngine, PagedKvPool, PrefixCache, SampleCfg, SeqSlot, KV
 use crate::engine::{
     slot_of, EmbedArgs, Engine, Layer, MoeGemmHArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, C_ARGMAX, C_ATTN, C_COMB,
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
-    C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT, TOPK,
+    C_WO, E, EXT, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
 use objc2_foundation::NSString;
@@ -379,8 +379,8 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.off, l.gu.expert_bytes * eng.geom.nexp as u64),
+            (l.dn.off, l.dn.expert_bytes * eng.geom.nexp as u64),
         ] {
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, eng.g.map_len) {
                 let len = end - start;
@@ -427,8 +427,8 @@ pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.off, l.gu.expert_bytes * eng.geom.nexp as u64),
+            (l.dn.off, l.dn.expert_bytes * eng.geom.nexp as u64),
         ] {
             offloaded_logical_bytes += nbytes;
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, n_pages * page) {
@@ -743,11 +743,17 @@ pub struct DiskExpertLoader {
     done_slots: Arc<(Mutex<[Option<(u64, Duration)>; 2]>, Condvar)>,
     in_flight: [bool; 2],
     pub n_threads: usize,
+    pub nexp: usize,
     pub path: PathBuf,
 }
 
 impl DiskExpertLoader {
     pub fn compute_specs(eng: &Engine) -> ([LayerDiskSpec; N_PHYS], usize) {
+        assert!(
+            eng.geom.is_stock_topology() && eng.geom.nexp <= NEXP,
+            "DiskExpertLoader requires stock 24L/3-pass topology with nexp <= {NEXP} (got {}L/{}p/{}E)",
+            eng.geom.n_phys, eng.geom.n_pass, eng.geom.nexp
+        );
         let mut specs = [LayerDiskSpec {
             gu_file_off: 0,
             gu_expert_bytes: 0,
@@ -761,8 +767,8 @@ impl DiskExpertLoader {
         let mut max_stg = 0u64;
         for ip in 0..N_PHYS {
             let l = &eng.layers[ip];
-            let gu_total = l.gu.expert_bytes * NEXP as u64;
-            let dn_total = l.dn.expert_bytes * NEXP as u64;
+            let gu_total = l.gu.expert_bytes * eng.geom.nexp as u64;
+            let dn_total = l.dn.expert_bytes * eng.geom.nexp as u64;
             let dn_stg_off = gu_total.div_ceil(4096) * 4096;
             let stg_bytes = dn_stg_off + dn_total;
             assert!(
@@ -848,6 +854,7 @@ impl DiskExpertLoader {
             done_slots,
             in_flight: [false, false],
             n_threads,
+            nexp: eng.geom.nexp,
             path: path.to_path_buf(),
         })
     }
@@ -1013,7 +1020,7 @@ pub fn calibrate_ssd(eng: &Engine) -> SsdCalibResult {
 
         // 2. Random-expert sparse read: 32 scattered experts from another layer (~170 MiB)
         let rand_ip = (seq_ip + 7) % N_PHYS;
-        let rand_exps: Vec<usize> = (0..32).map(|k| (k * 37 + ti * 13) % NEXP).collect();
+        let rand_exps: Vec<usize> = (0..32).map(|k| (k * 37 + ti * 13) % eng.geom.nexp).collect();
         let rand_tasks = build_sparse_tasks(&specs[rand_ip], base, &rand_exps);
         let t1 = Instant::now();
         let rand_bytes = pool.execute(rand_tasks).expect("calib rand pread");
@@ -1266,7 +1273,9 @@ fn encode_layer_pre_moe(
     }
 
     // 6a. Router + TopK + Route4 + Gather (all read PB / act only, never expert weights!)
-    be.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], b_len);
+    let nexp = eng.geom.nexp;
+    let ff = eng.geom.ff;
+    be.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, nexp as u32, E as u32, d.fh, d.rlog)], b_len);
     let ta = TopkBArgs {
         logits_off: d.rlog,
         bias_off: l.exp_bias,
@@ -1283,7 +1292,7 @@ fn encode_layer_pre_moe(
         inv_off: d.inv,
         aw_off: d.aw,
         ind_off: d.ind,
-        gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+        gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
         dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
         tiles_off: d.tl,
     };
@@ -1321,6 +1330,7 @@ fn encode_layer_post_moe(
     let dn_cls: [(&str, usize); NTC_B] =
         [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
 
+    let ff = eng.geom.ff;
     if be.skip.get() & (1 << C_GU) == 0 {
         for (c, &(name, tg)) in gu_cls.iter().enumerate() {
             let g = MoeGemmHArgs {
@@ -1329,13 +1339,13 @@ fn encode_layer_post_moe(
                 expert_bytes: l.gu.expert_bytes as u32,
                 row_bytes: l.gu.row_bytes,
                 wtype: l.gu.ty,
-                nrows: (2 * FF) as u32,
+                nrows: (2 * ff) as u32,
                 k: E as u32,
                 xh_off: d.xgh,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.acth,
-                ldo: FF as u32,
+                ldo: ff as u32,
                 situ: 1,
                 aw_off: d.aw,
                 beta: eng.situ_beta,
@@ -1357,7 +1367,7 @@ fn encode_layer_post_moe(
                 row_bytes: l.dn.row_bytes,
                 wtype: l.dn.ty,
                 nrows: E as u32,
-                k: FF as u32,
+                k: ff as u32,
                 xh_off: d.acth,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
@@ -1506,12 +1516,13 @@ fn encode_lmhead_sample(
 
 /// Read back the unique active expert IDs chosen by `k_topk_b` in `be.act[d.sel ..]`.
 fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u64; NEXP]>) -> Vec<usize> {
+    let nexp = be.eng.geom.nexp;
     let mut seen = [false; NEXP];
     let p = unsafe { (be.act.contents().as_ptr() as *const f32).add(be.da.sel as usize) };
     for t in 0..b_len {
         for k in 0..TOPK {
             let e = unsafe { *p.add(t * 16 + k) as usize };
-            if e < NEXP {
+            if e < nexp {
                 seen[e] = true;
                 if let Some(h) = hist.as_deref_mut() {
                     h[e] += 1;
@@ -1519,7 +1530,7 @@ fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u6
             }
         }
     }
-    (0..NEXP).filter(|&e| seen[e]).collect()
+    (0..nexp).filter(|&e| seen[e]).collect()
 }
 
 /// Sum GPU execution time across a completed list of Metal command buffers.
@@ -1774,7 +1785,7 @@ fn run_offloaded_body(
 
             let active = read_active_experts(be, b_len, expert_hist.as_deref_mut().map(|h| &mut h[ex.ip]));
             stats.unique_experts_read += active.len() as u64;
-            stats.total_expert_slots += NEXP as u64;
+            stats.total_expert_slots += eng.geom.nexp as u64;
 
             let t_w = Instant::now();
             let (bytes, io_dur) = loader.load_sparse_experts(ex.ip, 0, &active);
@@ -1806,8 +1817,8 @@ fn run_offloaded_body(
             stats.ssd_wait_time += t_w.elapsed();
             stats.ssd_io_time += io_dur;
             stats.ssd_bytes += bytes;
-            stats.unique_experts_read += NEXP as u64;
-            stats.total_expert_slots += NEXP as u64;
+            stats.unique_experts_read += eng.geom.nexp as u64;
+            stats.total_expert_slots += eng.geom.nexp as u64;
 
             // Submit layer k's Post-MoE immediately (reading stg[cur_buf]) so GPU stays 100% fed!
             let cb_moe = eng.gpu.cmd();
@@ -1981,7 +1992,7 @@ impl HotExpertCache {
             }
         }
         let max_hot = if per_expert_sum > 0 { max_cache_bytes / per_expert_sum } else { 0 };
-        let hot_per_layer = requested_hot_per_layer.min(NEXP).min(max_hot);
+        let hot_per_layer = requested_hot_per_layer.min(loader.nexp).min(max_hot);
 
         let total_bytes = hot_per_layer * per_expert_sum;
         let mut data = vec![0u8; total_bytes];
@@ -1996,7 +2007,7 @@ impl HotExpertCache {
                 continue;
             }
             let sp = loader.layer_spec(ip);
-            let mut order: Vec<(usize, u64)> = (0..NEXP).map(|e| (e, hist[ip][e])).collect();
+            let mut order: Vec<(usize, u64)> = (0..loader.nexp).map(|e| (e, hist[ip][e])).collect();
             order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             total_picks += order.iter().map(|&(_, c)| c).sum::<u64>();
@@ -2152,7 +2163,7 @@ pub fn step_hot_cold_tokens(
         hc.hot_hits += hot_hits.len() as u64;
         hc.cold_misses += cold_misses.len() as u64;
         hc.step.unique_experts_read += cold_misses.len() as u64;
-        hc.step.total_expert_slots += NEXP as u64;
+        hc.step.total_expert_slots += eng.geom.nexp as u64;
 
         // Overlap async SSD pread of cold misses with RAM memcpy of hot hits (disjoint expert offsets in stg[0]!)
         let t_w = Instant::now();
@@ -2802,6 +2813,11 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     assert!(eng.hgemm, "disk expert offloader requires the validated fp16 tensor path (hgemm)");
+    assert!(
+        eng.geom.is_stock_topology() && eng.geom.nexp <= NEXP,
+        "disk expert offloader requires stock 24L/3-pass topology with nexp <= {NEXP} (got {}L/{}p/{}E)",
+        eng.geom.n_phys, eng.geom.n_pass, eng.geom.nexp
+    );
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],
@@ -2918,10 +2934,10 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
             let overlap = if io_ms > 1e-6 { ((io_ms - wait_ms) / io_ms).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
             let agg_tps = b as f64 / (wall_ms * 1e-3);
             let per_tps = 1e3 / wall_ms;
-            let avg_exp = if sum_tot > 0 { (sum_uniq as f64 / sum_tot as f64) * NEXP as f64 } else { 0.0 };
+            let avg_exp = if sum_tot > 0 { (sum_uniq as f64 / sum_tot as f64) * eng.geom.nexp as f64 } else { 0.0 };
 
             println!(
-                "  B={b:3} [{:>6}] | wall {:7.1} ms ({:6.1} tok/s, {:5.2}/seq) | GPU {:6.1} ms | SSD {:6.0} MiB ({:4.2} GiB/s, wait {:6.1} ms, ovlp {:3.0}%, exp {:5.1}/128) | {}",
+                "  B={b:3} [{:>6}] | wall {:7.1} ms ({:6.1} tok/s, {:5.2}/seq) | GPU {:6.1} ms | SSD {:6.0} MiB ({:4.2} GiB/s, wait {:6.1} ms, ovlp {:3.0}%, exp {:5.1}/{}) | {}",
                 if sparse { "sparse" } else { "async" },
                 wall_ms,
                 agg_tps,
@@ -2932,6 +2948,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
                 wait_ms,
                 overlap,
                 avg_exp,
+                eng.geom.nexp,
                 format_ram_tag(ram),
             );
             mode_a_full_ms.push((pol, b, wall_ms));

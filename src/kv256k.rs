@@ -535,8 +535,10 @@ struct OptArena {
 }
 
 impl OptArena {
-    fn new(cap: usize, n_vocab: usize, n_vocab_pad: usize, need_chunk_y: bool) -> Self {
+    fn new(cap: usize, n_vocab: usize, n_vocab_pad: usize, need_chunk_y: bool, geom: crate::engine::ModelGeom) -> Self {
         let cap = cap.max(1);
+        let nexp = geom.nexp;
+        let ff = geom.ff;
         let mut o = 0u32;
         let take = |o: &mut u32, n: usize| -> u32 {
             let r = *o;
@@ -581,22 +583,22 @@ impl OptArena {
         let ffn_gh = take(&mut of, cap * 32);
         d.fh = take(&mut of, cap * E / 2);
         d.b1_finc = take(&mut of, E);
-        d.rlog = take(&mut of, cap * NEXP);
+        d.rlog = take(&mut of, cap * nexp);
         d.sel = take(&mut of, cap * 16);
-        d.b1_act = take(&mut of, TOPK * FF);
+        d.b1_act = take(&mut of, TOPK * ff);
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
         d.tl = [
-            take(&mut of, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
+            take(&mut of, (cap * TOPK / 128 + nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
         ];
         d.ind = take(&mut of, 64); // 2 * 6 * 4 = 48 uints
-        d.acth = take(&mut of, cap * TOPK * FF / 2);
+        d.acth = take(&mut of, cap * TOPK * ff / 2);
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead before moe_down writes yd
         d.ffn_y = if need_chunk_y { take(&mut of, cap * E) } else { 0 };
@@ -801,7 +803,9 @@ fn enc_moe_dispatch(
     eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer,
     ip: usize, slot: usize, t: usize, cfg: MoeRouteCfg, is_decode: bool,
 ) {
-    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
+    let nexp = eng.geom.nexp;
+    let ff = eng.geom.ff;
+    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, nexp as u32, E as u32, d.fh, d.rlog)], t);
     let moe_eff = if is_decode {
         eng.per_stage_moe.get().map_or(eng.verify_moe.get(), |arr| arr[stage_of_slot(slot)])
     } else {
@@ -816,7 +820,7 @@ fn enc_moe_dispatch(
     if cfg.use_6class {
         let ra = Route6Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 4) as u32, (E / 8) as u32],
             tiles_off: d.tl,
             c_dir_max: cfg.c_dir_max,
@@ -828,7 +832,7 @@ fn enc_moe_dispatch(
     } else {
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: [d.tl[0], d.tl[1], d.tl[2], d.tl[3]],
         };
@@ -865,8 +869,8 @@ fn enc_moe_dispatch(
         for (c, &(name, tg)) in gu_cls.iter().enumerate() {
             let g = MoeGemmHArgs {
                 w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
+                wtype: l.gu.ty, nrows: (2 * ff) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                out_off: d.acth, ldo: ff as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
             };
             e.pso(&eng.gpu.pso(name));
             e.bytes(&g, 5);
@@ -882,18 +886,18 @@ fn enc_moe_dispatch(
             #[repr(C)] #[derive(Clone, Copy)]
             struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
             let wa = Wht32ActArgs {
-                xh_off: d.acth, nrows: (t * TOPK) as u32, k: FF as u32,
+                xh_off: d.acth, nrows: (t * TOPK) as u32, k: ff as u32,
                 pad0: d.ind + (2 * ntc * 4) as u32,
             };
             e.pso(&eng.gpu.pso("k_wht32_act"));
             e.bytes(&wa, 5);
-            e.dispatch((FF / 32, t * TOPK, 1), 32);
+            e.dispatch((ff / 32, t * TOPK, 1), 32);
             e.barrier();
         }
         let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
             let st = dn_q4_ref.as_ref().unwrap();
             e.buf(&st.buf, 0, 0);
-            let rb = ((FF / 32) * 18) as u32;
+            let rb = ((ff / 32) * 18) as u32;
             (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
         } else {
             (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
@@ -901,7 +905,7 @@ fn enc_moe_dispatch(
         for (c, &(name, tg)) in dn_cls.iter().enumerate() {
             let dn = MoeGemmHArgs {
                 w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                wtype: w_ty, nrows: E as u32, k: ff as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
             };
             e.pso(&eng.gpu.pso(name));
@@ -1172,7 +1176,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
     // ---- Step 1: Numerical parity check at B=64 (Layer 0 MoE + FP16 CS) ----
     {
         let b_chk = 64usize;
-        let da = OptArena::new(b_chk, eng.n_vocab, eng.output.rows as usize, false);
+        let da = OptArena::new(b_chk, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
         let mut mg = MemGuard::new(max_mem);
         let act = mg.try_alloc(&eng.gpu, da.end as usize * 4, "chk_act").expect("chk_act");
         let cs_f32 = mg.try_alloc(&eng.gpu, b_chk * CS_SEQ_ELEMS * 4, "chk_cs32").expect("chk_cs32");
@@ -1265,7 +1269,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
 
     for &b_len in batches {
         let b_len = b_len.max(1);
-        let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false);
+        let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
         let act_bytes = da.end as usize * 4;
         let cs32_bytes = b_len * CS_SEQ_ELEMS * 4;
         let cs16_bytes = b_len * CS_SEQ_ELEMS * 2;
@@ -2500,7 +2504,15 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires the validated fp16 tensor path");
+        if !eng.hgemm {
+            return Err("Kv256kPool requires the validated fp16 tensor path (Metal 4.0)".into());
+        }
+        if !eng.geom.is_stock_topology() {
+            return Err(format!(
+                "Kv256kPool requires 24-layer 3-pass topology (48 slots / 8 full), got {}L/{}p ({} slots / {} full); use single-stream Engine for --loops or depth-pruned checkpoints",
+                eng.geom.n_phys, eng.geom.n_pass, eng.geom.n_slot, eng.geom.n_full
+            ));
+        }
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -2510,7 +2522,7 @@ impl<'a> Kv256kPool<'a> {
 
         // 1. Activation arena (decode batch or streaming prefill chunk; >= 8 for speculative verify)
         let arena_cap = cfg.max_active_batch.max(cfg.chunk_cap).max(8);
-        let da = OptArena::new(arena_cap, eng.n_vocab, eng.output.rows as usize, true);
+        let da = OptArena::new(arena_cap, eng.n_vocab, eng.output.rows as usize, true, eng.geom);
         let act = mem.try_alloc(&eng.gpu, da.end as usize * 4, "kv256k_act")?;
 
         // 2. FP16 CS_POOL (half!) + 16 KiB static per-head DC key mean buffer
@@ -4713,27 +4725,34 @@ impl<'a> Kv256kPool<'a> {
                 dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
                 wscale: f32, pad2: u32, pad3: u32, pad4: u32,
             }
+            let ff = self.eng.geom.ff;
+            let nexp = self.eng.geom.nexp;
             let moe_eff = moe_ovr.unwrap_or_else(|| self.eng.per_stage_moe.get().map_or(self.verify_moe, |arr| arr[crate::engine::stage_of_slot(slot)]));
             let ra = RouterTopkRouteArgs {
                 w_off: l.router, xh_off: da.fh, logits_off: da.rlog, bias_off: l.exp_bias,
                 sel_off: da.sel, t: t as u32, perm_off: da.perm, inv_off: da.inv,
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
-                gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
+                gu_y: (ff / 8) as u32, dn_y: (E / 16) as u32,
                 ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
                 wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
-            enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+            enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (nexp / 4, 1, 1), 128);
 
             if skip & (1 << C_GU) == 0 {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
+                    wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es,
                     xh_off: da.fh, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.acth, ldo: da.perm,
                     situ: 1, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
-                e.pso(&self.eng.gpu.pso("k_moe_u_gu_p"));
+                let gu_k = match l.gu.ty {
+                    crate::gguf::T_Q2_K => "k_moe_u_gu_p_q2k",
+                    crate::gguf::T_Q3_K => "k_moe_u_gu_p_q3k",
+                    _ => "k_moe_u_gu_p",
+                };
+                e.pso(&self.eng.gpu.pso(gu_k));
                 e.bytes(&g, 5);
                 e.dispatch_indirect(&self.act, da.ind as usize * 4, 64);
                 e.barrier();
@@ -4746,26 +4765,32 @@ impl<'a> Kv256kPool<'a> {
                 if use_wht32 {
                     #[repr(C)] #[derive(Clone, Copy)]
                     struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
-                    let wa = Wht32ActArgs { xh_off: da.acth, nrows: (t * TOPK) as u32, k: FF as u32, pad0: 0 };
+                    let wa = Wht32ActArgs { xh_off: da.acth, nrows: (t * TOPK) as u32, k: ff as u32, pad0: 0 };
                     e.pso(&self.eng.gpu.pso("k_wht32_act"));
                     e.bytes(&wa, 5);
-                    e.dispatch((FF / 32, t * TOPK, 1), 32);
+                    e.dispatch((ff / 32, t * TOPK, 1), 32);
                     e.barrier();
                 }
                 let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
                     let st = dn_q4_ref.as_ref().unwrap();
                     e.buf(&st.buf, 0, 0);
-                    let rb = ((FF / 32) * 18) as u32;
+                    let rb = ((ff / 32) * 18) as u32;
                     (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
                 } else {
                     (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
                 };
                 let d = MoeGemmHArgs {
                     w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                    wtype: w_ty, nrows: es, k: FF as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
+                    wtype: w_ty, nrows: es, k: ff as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
-                e.pso(&self.eng.gpu.pso("k_moe_u_dn_p"));
+                let dn_k = match w_ty {
+                    crate::gguf::T_Q2_K => "k_moe_u_dn_p_q2k",
+                    crate::gguf::T_Q3_K => "k_moe_u_dn_p_q3k",
+                    crate::gguf::T_Q4_K => "k_moe_u_dn_p_q4k",
+                    _ => "k_moe_u_dn_p",
+                };
+                e.pso(&self.eng.gpu.pso(dn_k));
                 e.bytes(&d, 5);
                 e.dispatch_indirect(&self.act, (da.ind as usize + 12) * 4, 64);
                 e.barrier();
@@ -5967,7 +5992,7 @@ impl<'a> Kv256kPool<'a> {
                 post: (!self.eng.sep_topk) as u32, ctr: 12,
                 bias_off: l.exp_bias, sel_off: da.sel, wscale: self.eng.wscale, ..Default::default()
             };
-            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, NEXP as u32, E as u32, x_off, da.rlog)], rpost);
+            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, self.eng.geom.nexp as u32, E as u32, x_off, da.rlog)], rpost);
             if !self.eng.sep_topk {
                 e.buf(&self.meta[meta_idx], 0, 7);
             } else {
@@ -5984,9 +6009,15 @@ impl<'a> Kv256kPool<'a> {
                 norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eng.eps,
                 gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
                 act_off: da.b1_act, wscale: self.eng.wscale, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                pad: [l.gu.ty, 0, 0],
                 ..Default::default()
             };
-            enc_go(self.eng, e, skip, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            let gu_k = match l.gu.ty {
+                crate::gguf::T_Q2_K => "k_moe_gu_q2k",
+                crate::gguf::T_Q3_K => "k_moe_gu_q3k",
+                _ => "k_moe_gu",
+            };
+            enc_go(self.eng, e, skip, C_GU, gu_k, &ma, (self.eng.geom.ff / 4, TOPK, 1), 128);
 
             let dn = MoeDownHcsArgs {
                 sel_off: da.sel, act_off: da.b1_act,
@@ -6880,7 +6911,7 @@ pub fn run_bench_256k(
         let radix_sum_pages = n_pages_256k + b_len * 64;
 
         let est_base = |sum_p: usize, hot_p: usize| -> usize {
-            let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false);
+            let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
             let ml = SparseMetaLayout::new(b_len, n_pages_256k, page_toks, 0);
             let al = SparseAuxLayout::new(b_len, n_pages_256k, top_k_pages, 0);
             da.end as usize * 4
@@ -7742,7 +7773,7 @@ mod tests {
 
         for &cap in &[1usize, 4, 16, 64, 256] {
             for &need_chunk_y in &[false, true] {
-                let d = OptArena::new(cap, 200_000, 201_024, need_chunk_y);
+                let d = OptArena::new(cap, 200_000, 201_024, need_chunk_y, crate::engine::ModelGeom::stock());
                 let mut persist: Vec<(&str, u32, usize)> = vec![("vec0", d.vec0, B_NVEC * cap * E)];
                 for i in 0..4 {
                     persist.push(("msg", d.msg[i], cap * E));
