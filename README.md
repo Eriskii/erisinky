@@ -6,6 +6,38 @@ Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5
 
 - **Part 1 — KV Cartridges & Sparse Paging:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 - **Part 2 — Faster Decoding & Mechanistic Compression:** [Accelerating Inkling 2 Mini (`eriskii.net/research/inkling-turbo`)](https://eriskii.net/research/inkling-turbo)
+- **Part 3 — Variable-Loop (`1..5` Loops) Support, Adaptive Depth & Track-2 KL-GRPO (`turbo-varloop` branch):** [`docs/varloop_report.md`](docs/varloop_report.md)
+
+---
+
+## Variable-Loop (`TML-d24-varloop-research`) Branch Overview
+
+This `turbo-varloop` branch extends `erisinky v0.2.0` to run **Thinking Machines' variable-looped MoE model [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)** (`1..5` recurrent loop passes, `Q4_K_M` 16.3 GiB + its bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) DSpark drafter) while preserving **100% backwards compatibility** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`.
+
+### Blind Benchmark Summary (Apple M5 Max, 16.3 GiB `Q4_K_M`, `effort=0.50, temp=1.0, ctx=32768`)
+
+| Benchmark (100% Blind) | Eris `v0.2.0` (`3L`) | Base `4L+LoopCD` | **Our `turbo-varloop` Stack** | Gain vs Eris `3L` |
+|---|---:|---:|---:|---|
+| **Official AIME 2025 (`30/30`, no tool)** | `24/30 (80.0%)` `--fast` @ `80.6 t/s`<br>`25/30 (83.3%)` `--slow` @ `58.0 t/s` | — | **`26/30 (86.7%)` @ `76.2 t/s`**<br>(`26/26` non-`tclose`, ties Opus 4.5 `87.0%`) | **`+6.7 pp`** vs `--fast`<br>**`+3.4 pp` @ `+31%` speed** vs `--slow` |
+| **Official AIME 2025 (`30/30`, `+tool` on 4 `tclose` misses)** | — | — | **`30/30 (100.0%)`** (`4/4` rescued `1.1–1.7×` faster) | **`+20.0 pp`** |
+| **Full LiveCodeBench 2025 `test6` (`lcb_mix30`: `10E/10M/10H`)** | `23/30 (76.7%)` in `77.8m`<br>(`10E / 9M / 4H`) | `22/30 (73.3%)` in `82.9m`<br>(`10E / 7M / 5H`) | **`27/30 (90.0%)` in `73.7m`**<br>(**`10E / 10M / 7H`**, `23/23` non-`tclose`) | **`+13.3 pp` overall, `+30 pp` Hard, `4.1m` faster** (`9.2m` faster than base `4L`) |
+| **Blind MATH-500 (`math_mix25`: `5 × L1..L5`)** | `24/25 (96.0%)` in `187.9s` | `25/25 (100.0%)` in `344.6s` | **`25/25 (100.0%)` @ `88.7 t/s`** (`r2_s016`)<br>`24/25 (96.0%)` @ **`95.6 t/s`** (`r3_s020`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`) | **`+4.0 pp`** (`r2`) / **`113 t/s` L1–L3** (`r3`) |
+
+### Techniques Added
+1. **Dynamic `1..=5` Loop Engine & `ws5p` MoE Pruning (`src/engine.rs`, `src/kernels.metal`, `src/verify.metal`):** Dynamic per-pass KV/conv-state allocation (`Engine::load_with_passes`), 5-pass stage-mass MoE pruning (`ws5p`), and zero-extra-KV **LoopCD-Hidden (`omega=0.25`)** inside DSpark.
+2. **Full-Speed DSpark `.ilora` Hook (`src/engine.rs`, `src/persona.rs`):** Fixed `has_moe_lora()` for attention-only adapters and wired `self.persona` directly into `layer_verify_dense` (`wo_sk=4`), running `17.13 MiB` `rank=8` attention + loop-controller adapters at full DSpark speed (`80–144 t/s`) with zero MoE decode overhead.
+3. **Signed Dynamic Layer-17 Steering (`+dyn_think`, [`assets/varloop_think_effort_l17.f32`](assets/varloop_think_effort_l17.f32)):** Modulates a 9 KiB thinking-effort vector inside `<|content_thinking|>` via free verified logit margins (`+2.5` compress on sharp margins, `-2.0` extend on uncertain margins, `0.000%` outside thinking).
+4. **In-Place Adaptive Depth (`+ramp:3:4:1536`) & Fast Code Emission (`+fast_emit`):** Prefills at `4L`, decodes Easy problems at `3L` (`104–137 t/s`, `69.3s` for all 10 LCB Easy), mirrors pass `2 → 3` in `<0.2 ms` (`mirror_pass_kv_cs_range`, zero KV discard) only when deep thinking or `python_exec` fires, and drops back to `3L` on `<|content_text|>`.
+5. **Blind Public-Sample Guard (`+sample_check`, [`tools/public_sample_check.py`](tools/public_sample_check.py)), AST Guard & Zero-RoPE `+wave`:** Prompt-only stdlib `python3` sample check (catches logic bugs and non-stdlib `numpy` leaks), pure-AST syntax check, and `<1 ms` Zero-RoPE Whiteboard wave compaction for tight contexts (`1.9×` faster on Hard at `ctx=16384`).
+6. **Standalone Single-GPU NativeQuant KL-GRPO Trainer ([`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py)):** Trains `rank=8` attention + loop-controller `.ilora` adapters in `~19 GB` VRAM on a single 48 GB L40S (`~$1` per run) using native NVFP4/MXFP8 frozen experts (`tools/varloop/varloop_native_loader.py`).
+
+### Links, Weights & Documentation
+- **Full VarLoop Technical Report, Ablations & Repro Commands:** [`docs/varloop_report.md`](docs/varloop_report.md)
+- **Base Variable-Loop Model & DSpark Drafter (`mtp.safetensors`):** [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)
+- **Trained `17.13 MiB` `.ilora` Patches (GitHub Release [`v0.2.0-varloop-r3`](https://github.com/djkz/erisinky/releases/tag/v0.2.0-varloop-r3)):**
+  - Coding Champion (`27/30` LCB30): [`varloop_track2_r3_s020.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r3_s020.ilora)
+  - Math + Coding Balanced (`25/25` MATH-500): [`varloop_track2_r2_s016.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r2_s016.ilora)
+- **Additional Repo Docs:** [`docs/mechinterp_effort_circuit.md`](docs/mechinterp_effort_circuit.md) · [`docs/technical_report.html`](docs/technical_report.html) · [`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py)
 
 ---
 
@@ -221,18 +253,6 @@ On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` 
 - **5:1 SWA / full attention:** 40 sliding-window (`1,024`-token) layers + 8 global full-attention layers, with sigmoid output gating.
 - **128-expert top-8 MoE:** Sigmoid routing with selection bias and SiTU activation (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`).
 - **Loop controllers:** Low-rank gating in passes 2 and 3 (or passes `2..5` on `TML-d24-varloop-research`) driven by messages mixed from the previous pass.
-
----
-
-## Variable-Loop (`TML-d24-varloop-research`) Support & Benchmarks
-
-This branch extends `erisinky` (`v0.2.0`) with native **`1..5` dynamic loop-pass** support for Thinking Machines' [`TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) (`Q4_K_M`, 16.3 GiB) while keeping stock 3-pass `Inkling-2-Mini` 100% backwards-compatible. See **[`docs/varloop_report.md`](docs/varloop_report.md)** for full architecture notes, ablations, negative results, and reproduction commands.
-
-- **Techniques:** `ws5p` 5-pass stage-mass MoE pruning, LoopCD-Hidden (`omega=0.25`) inside DSpark, full-speed DSpark `.ilora` hook (`layer_verify_dense`, `17 MiB` attention + loop-controller adapters with zero MoE decode overhead), signed thinking-only dynamic L17 steering (`+dyn_think`, `assets/varloop_think_effort_l17.f32`), in-place `3L → 4L` depth ramping with `<0.2 ms` pass mirroring (`+ramp:3:4:1536`, zero KV discard) + `3L` code emission (`+fast_emit`), blind public-sample execution guard (`+sample_check`), `<1 ms` Zero-RoPE Whiteboard wave compaction (`+wave`), and a standalone single-L40S NativeQuant NVFP4/MXFP8 KL-GRPO trainer (`tools/varloop/train_varloop_grpo.py`).
-- **Blind Results (M5 Max, `Q4_K_M`, `eff=0.50, temp=1.0, ctx=32768`):**
-  - **Official AIME 2025 (`30/30`):** **`26/30 (86.7%)` @ `76.2 t/s`** no-tool (`26/26` non-`tclose`, vs Eris `v0.2.0` `--fast` `80.0%` / `--slow` `83.3% @ 58 t/s`); **`30/30 (100.0%)`** with `+tool` rescuing all 4 `tclose` misses.
-  - **Full Blind LiveCodeBench 2025 `test6` (`lcb_mix30`, `10E/10M/10H`):** **`27/30 (90.0%)` in `73.7m`** (**`10/10` Easy in `69.3s`, `10/10` Medium sweep, `7/10` Hard [`+30 pp` vs `3L`]**, `23/23` non-`tclose` precision) — **`+13.3 pp` over Eris `3L` (`23/30`, `77.8m`) while running `4.1m` faster**.
-  - **Blind MATH-500 (`math_mix25`):** **`25/25 (100.0%)` @ `88.7 t/s`** (`r2`) / `24/25` @ **`95.6 t/s`** (`r3`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`).
 
 ---
 

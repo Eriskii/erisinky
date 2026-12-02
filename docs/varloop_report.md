@@ -104,6 +104,12 @@ This branch (`turbo-varloop`, branched cleanly from `erisinky v0.2.0` / `588b41e
 ### Backwards Compatibility
 All existing `inkling chat`, `run`, `bench`, `serve`, `check-*`, and `inkling-ikv` workflows on stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf` remain untouched. Variable-loop (`1..5`) features activate cleanly via `Engine::load_with_passes(..., Some(5))` / `varloop-bench`.
 
+### Weights & Pre-Trained `.ilora` Patches
+- **Base model & DSpark drafter:** [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) — convert text weights to `Q4_K_M` GGUF (`~16.3 GiB`) and download its bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) as `models/varloop-mtp.safetensors`.
+- **Track-2 KL-GRPO `.ilora` patches (`17.13 MiB`, `rank=8`, zero MoE decode overhead) — Release [`v0.2.0-varloop-r3`](https://github.com/djkz/erisinky/releases/tag/v0.2.0-varloop-r3):**
+  - Coding Champion (`27/30` LCB30): [`varloop_track2_r3_s020.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r3_s020.ilora)
+  - Math + Coding Balanced (`25/25` MATH-500): [`varloop_track2_r2_s016.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r2_s016.ilora)
+
 ### Quick Start (`TML-d24-varloop-research`)
 ```sh
 # 1. Build release binary (Apple Silicon, Metal 4)
