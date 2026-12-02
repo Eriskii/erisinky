@@ -206,6 +206,7 @@ inline void stage_w(device const uchar * wb, constant GSeg & S, uint r0, uint k0
         deq16(wb + (ulong) min(r0 + row, S.nrows - 1) * S.row_bytes, S.wtype, k0 + kk, wv + c * 16);
     }
 }
+#if __METAL_VERSION__ >= 400
 // staged activations (half in TG memory)
 template <int BM, int BN, int BK>
 kernel void kg_s(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant GSeg & S [[buffer(5)]], constant uint & T [[buffer(9)]],
@@ -604,9 +605,10 @@ kernel void kg_mode(device const uchar * W [[buffer(0)]], device float * A [[buf
         threadgroup_barrier(mem_flags::mem_threadgroup);
         buf ^= 1;
     }
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        *(device float4 *) (A + S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]) = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+    for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
+        const short i = q * ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
+        *(device acc_float *) (A + S.out_off + (ulong) (t0 + ix[1]) * S.ldo + r0 + ix[0]) = acc_read(cT, i);
     }
 }
 template [[host_name("kgmode_0_0")]] kernel void kg_mode<0, 0>(device const uchar *, device float *, constant GSeg &, constant uint &, uint2, ushort, ushort);
@@ -639,10 +641,12 @@ template [[host_name("kgpeak_1_0")]] kernel void kg_peak<1, 0>(device float *, c
 template [[host_name("kgpeak_4_0")]] kernel void kg_peak<4, 0>(device float *, constant GSeg &, constant uint &, uint2, ushort);
 
 // ======================= batched-decode MoE & lm_head micro-benchmarks =======================
+#endif // __METAL_VERSION__ >= 400
 struct BatchProbeArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, K, xh_off;
     uint out_off, cnt, nexp, pad;
 };
+#if __METAL_VERSION__ >= 400
 
 // Tensor-core MoE tile with NSG simdgroups (1, 2, 4, 8), BM=64 or 32, MT=8 or 16 tokens per SG.
 template <int NSG, int BM, int MT>
@@ -712,6 +716,7 @@ template [[host_name("kb_tc_4_64_8")]]  kernel void kb_moe_tc<4, 64, 8>(device c
 template [[host_name("kb_tc_1_32_8")]]  kernel void kb_moe_tc<1, 32, 8>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
 template [[host_name("kb_tc_2_32_8")]]  kernel void kb_moe_tc<2, 32, 8>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
 template [[host_name("kb_tc_8_64_16")]] kernel void kb_moe_tc<8, 64, 16>(device const uchar *, device float *, constant BatchProbeArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // Direct quantized Q4_K multi-token matmul (NO TG staging, NO barriers): 1 SG handles 2 rows across NT tokens (half X)
 template <int NT, int NSG>
@@ -803,7 +808,20 @@ kernel void kb_dir_dn(device const uchar * W [[buffer(0)]], device float * A [[b
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 8) {
+            if (a.wtype == 10 || a.wtype == 11 || a.wtype == 12) {
+                half wh0[16], wh1[16];
+                if (a.wtype == 10) { deq16_q2k(rowp, (uint) (ib * 32), wh0); deq16_q2k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else if (a.wtype == 11) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+                const thread half4 * w0 = (const thread half4 *) wh0, * w1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(w0[i]); wv[4 + i] = float4(w1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 8) {
                 device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
                 const float d = float(bq->d);
                 device const packed_char4 * q = (device const packed_char4 *) bq->qs;

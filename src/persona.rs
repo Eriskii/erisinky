@@ -3,7 +3,7 @@
 //! and a local ErisLLM-style HTTP streaming chat WebUI server.
 
 use crate::engine::{
-    Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
+    Engine, MoeGemmHArgs, E, LOOP_END, LOOP_START, N_PHYS, TOPK,
 };
 use crate::metal::{Buf, Enc};
 use crate::multistream::{json_escape, parse_json, JVal};
@@ -379,7 +379,9 @@ impl PersonaAdapter {
             ) else {
                 return MoePair::none();
             };
-            assert_eq!(a13.shape[0], NEXP);
+            assert_eq!(a13.shape[0], eng.geom.nexp, "layer {layer_idx} MoE LoRA expert count mismatch");
+            assert_eq!(b13.shape.get(1).copied(), Some(2 * eng.geom.ff), "layer {layer_idx} MoE LoRA b13 FF mismatch");
+            assert_eq!(a2.shape.get(2).copied(), Some(eng.geom.ff), "layer {layer_idx} MoE LoRA a2 FF mismatch");
             let rank = a13.shape[1] as u32;
             assert!(rank <= 8, "layer {layer_idx} MoE LoRA rank {rank} > 8");
             MoePair {
@@ -389,8 +391,8 @@ impl PersonaAdapter {
                 b2_off: b2.offset as u32,
                 rank,
                 a13_exp_bytes: (rank as usize * E * 2) as u32,
-                b13_exp_bytes: (2 * FF * rank as usize * 2) as u32,
-                a2_exp_bytes: (rank as usize * FF * 2) as u32,
+                b13_exp_bytes: (2 * eng.geom.ff * rank as usize * 2) as u32,
+                a2_exp_bytes: (rank as usize * eng.geom.ff * 2) as u32,
                 b2_exp_bytes: (E * rank as usize * 2) as u32,
             }
         };
@@ -764,8 +766,8 @@ impl PersonaHook {
             r1: m1.rank,
             sel_off,
             x_off,
-            x_stride: if is_w2 { FF as u32 } else { 0 },
-            in_dim: if is_w2 { FF as u32 } else { E as u32 },
+            x_stride: if is_w2 { eng.geom.ff as u32 } else { 0 },
+            in_dim: if is_w2 { eng.geom.ff as u32 } else { E as u32 },
             tmp_off,
             mul_weight: is_w2 as u32,
             scale0: if m0.present() { s0 } else { 0.0 },
@@ -872,7 +874,7 @@ impl PersonaHook {
             inv_off,
             tmp_off,
             t: t as u32,
-            in_dim: FF as u32,
+            in_dim: eng.geom.ff as u32,
             scale0: eff0,
             scale1: eff1,
             pad0: 0,

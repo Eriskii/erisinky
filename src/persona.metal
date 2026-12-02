@@ -323,7 +323,9 @@ kernel void k_moe_gu_lora(
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (a.gu_type == 10u) dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (a.gu_type == 11u) dot_q3k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         if ((la.flags & 1u) != 0u) {
@@ -370,13 +372,30 @@ kernel void k_moe_down_lora(
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_NR] = {0, 0};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
-        device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
-        float4 xv[8];
-        for (int i = 0; i < 8; i++) xv[i] = x4[i];
-        const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    if (a.dn_type == 10u || a.dn_type == 11u || a.dn_type == 12u) {
+        for (int k = 0; k < TOPK; k++) {
+            const int e = (int) A[a.sel_off + k];
+            const float wk = A[a.sel_off + TOPK + k];
+            device const uchar * eb = W + base + (ulong) e * a.dn_expert_bytes;
+            device const uchar * wp[DN_NR];
+            for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
+            float sf[DN_NR] = {0, 0};
+            if (a.dn_type == 10u) dot_q2k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else if (a.dn_type == 11u) dot_q3k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            else dot_q4k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+            for (int rr = 0; rr < DN_NR; rr++) acc[rr] += wk * sf[rr];
+        }
+    } else {
+        const int nb = FF / 32;
+        const int total = TOPK * nb;
+        for (int f = lane; f < total; f += 32) {
+            const int k = f / nb, b = f % nb;
+            device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = x4[i];
+            const int e = (int) A[a.sel_off + k];
+            down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         float y = simd_sum(acc[rr]);
@@ -469,6 +488,7 @@ kernel void k_plora_moe_a13_pf(
     }
 }
 
+#if __METAL_VERSION__ >= 400
 // Prefill grouped MoE gate/up + fused dual per-expert LoRA in registers before SiTU * aw.
 template <int NSG>
 kernel void k_moe_sg_lora(
@@ -515,50 +535,44 @@ kernel void k_moe_sg_lora(
     device half * act = (device half *) (A + a.out_off);
     device const half * b0e = ((la.flags & 1u) != 0u) ? (device const half *) (AD0 + la.b0_off + (ulong) e * la.b0_exp_bytes) : nullptr;
     device const half * b1e = ((la.flags & 2u) != 0u) ? (device const half *) (AD1 + la.b1_off + (ulong) e * la.b1_exp_bytes) : nullptr;
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+        const short i = sg_gate_base(q);
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = ts0 + ix[1];
         if (t < cnt) {
-            float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+            acc_float gt = acc_read(cT, i);
+            acc_float up = acc_read(cT, i + SG_UP_OFFSET);
             const uint rg = cb * 32u + r;
             const uint ru = FF + rg;
             if (b0e != nullptr) {
                 device const float * t0 = A + la.tmp_off + (ulong) (as0 + t) * 16u;
                 for (uint j = 0; j < la.r0; j++) {
                     const float tv = t0[j];
-                    gt.x += float(b0e[(ulong) (rg + 0u) * la.r0 + j]) * tv;
-                    gt.y += float(b0e[(ulong) (rg + 1u) * la.r0 + j]) * tv;
-                    gt.z += float(b0e[(ulong) (rg + 2u) * la.r0 + j]) * tv;
-                    gt.w += float(b0e[(ulong) (rg + 3u) * la.r0 + j]) * tv;
-                    up.x += float(b0e[(ulong) (ru + 0u) * la.r0 + j]) * tv;
-                    up.y += float(b0e[(ulong) (ru + 1u) * la.r0 + j]) * tv;
-                    up.z += float(b0e[(ulong) (ru + 2u) * la.r0 + j]) * tv;
-                    up.w += float(b0e[(ulong) (ru + 3u) * la.r0 + j]) * tv;
+                    for (short d = 0; d < ACC_WIDTH; ++d) {
+                        gt[d] += float(b0e[(ulong) (rg + d) * la.r0 + j]) * tv;
+                        up[d] += float(b0e[(ulong) (ru + d) * la.r0 + j]) * tv;
+                    }
                 }
             }
             if (b1e != nullptr) {
                 device const float * t1 = A + la.tmp_off + (ulong) (as0 + t) * 16u + 8u;
                 for (uint j = 0; j < la.r1; j++) {
                     const float tv = t1[j];
-                    gt.x += float(b1e[(ulong) (rg + 0u) * la.r1 + j]) * tv;
-                    gt.y += float(b1e[(ulong) (rg + 1u) * la.r1 + j]) * tv;
-                    gt.z += float(b1e[(ulong) (rg + 2u) * la.r1 + j]) * tv;
-                    gt.w += float(b1e[(ulong) (rg + 3u) * la.r1 + j]) * tv;
-                    up.x += float(b1e[(ulong) (ru + 0u) * la.r1 + j]) * tv;
-                    up.y += float(b1e[(ulong) (ru + 1u) * la.r1 + j]) * tv;
-                    up.z += float(b1e[(ulong) (ru + 2u) * la.r1 + j]) * tv;
-                    up.w += float(b1e[(ulong) (ru + 3u) * la.r1 + j]) * tv;
+                    for (short d = 0; d < ACC_WIDTH; ++d) {
+                        gt[d] += float(b1e[(ulong) (rg + d) * la.r1 + j]) * tv;
+                        up[d] += float(b1e[(ulong) (ru + d) * la.r1 + j]) * tv;
+                    }
                 }
             }
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
+            const acc_float su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+            const acc_float o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+            *(device acc_half *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = acc_half(o);
         }
     }
 }
 template [[host_name("k_moe_sg8_lora")]] kernel void k_moe_sg_lora<8>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
 template [[host_name("k_moe_sg4_lora")]] kernel void k_moe_sg_lora<4>(device const uchar *, device float *, constant MoeGemmHArgs &, constant PLoraMoeBArgs &, device const uchar *, device const uchar *, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // Stage A2 for prefill: Grid (T, TOPK, 1), TG = 256 (8 simdgroups).
 // Reads acth[slot] (already multiplied by routing weight aw!) and writes t2[slot, 0..16].
@@ -572,7 +586,7 @@ kernel void k_plora_moe_a2_pf(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float xs[1152];
+    threadgroup float xs[FF];
     const uint t = tgp.x, k = tgp.y;
     if (t >= a.T || k >= TOPK) return;
     const uint e = (uint) A[a.sel_off + (ulong) t * 16u + k];

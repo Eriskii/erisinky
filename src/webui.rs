@@ -773,6 +773,17 @@ pub fn run_server(
     init_temp: f32,
     seed: u64,
 ) {
+    if !eng.hgemm {
+        eprintln!("error: multi-stream serve requires Metal 4.0 (macOS 26+)");
+        std::process::exit(1);
+    }
+    if !eng.geom.is_stock_topology() {
+        eprintln!(
+            "error: multi-stream serve requires stock 24L/3-pass topology (got {}L/{}p)",
+            eng.geom.n_phys, eng.geom.n_pass
+        );
+        std::process::exit(1);
+    }
     let adapters = discover_adapters(adapter_path);
     assert!(!adapters.is_empty(), "no .imsa adapter found near {adapter_path}");
     let active_path = adapters[0].path.clone();

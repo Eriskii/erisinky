@@ -148,7 +148,37 @@ kernel void k_moe_dir_gu(device const uchar * W [[buffer(0)]], device float * A 
     const int nb = a.K / 256;
     float sumf[2][NT];
     for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
-    for (int ib = ix; ib < nb; ib += 4) {
+    if (a.wtype == 10 || a.wtype == 11) {
+        const int nb32 = a.K / 32;
+        for (int ib = lane; ib < nb32; ib += 32) {
+            half gh0[16], gh1[16], uh0[16], uh1[16];
+            if (a.wtype == 10) {
+                deq16_q2k(wp[0], (uint) (ib * 32), gh0); deq16_q2k(wp[0], (uint) (ib * 32 + 16), gh1);
+                deq16_q2k(wp[1], (uint) (ib * 32), uh0); deq16_q2k(wp[1], (uint) (ib * 32 + 16), uh1);
+            } else {
+                deq16_q3k(wp[0], (uint) (ib * 32), gh0); deq16_q3k(wp[0], (uint) (ib * 32 + 16), gh1);
+                deq16_q3k(wp[1], (uint) (ib * 32), uh0); deq16_q3k(wp[1], (uint) (ib * 32 + 16), uh1);
+            }
+            const thread half4 * g0 = (const thread half4 *) gh0, * g1 = (const thread half4 *) gh1;
+            const thread half4 * u0 = (const thread half4 *) uh0, * u1 = (const thread half4 *) uh1;
+            float4 wg[8], wu[8];
+            for (int i = 0; i < 4; i++) {
+                wg[i] = float4(g0[i]); wg[4 + i] = float4(g1[i]);
+                wu[i] = float4(u0[i]); wu[4 + i] = float4(u1[i]);
+            }
+            for (int t = 0; t < NT; t++) {
+                device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + (ulong) ib * 32ul);
+                float sg_v = 0.0f, su_v = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    const float4 xv = float4(xp[i]);
+                    sg_v += dot(xv, wg[i]);
+                    su_v += dot(xv, wu[i]);
+                }
+                sumf[0][t] += sg_v;
+                sumf[1][t] += su_v;
+            }
+        }
+    } else for (int ib = ix; ib < nb; ib += 4) {
         float yl[NT][16], yh[NT][16];
         float4 sumy[NT];
         const uint xoff = ib * 256 + 64 * iq + 8 * ir;
@@ -228,7 +258,20 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 2) {
+            if (a.wtype == 10 || a.wtype == 11 || a.wtype == 12) {
+                half wh0[16], wh1[16];
+                if (a.wtype == 10) { deq16_q2k(rowp, (uint) (ib * 32), wh0); deq16_q2k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else if (a.wtype == 11) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+                const thread half4 * w0 = (const thread half4 *) wh0, * w1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(w0[i]); wv[4 + i] = float4(w1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0.0f;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 2) {
                 device const uchar * bp = rowp + (ulong) ib * 18ul;
                 const float d = float(*(device const half *) bp);
                 const ushort4 qa = ushort4(((device const packed_ushort4 *) (bp + 2))[0]);
@@ -295,6 +338,7 @@ struct WoPostArgs {
     uint w_lo, w_hi, row_bytes, wtype, nrows, K, xh_off, out_off;
     uint res_off, has_res, layer_slot, max_batch, convw_t_off, B, seq_cs_off, seq_pos_off;
 };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                          device float * CS [[buffer(4)]], constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
@@ -328,31 +372,33 @@ kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const ucha
     device const uint * seq_cs = META + a.seq_cs_off;
     device const uint * seq_pos = META + a.seq_pos_off;
     device const float * cw = (device const float *) (PB + a.convw_t_off);
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
+        const short i = q * ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = r0 + ix[0], t = t0 + ix[1];
         if (r < a.nrows && t < B) {
             const uint tap0 = seq_pos[t] % 3u;
             const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
             const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
             device float * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
-            const float4 h0 = *(device const float4 *) (hb + (ulong) tap0 * E + r);
-            const float4 h1 = *(device const float4 *) (hb + (ulong) tap1 * E + r);
-            const float4 h2 = *(device const float4 *) (hb + (ulong) tap2 * E + r);
-            const float4 w0 = *(device const float4 *) (cw + 0 * E + r);
-            const float4 w1 = *(device const float4 *) (cw + 1 * E + r);
-            const float4 w2 = *(device const float4 *) (cw + 2 * E + r);
-            const float4 w3 = *(device const float4 *) (cw + 3 * E + r);
-            const float4 y = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            *(device float4 *) (hb + (ulong) tap0 * E + r) = y;
-            float4 o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579f;
-            if (a.has_res) o += *(device const float4 *) (A + a.res_off + (ulong) t * E + r);
-            *(device float4 *) (A + a.out_off + (ulong) t * E + r) = o;
+            const acc_float h0 = *(device const acc_float *) (hb + (ulong) tap0 * E + r);
+            const acc_float h1 = *(device const acc_float *) (hb + (ulong) tap1 * E + r);
+            const acc_float h2 = *(device const acc_float *) (hb + (ulong) tap2 * E + r);
+            const acc_float w0 = *(device const acc_float *) (cw + 0 * E + r);
+            const acc_float w1 = *(device const acc_float *) (cw + 1 * E + r);
+            const acc_float w2 = *(device const acc_float *) (cw + 2 * E + r);
+            const acc_float w3 = *(device const acc_float *) (cw + 3 * E + r);
+            const acc_float y = acc_read(cT, i);
+            *(device acc_float *) (hb + (ulong) tap0 * E + r) = y;
+            acc_float o = (y + w0 * h0 + w1 * h1 + w2 * h2 + w3 * y) * 0.4472135954999579f;
+            if (a.has_res) o += *(device const acc_float *) (A + a.res_off + (ulong) t * E + r);
+            *(device acc_float *) (A + a.out_off + (ulong) t * E + r) = o;
         }
     }
 }
 template [[host_name("k_wo_post_sg8")]] kernel void k_wo_post_sg<8>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 template [[host_name("k_wo_post_sg4")]] kernel void k_wo_post_sg<4>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // ---- Fused MoE expert sum (half yd) + vectorized SoA ring-indexed recurrent post-conv + residual -> f32 out.
 struct MoeCombPostArgs {
@@ -743,6 +789,7 @@ struct PrefixAttnArgs {
     uint qp_off, rp_off, sink_off, mlo_off, relbias_w, seq_pos_off, pad0, pad1, pad2;
 };
 
+#if __METAL_VERSION__ >= 400
 kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * PRE_KV [[buffer(8)]],
                             constant PrefixAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -787,8 +834,8 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
     auto tv0 = tensor(vbase, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
-    ushort cd[4], cr[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    ushort cd[16 / ACC_WIDTH], cr[16 / ACC_WIDTH];
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) { const auto ix = co.get_multidimensional_index(q * ACC_WIDTH); cd[q] = ix[0]; cr[q] = ix[1]; }
 
     float M[4], S[4];
     for (short jj = 0; jj < 4; jj++) {
@@ -868,12 +915,9 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-            const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
-            co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
-            co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
-            co[8] *= r2; co[9] *= r2; co[10] *= r2; co[11] *= r2;
-            co[12] *= r3; co[13] *= r3; co[14] *= r3; co[15] *= r3;
+        for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+            const float scale = sr[cr[q]];
+            for (short d = 0; d < ACC_WIDTH; ++d) co[q * ACC_WIDTH + d] *= scale;
         }
         auto tv = tensor(vbase + (ulong) kc * HD, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
         mm_pv.run(tp, tv, co);
@@ -888,15 +932,16 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
             dst[1] = S[jj] * inv_e8;
         }
     }
-    for (short q = 0; q < 4; ++q) {
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const uint row = cr[q];
         if (row < nq) {
             const uint gr = row0 + row, b_idx = gr / 3, hh = gr % 3, H = g * 3 + hh;
             device float * dst = A + a.mlo_off + (ulong) (b_idx * NH + H) * (HD + 2) + 2 + cd[q];
-            *(device float4 *) dst = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * inv_e8;
+            *(device acc_float *) dst = acc_read(co, q * ACC_WIDTH) * inv_e8;
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Step 3: k_attn_suffix_paged_b: attend to private paged suffix [suf_first .. suf] and merge with (M_pre, L_pre, O_pre).
 kernel void k_attn_suffix_paged_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
@@ -1031,6 +1076,7 @@ struct LmHeadArgs {
     uint B, nvch, vstart, vcount;
 };
 
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant LmHeadArgs & a [[buffer(5)]],
                                uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -1044,10 +1090,12 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
     auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (on ? t0 : 0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
     SGOP(mm);
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
-    ushort qr[4], qt[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = cT.get_multidimensional_index(4 * q); qr[q] = ix[0]; qt[q] = ix[1]; }
-    float bv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    uint  bi[4] = {0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu};
+    constexpr short groups = 16 / ACC_WIDTH;
+    ushort qr[groups], qt[groups];
+    for (short q = 0; q < groups; ++q) { const auto ix = cT.get_multidimensional_index(sg_gate_base(q)); qr[q] = ix[0]; qt[q] = ix[1]; }
+    float bv[groups];
+    uint bi[groups];
+    for (short q = 0; q < groups; ++q) { bv[q] = -INFINITY; bi[q] = 0x7fffffffu; }
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
     const ulong wbase = ulong(a.w_hi) << 32 | a.w_lo;
@@ -1070,17 +1118,17 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
             buf ^= 1;
         }
         if (on) {
-            for (short q = 0; q < 4; ++q) {
+            for (short q = 0; q < groups; ++q) {
                 const uint r_lo = r0 + qr[q], r_hi = r_lo + 32;
-                for (int e = 0; e < 4; e++) {
+                for (int e = 0; e < ACC_WIDTH; e++) {
                     const uint idx = r_lo + e;
                     if (idx < a.n_vocab) {
-                        const float v = cT[4 * q + e];
+                        const float v = cT[sg_gate_base(q) + e];
                         if (v > bv[q] || (v == bv[q] && idx < bi[q])) { bv[q] = v; bi[q] = idx; }
                     }
                     const uint idx2 = r_hi + e;
                     if (idx2 < a.n_vocab) {
-                        const float v2 = cT[4 * q + 16 + e];
+                        const float v2 = cT[sg_gate_base(q) + SG_UP_OFFSET + e];
                         if (v2 > bv[q] || (v2 == bv[q] && idx2 < bi[q])) { bv[q] = v2; bi[q] = idx2; }
                     }
                 }
@@ -1090,7 +1138,7 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
     if (!on) return;
     for (int tt = 0; tt < nt; tt++) {
         float lv = -INFINITY; uint li = 0x7fffffffu;
-        for (short q = 0; q < 4; ++q) {
+        for (short q = 0; q < groups; ++q) {
             if (qt[q] == tt && (bv[q] > lv || (bv[q] == lv && bi[q] < li))) { lv = bv[q]; li = bi[q]; }
         }
         const float mv = simd_max(lv);
@@ -1104,6 +1152,7 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
 }
 template [[host_name("k_lmhead_argmax_sg8")]] kernel void k_lmhead_argmax_sg<8>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_lmhead_argmax_sg4")]] kernel void k_lmhead_argmax_sg<4>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 struct ArgmaxBatchArgs { uint part_off, nvch, out_base, pad; };
 kernel void k_argmax_batch(device float * A [[buffer(2)]], constant ArgmaxBatchArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
@@ -1129,6 +1178,7 @@ kernel void k_argmax_batch(device float * A [[buffer(2)]], constant ArgmaxBatchA
     }
 }
 
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_lmhead_slice_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant LmHeadArgs & a [[buffer(5)]],
                               uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1163,6 +1213,7 @@ kernel void k_lmhead_slice_sg(device const uchar * W [[buffer(0)]], device float
 }
 template [[host_name("k_lmhead_slice_sg8")]] kernel void k_lmhead_slice_sg<8>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort);
 template [[host_name("k_lmhead_slice_sg4")]] kernel void k_lmhead_slice_sg<4>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 struct TopkMergeArgs { uint slice_off, vstart, vcount, topk_off, top_k, first_slice, pad0, pad1; };
 inline uint float_to_ord(float x) {
@@ -1533,6 +1584,7 @@ struct PackedAttnArgs {
     uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
     uint pt_off, qtiles_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, pad0, pad1, pad2;
 };
+#if __METAL_VERSION__ >= 400
 kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                             constant PackedAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1560,8 +1612,8 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
     auto tv0 = tensor(KV, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
-    ushort cd[4], cr[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    ushort cd[16 / ACC_WIDTH], cr[16 / ACC_WIDTH];
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) { const auto ix = co.get_multidimensional_index(q * ACC_WIDTH); cd[q] = ix[0]; cr[q] = ix[1]; }
     float M[4], S[4];
     for (short jj = 0; jj < 4; jj++) {
         const uint j = jj * 8 + sg;
@@ -1613,12 +1665,9 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-            const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
-            co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
-            co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
-            co[8] *= r2; co[9] *= r2; co[10] *= r2; co[11] *= r2;
-            co[12] *= r3; co[13] *= r3; co[14] *= r3; co[15] *= r3;
+        for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+            const float scale = sr[cr[q]];
+            for (short d = 0; d < ACC_WIDTH; ++d) co[q * ACC_WIDTH + d] *= scale;
         }
         auto tv = tensor(vblk, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
         mm_pv.run(tp, tv, co);
@@ -1627,16 +1676,17 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const uint row = cr[q];
         if (row < nq) {
             const ulong o = (ulong) (t0 + row) * (NH * HD) + h * HD + cd[q];
-            const float4 gt = float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o));
-            const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
-            *(device half4 *) (out + o) = half4(v);
+            const acc_float gt = acc_float(*(device const acc_half *) ((device const half *) (A + a.gate_off) + o));
+            const acc_float v = acc_read(co, q * ACC_WIDTH) * sr[row] / (1.0f + exp(-gt));
+            *(device acc_half *) (out + o) = acc_half(v);
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 struct OutMixGatherArgs {
     uint nS, S, s_off[6];
@@ -1687,6 +1737,7 @@ kernel void k_out_mix_gather(device const uchar * PB [[buffer(1)]], device float
 // out[t, r] = pre[t, r] + (W_f16[r, :] . xh[t, :]) + bias[r].
 // Grid: (ceil(B / (16 * NSG)), E / 64, 1), TG = 32 * NSG.
 struct P0BridgeSgArgs { uint pre_off, xh_off, out_off, B; };
+#if __METAL_VERSION__ >= 400
 template <int NSG>
 kernel void k_p0_bridge_sg(device const half * W [[buffer(0)]], device const float * BIAS [[buffer(1)]],
                            device float * A [[buffer(2)]], constant P0BridgeSgArgs & a [[buffer(5)]],
@@ -1726,19 +1777,21 @@ kernel void k_p0_bridge_sg(device const half * W [[buffer(0)]], device const flo
         buf ^= 1;
     }
     if (!on) return;
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
+        const short i = q * ACC_WIDTH;
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = r0 + ix[0], t = t0 + ix[1];
         if (r < (uint) E && t < B) {
-            const float4 y = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 x = *(device const float4 *) (A + a.pre_off + (ulong) t * E + r);
-            const float4 b = *(device const float4 *) (BIAS + r);
-            *(device float4 *) (A + a.out_off + (ulong) t * E + r) = x + y + b;
+            const acc_float y = acc_read(cT, i);
+            const acc_float x = *(device const acc_float *) (A + a.pre_off + (ulong) t * E + r);
+            const acc_float b = *(device const acc_float *) (BIAS + r);
+            *(device acc_float *) (A + a.out_off + (ulong) t * E + r) = x + y + b;
         }
     }
 }
 template [[host_name("k_p0_bridge_sg8")]] kernel void k_p0_bridge_sg<8>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
 template [[host_name("k_p0_bridge_sg4")]] kernel void k_p0_bridge_sg<4>(device const half *, device const float *, device float *, constant P0BridgeSgArgs &, uint2, ushort, ushort);
+#endif // __METAL_VERSION__ >= 400
 
 // ---- Batched Mechanistic Thinking-Only L17-Coda Residual Steering (~0.01 ms; zero dispatch when off).
 // For regular 2-step pipelined batched decode, TOKS[ti] guards <|content_thinking|> / <|end_message|> / <|content_text|>
@@ -1942,6 +1995,7 @@ struct SpecAttnGqaArgs {
     uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
     uint pt_off, seq_p0_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, W, pad0, pad1;
 };
+#if __METAL_VERSION__ >= 400
 kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                               constant SpecAttnGqaArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                               uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1971,8 +2025,8 @@ kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device floa
     auto tv0 = tensor(KV, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
-    ushort cd[4], cr[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    ushort cd[16 / ACC_WIDTH], cr[16 / ACC_WIDTH];
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) { const auto ix = co.get_multidimensional_index(q * ACC_WIDTH); cd[q] = ix[0]; cr[q] = ix[1]; }
     float M[4], S[4];
     for (short jj = 0; jj < 4; jj++) {
         const uint r = jj * 8 + sg;
@@ -2031,12 +2085,9 @@ kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device floa
             if (lane == 0) sr[r] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
-            const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
-            co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
-            co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
-            co[8] *= r2; co[9] *= r2; co[10] *= r2; co[11] *= r2;
-            co[12] *= r3; co[13] *= r3; co[14] *= r3; co[15] *= r3;
+        for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
+            const float scale = sr[cr[q]];
+            for (short d = 0; d < ACC_WIDTH; ++d) co[q * ACC_WIDTH + d] *= scale;
         }
         auto tv = tensor(vblk, dextents<int32_t, 2>(HD, AKP), array<int, 2>({1, HD}));
         mm_pv.run(tp, tv, co);
@@ -2045,18 +2096,19 @@ kernel void k_spec_attn_gqa_h(device const uchar * PB [[buffer(1)]], device floa
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
+    for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const uint row = cr[q];
         if (row < nrows) {
             const uint j = row / 3u;
             const uint h = g * 3u + (row - j * 3u);
             const ulong o = (ulong) (t0 + j) * (NH * HD) + h * HD + cd[q];
-            const float4 gt = float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o));
-            const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
-            *(device half4 *) (out + o) = half4(v);
+            const acc_float gt = acc_float(*(device const acc_half *) ((device const half *) (A + a.gate_off) + o));
+            const acc_float v = acc_read(co, q * ACC_WIDTH) * sr[row] / (1.0f + exp(-gt));
+            *(device acc_half *) (out + o) = acc_half(v);
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Fused Post-Conv + Speculative CS Stash (eliminates 96 separate k_spec_cs_stash dispatches + 96 barriers!)
 struct SpecPostConvArgs {

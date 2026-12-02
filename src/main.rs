@@ -69,7 +69,8 @@ options:
   --dn-q4           on-load GPU repack moe_down (Q8_0/Q5_0 -> MSE Q4_0, ~180ms, saves 2.37 GiB)
   --dn-q4-wht       enable QuaRot block-32 Walsh-Hadamard rotation on moe_down Q4_0 + online act WHT32
   --ws-patch FILE   opt-in LoopCD-calibrated weight-space .ipatch sidecar (default off = lossless)
-  --n-pass N        override recurrent loop passes 1..3 (default 3; use 2 with ws_2pass_loopcd.ipatch)
+  --loops N         recurrent loop passes for variable-loop models (`loop.varying=true` GGUF)
+  --n-pass N        override recurrent loop passes 1..N_PASS (default model loop count; use 2 with ws_2pass_loopcd.ipatch)
   --loop-cd MODE    opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
   --loop-cd-omega F LoopCD contrast strength omega / omega_max (default 0.5)
   --loop-cd-alpha F LoopCD Adaptive Plausibility Constraint threshold alpha in [0,1) (default 0.0; 0.1 = APC)
@@ -116,7 +117,7 @@ struct Opts {
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
     moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
-    ws_patch: String, n_pass: usize,
+    ws_patch: String, loops: Option<usize>, n_pass: Option<usize>,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
 
@@ -140,7 +141,7 @@ fn parse() -> (String, Opts) {
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
                        moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
-                       ws_patch: String::new(), n_pass: engine::N_PASS,
+                       ws_patch: String::new(), loops: None, n_pass: None,
                        loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -184,7 +185,8 @@ fn parse() -> (String, Opts) {
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
-            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.spec_explicit = true; }
+            "--loops" => { o.loops = Some(v().parse().expect("loops")); }
+            "--n-pass" => { o.n_pass = Some(v().parse().expect("n-pass")); o.spec_explicit = true; }
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
             "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
@@ -400,7 +402,7 @@ fn apply_turbo_opts(
     ds.draft_temp_scale = dt;
     eng.verify_moe.set(moe);
     if let Some(p) = pool { p.verify_moe = moe; }
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    eng.n_pass_override.set(o.n_pass.unwrap_or(eng.geom.n_pass).clamp(1, eng.geom.n_pass));
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
         models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
@@ -417,7 +419,7 @@ fn apply_turbo_opts(
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
                 is_p0 = true;
-            } else if o.n_pass == engine::N_PASS {
+            } else if o.n_pass.is_none() {
                 eng.n_pass_override.set(2);
             }
         }
@@ -544,7 +546,7 @@ fn ensure_dspark_if_enabled(o: &mut Opts) {
 }
 
 fn run(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let tc_tag = apply_think_compress_opts(o, &eng, &tk);
@@ -604,7 +606,7 @@ fn run(o: &Opts) {
 }
 
 fn chat(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let tc_tag = apply_think_compress_opts(o, &eng, &tk);
@@ -714,7 +716,7 @@ fn chat(o: &Opts) {
 }
 
 fn bench(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
@@ -723,43 +725,49 @@ fn bench(o: &Opts) {
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
     if o.dspark_on {
-        let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
-        let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
-        let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
-        if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
-        if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
-        let temp = if o.temp_set { o.temp } else { 0.0 };
-        let mut rng = o.seed;
-        // warm-up pass
-        if use_dn_q4 { eng.set_moe_down_q4(false); }
-        let f_w = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks[..toks.len().min(64)], temp, o.top_p, o.top_k, &mut rng);
-        if use_dn_q4 { eng.set_moe_down_q4(true); }
-        let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
-        // timed pass
-        if use_dn_q4 { eng.set_moe_down_q4(false); }
-        let t_pf = std::time::Instant::now();
-        let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
-        let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
-        if use_dn_q4 { eng.set_moe_down_q4(true); }
-        let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
-        let mut sam = spec::DualSamDrafter::new(6, sam_k);
-        sam.add_static_tokens(&toks);
-        sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
-        let (gen, st) = dspark::generate_spec_dense(
-            &eng, &mut ds, if temp <= 0.0 { Some(&mut sam) } else { None },
-            toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
-            |t| t != tk.eos,
-        );
-        let ns = st.steps.max(1) as f64;
-        println!(
-            "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
-            toks.len(), pf_ms, toks.len() as f64 / (pf_ms * 1e-3),
-            gen.len(), st.total_wall_ms, st.tok_per_sec(),
-            st.mean_accept_len(), st.accept_rate() * 100.0,
-            if eff_k == 0 { "auto".to_string() } else { eff_k.to_string() },
-            st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns, st.sam_hits,
-        );
-        return;
+        match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
+            Ok(mut ds) => {
+                let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+                let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
+                if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
+                if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
+                let temp = if o.temp_set { o.temp } else { 0.0 };
+                let mut rng = o.seed;
+                // warm-up pass
+                if use_dn_q4 { eng.set_moe_down_q4(false); }
+                let f_w = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks[..toks.len().min(64)], temp, o.top_p, o.top_k, &mut rng);
+                if use_dn_q4 { eng.set_moe_down_q4(true); }
+                let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
+                // timed pass
+                if use_dn_q4 { eng.set_moe_down_q4(false); }
+                let t_pf = std::time::Instant::now();
+                let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
+                let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+                if use_dn_q4 { eng.set_moe_down_q4(true); }
+                let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
+                let mut sam = spec::DualSamDrafter::new(6, sam_k);
+                sam.add_static_tokens(&toks);
+                sam.prime_cursors(&toks[toks.len().saturating_sub(32)..]);
+                let (gen, st) = dspark::generate_spec_dense(
+                    &eng, &mut ds, if temp <= 0.0 { Some(&mut sam) } else { None },
+                    toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
+                    |t| t != tk.eos,
+                );
+                let ns = st.steps.max(1) as f64;
+                println!(
+                    "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
+                    toks.len(), pf_ms, toks.len() as f64 / (pf_ms * 1e-3),
+                    gen.len(), st.total_wall_ms, st.tok_per_sec(),
+                    st.mean_accept_len(), st.accept_rate() * 100.0,
+                    if eff_k == 0 { "auto".to_string() } else { eff_k.to_string() },
+                    st.draft_ms / ns, st.verify_ms / ns, (st.ingest_ms + st.commit_ms) / ns, st.sam_hits,
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[inkling] DSpark drafter unavailable ({e}); benchmarking standalone decode");
+            }
+        }
     }
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
@@ -790,7 +798,7 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 }
 
 fn check(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
@@ -862,7 +870,7 @@ fn stats(name: &str, v: &[f32]) {
 }
 
 fn debug(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(&o.prompt, true);
@@ -886,14 +894,14 @@ fn debug(o: &Opts) {
     stats("attn_g", &eng.arena(ar.attn_g, 3072));
     stats("ffn_inp", &eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E));
     stats("fin", &eng.arena(ar.fin, engine::E));
-    stats("rlog", &eng.arena(ar.rlog, 128));
+    stats("rlog", &eng.arena(ar.rlog, eng.geom.nexp));
     stats("sel", &eng.arena(ar.sel, 16));
-    stats("act", &eng.arena(ar.act, 8 * 1152));
+    stats("act", &eng.arena(ar.act, 8 * eng.geom.ff));
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
 }
 
 fn prof(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     let vary = std::env::var("INK_VARY").is_ok();
@@ -922,7 +930,7 @@ fn prof(o: &Opts) {
 }
 
 fn prof_pf(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     eng.set_tokens(0, &(0..8192).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
@@ -967,7 +975,7 @@ fn prof_pf(o: &Opts) {
 
 /// dev: greedy-generate and log tokens + per-layer expert routing of every step (for speculation analysis)
 fn routes(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -993,7 +1001,7 @@ fn routes(o: &Opts) {
 
 /// dev: cost of a batched pass of T tokens vs one decode step
 fn vcost(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = Engine::load_loops(&o.model, o.ctx, o.loops);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
@@ -1045,10 +1053,19 @@ fn main() {
         "vcost" => vcost(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
-            let eng = Engine::load(&o.model, 4096);
-
-            println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
-            println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
+            let eng = Engine::load_loops(&o.model, 4096, o.loops);
+            let gu_k = match eng.layers[0].gu.ty {
+                inkling::gguf::T_Q2_K => "k_moe_gu_q2k",
+                inkling::gguf::T_Q3_K => "k_moe_gu_q3k",
+                _ => "k_moe_gu",
+            };
+            let dn_k = match eng.layers[0].dn.ty {
+                inkling::gguf::T_Q2_K => "k_moe_down_q2k",
+                inkling::gguf::T_Q3_K => "k_moe_down_q3k",
+                _ => "k_moe_down",
+            };
+            println!("{gu_k:<14} (prod): {:6.1} GB/s", eng.kbench_moe(gu_k, (eng.geom.ff / 4, 8), 128));
+            println!("{dn_k:<14} (prod): {:6.1} GB/s", eng.kbench_moe(dn_k, (engine::E / 4, 1), 64));
         }
         "kgemm" => {
             let eng = Engine::load(&o.model, 4096);
@@ -1464,7 +1481,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     if o.dn_q4 || o.dn_q4_wht { dn_q4 = true; }
 
     eng.verify_moe.set(moe);
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    eng.n_pass_override.set(o.n_pass.unwrap_or(eng.geom.n_pass).clamp(1, eng.geom.n_pass));
 
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
@@ -1480,7 +1497,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
         if let Some(ref br) = patch.bridge {
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
-            } else if o.n_pass == engine::N_PASS {
+            } else if o.n_pass.is_none() {
                 eng.n_pass_override.set(2);
             }
         }
@@ -1498,7 +1515,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
         parts.push(format!("turbo={turbo_str}"));
     }
     if eng.skip_pass0.get() { parts.push("2P-P0Bridge".into()); }
-    else if eng.n_pass_override.get() != engine::N_PASS { parts.push(format!("{}P", eng.n_pass_override.get())); }
+    else if eng.n_pass_override.get() != eng.geom.n_pass { parts.push(format!("{}P", eng.n_pass_override.get())); }
     if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if eng.per_stage_moe.get().is_some() { parts.push("stage-mass".into()); }
     else {
@@ -1869,6 +1886,17 @@ fn prof_batch(o: &Opts) {
 
 fn run_multistream(o: &Opts) {
     let eng = Engine::load(&o.model, 64);
+    if !eng.hgemm {
+        eprintln!("error: multistream requires Metal 4.0 (macOS 26+)");
+        std::process::exit(1);
+    }
+    if !eng.geom.is_stock_topology() {
+        eprintln!(
+            "error: multistream requires stock 24L/3-pass topology (got {}L/{}p)",
+            eng.geom.n_phys, eng.geom.n_pass
+        );
+        std::process::exit(1);
+    }
     let tk = Tokenizer::load(&eng.g);
     let adapter = MsAdapter::load(&eng, &o.adapter).unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -2747,8 +2775,8 @@ fn run_bench_verify(o: &Opts) {
         for &tt in &[2usize, 3, 4, 5, 6, 8] {
             let mut hist = [0usize; 9];
             let mut u_sum = 0usize;
-            for l in 0..engine::N_SLOT {
-                let mut cnt = [0u8; engine::NEXP];
+            for l in 0..eng.geom.n_slot {
+                let mut cnt = vec![0u8; eng.geom.nexp];
                 for i in 0..tt {
                     for &e in &per_tok_routes[i][l] { cnt[e as usize] += 1; }
                 }
@@ -2756,7 +2784,7 @@ fn run_bench_verify(o: &Opts) {
                     if c > 0 { u_sum += 1; hist[c as usize] += 1; }
                 }
             }
-            let u_avg = u_sum as f64 / engine::N_SLOT as f64;
+            let u_avg = u_sum as f64 / eng.geom.n_slot as f64;
             let gb = (u_avg * 48.0 * 5.06e6 + 1.30e9) / 1e9;
             println!("  [Real routes T={tt}] u(T)={u_avg:.2} exp/L ({gb:.2} GB, DRAM floor @285GB/s={:.1}ms) | cnt[1..=8]={:?}",
                      gb / 285.0 * 1e3, &hist[1..=tt]);
@@ -3476,8 +3504,8 @@ fn run_bench_turbo(o: &Opts) {
     let mut dn_types = std::collections::BTreeMap::<&str, usize>::new();
     let mut wv_types = std::collections::BTreeMap::<&str, usize>::new();
     for l in &eng.layers {
-        dn_bytes += (l.dn.expert_bytes as usize) * engine::NEXP;
-        gu_bytes += (l.gu.expert_bytes as usize) * engine::NEXP;
+        dn_bytes += (l.dn.expert_bytes as usize) * eng.geom.nexp;
+        gu_bytes += (l.gu.expert_bytes as usize) * eng.geom.nexp;
         qkv_bytes += (l.wq.rows as usize) * (l.wq.row_bytes as usize)
             + (l.wgate.rows as usize) * (l.wgate.row_bytes as usize)
             + (l.wk.rows as usize) * (l.wk.row_bytes as usize)

@@ -200,8 +200,10 @@ pub(crate) struct DecodeArena {
 }
 
 impl DecodeArena {
-    fn new(cap: usize, n_vocab: usize, need_slice: bool, need_packed: bool) -> DecodeArena {
+    fn new(cap: usize, n_vocab: usize, need_slice: bool, need_packed: bool, geom: crate::engine::ModelGeom) -> DecodeArena {
         let cap = cap.max(1);
+        let nexp = geom.nexp;
+        let ff = geom.ff;
         let mut o = 0u32;
         let take = |o: &mut u32, n: usize| -> u32 { let r = *o; *o += (n.div_ceil(64) * 64) as u32; r };
         let mut d = DecodeArena { cap, max_split: if cap < 8 { 16 } else { 4 }, ..Default::default() };
@@ -237,19 +239,19 @@ impl DecodeArena {
         let ffn_gain_o = take(&mut of, cap * E);
         let ffn_gh = take(&mut of, cap * 32);
         d.fh = take(&mut of, cap * E / 2);
-        d.rlog = take(&mut of, cap * NEXP);
+        d.rlog = take(&mut of, cap * nexp);
         d.sel = take(&mut of, cap * 16);
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
         d.tl = [
-            take(&mut of, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
+            take(&mut of, (cap * TOPK / 128 + nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
         ];
         d.ind = take(&mut of, 64);
-        d.acth = take(&mut of, cap * TOPK * FF / 2);
+        d.acth = take(&mut of, cap * TOPK * ff / 2);
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead once moe_gu finishes, before moe_down writes yd!
         d.ffn_y = if need_packed { take(&mut of, cap * E) } else { 0 };
@@ -501,10 +503,18 @@ impl<'a> BatchEngine<'a> {
         eng: &'a Engine, max_batch: usize, max_ctx: usize,
         init_swa_pages: usize, init_full_pages: usize, need_slice: bool, max_mem_bytes: usize,
     ) -> Result<BatchEngine<'a>, String> {
-        assert!(eng.hgemm, "batched engine requires the M5 fp16 tensor path (hgemm)");
+        if !eng.hgemm {
+            return Err("batched engine requires the validated fp16 tensor path (Metal 4.0)".into());
+        }
+        if !eng.geom.is_stock_topology() {
+            return Err(format!(
+                "BatchEngine requires 24-layer 3-pass topology (48 slots / 8 full), got {}L/{}p ({} slots / {} full)",
+                eng.geom.n_phys, eng.geom.n_pass, eng.geom.n_slot, eng.geom.n_full
+            ));
+        }
         let max_batch = max_batch.max(1);
         let max_full_blks = max_ctx.div_ceil(KV_BLK).max(1);
-        let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);
+        let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false, eng.geom);
         let ml = MetaLayout::new(max_batch, max_full_blks);
 
         let cs_bytes = max_batch * CS_SEQ_ELEMS * 4;
@@ -559,7 +569,7 @@ impl<'a> BatchEngine<'a> {
             || (need_packed && self.da.wo_y == 0);
         if !need_grow { return; }
         let new_cap = cap.max(self.da.cap);
-        let da = DecodeArena::new(new_cap, self.eng.n_vocab, need_slice || self.da.slice_buf != 0, need_packed || self.da.wo_y != 0);
+        let da = DecodeArena::new(new_cap, self.eng.n_vocab, need_slice || self.da.slice_buf != 0, need_packed || self.da.wo_y != 0, self.eng.geom);
         let new_bytes = da.end as usize * 4;
         let other = self.kv_bytes() + self.cs_bytes() + self.meta_bytes();
         assert!(other + new_bytes <= self.max_mem_bytes,
@@ -574,7 +584,7 @@ impl<'a> BatchEngine<'a> {
     fn shrink_arena(&mut self, cap: usize, need_slice: bool) {
         let cap = cap.max(1);
         if self.da.cap <= cap && self.da.wo_y == 0 && (need_slice || self.da.slice_buf == 0) { return; }
-        let da = DecodeArena::new(cap, self.eng.n_vocab, need_slice, false);
+        let da = DecodeArena::new(cap, self.eng.n_vocab, need_slice, false, self.eng.geom);
         self.act = self.eng.gpu.buffer(da.end as usize * 4);
         self.da = da;
     }
@@ -813,8 +823,10 @@ impl<'a> BatchEngine<'a> {
 
     fn moe_4class(&self, e: &Enc, l: &Layer, ip: usize, slot: usize, t: usize, is_decode: bool) {
         let d = self.da;
+        let nexp = self.eng.geom.nexp;
+        let ff = self.eng.geom.ff;
         // router -> rlog
-        self.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
+        self.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, nexp as u32, E as u32, d.fh, d.rlog)], t);
         let moe_eff = if is_decode {
             self.eng.per_stage_moe.get().map_or(self.eng.verify_moe.get(), |arr| arr[stage_of_slot(slot)])
         } else {
@@ -827,7 +839,7 @@ impl<'a> BatchEngine<'a> {
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: d.tl,
         };
@@ -841,8 +853,8 @@ impl<'a> BatchEngine<'a> {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                    wtype: l.gu.ty, nrows: (2 * ff) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    out_off: d.acth, ldo: ff as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
                 e.pso(&self.eng.gpu.pso(name));
                 e.bytes(&g, 5);
@@ -856,18 +868,18 @@ impl<'a> BatchEngine<'a> {
             let use_wht32 = is_decode && dn_q4_ref.as_ref().is_some_and(|v| v.active && v.wht32 && ((v.layer_mask & (1u32 << ip)) != 0));
             if use_wht32 {
                 let wa = Wht32ActArgs {
-                    xh_off: d.acth, nrows: (t * TOPK) as u32, k: FF as u32,
+                    xh_off: d.acth, nrows: (t * TOPK) as u32, k: ff as u32,
                     pad0: d.ind + (2 * NTC_B * 4) as u32,
                 };
                 e.pso(&self.eng.gpu.pso("k_wht32_act"));
                 e.bytes(&wa, 5);
-                e.dispatch((FF / 32, t * TOPK, 1), 32);
+                e.dispatch((ff / 32, t * TOPK, 1), 32);
                 e.barrier();
             }
             let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
                 let st = dn_q4_ref.as_ref().unwrap();
                 e.buf(&st.buf, 0, 0);
-                let rb = ((FF / 32) * 18) as u32;
+                let rb = ((ff / 32) * 18) as u32;
                 (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
             } else {
                 (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
@@ -875,7 +887,7 @@ impl<'a> BatchEngine<'a> {
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
                     w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                    wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    wtype: w_ty, nrows: E as u32, k: ff as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&self.eng.gpu.pso(name));
@@ -1253,7 +1265,7 @@ impl<'a> BatchEngine<'a> {
             let act_budget = self.max_mem_bytes.saturating_sub(non_act);
             let mut chunk_lim = self.eng.chunk.min(short_toks.max(64));
             while chunk_lim > 64 {
-                let da = DecodeArena::new(chunk_lim, self.eng.n_vocab, need_slice, true);
+                let da = DecodeArena::new(chunk_lim, self.eng.n_vocab, need_slice, true, self.eng.geom);
                 if da.end as usize * 4 <= act_budget { break; }
                 chunk_lim /= 2;
             }

@@ -15,6 +15,8 @@ pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pub accumulator_width: usize,
+    pub metal4: bool,
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     psos: std::cell::RefCell<HashMap<String, Pso>>,
 }
@@ -23,24 +25,52 @@ impl Gpu {
     pub fn new(src: &str, kernels: &[&str]) -> Gpu {
         let dev = MTLCreateSystemDefaultDevice().expect("no Metal device");
         let queue = dev.newCommandQueue().expect("queue");
-        let opts = MTLCompileOptions::new();
-        opts.setMathMode(MTLMathMode::Fast);
-        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
-        let lib = dev
-            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
-            .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
-        let g = Gpu { dev, queue, lib, psos: Default::default() };
-        for k in kernels { g.pso(k); }
+        // Apple10 (M5) lays out 4 contiguous rows/lane in cooperative tensors; Apple7/8/9 (M1-M4) lay out 2.
+        let accumulator_width = if dev.supportsFamily(MTLGPUFamily::Apple10) { 4 } else { 2 };
+        let src = format!("#define INK_ACC_WIDTH {accumulator_width}\n{src}");
+        let force_m3 = std::env::var("INK_METAL3").is_ok();
+        let try_m4 = !force_m3 && dev.supportsFamily(MTLGPUFamily::Metal4);
+        let compile = |ver: MTLLanguageVersion| {
+            let opts = MTLCompileOptions::new();
+            opts.setMathMode(MTLMathMode::Fast);
+            opts.setLanguageVersion(ver);
+            dev.newLibraryWithSource_options_error(&NSString::from_str(&src), Some(&opts))
+        };
+        // Prefer Metal 4.0 (macOS 26+); fall back cleanly to race-free Metal 3.2 (macOS 15 Sequoia)
+        // which retains both MTLMathMode::Fast and device-scope atomic fences in last_tg().
+        let (metal4, lib) = if try_m4 {
+            match compile(MTLLanguageVersion::Version4_0) {
+                Ok(l) => (true, l),
+                Err(_) => (
+                    false,
+                    compile(MTLLanguageVersion::Version3_2)
+                        .unwrap_or_else(|e| panic!("Metal 3.2 fallback compile failed:\n{}", e.localizedDescription())),
+                ),
+            }
+        } else {
+            (
+                false,
+                compile(MTLLanguageVersion::Version3_2)
+                    .unwrap_or_else(|e| panic!("Metal 3.2 compile failed:\n{}", e.localizedDescription())),
+            )
+        };
+        let g = Gpu { dev, queue, accumulator_width, metal4, lib, psos: Default::default() };
+        for k in kernels {
+            if metal4 || g.lib.newFunctionWithName(&NSString::from_str(k)).is_some() {
+                g.pso(k);
+            }
+        }
         g
     }
 
-    /// Compile an auxiliary Metal 4 library on this device and return pre-built pipeline states.
+    /// Compile an auxiliary Metal library on this device and return pre-built pipeline states.
     pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
+        let src = format!("#define INK_ACC_WIDTH {}\n{src}", self.accumulator_width);
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Fast);
-        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        opts.setLanguageVersion(if self.metal4 { MTLLanguageVersion::Version4_0 } else { MTLLanguageVersion::Version3_2 });
         let lib = self.dev
-            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal aux compile failed:\n{}", e.localizedDescription()));
         let mut out = HashMap::new();
         for &name in kernels {

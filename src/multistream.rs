@@ -4,8 +4,8 @@
 
 use crate::engine::{
     slot_of, CtrlBArgs, CtrlBJob, Engine, GemmHArgs, HSeg, Layer, LoopW, MixJob, MoeGemmHArgs,
-    ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH,
-    NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
+    ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, HD, LOOP_END, LOOP_START, NCH,
+    NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::metal::{Buf, Enc};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
@@ -857,7 +857,9 @@ struct MsArena {
 }
 
 impl MsArena {
-    fn new(n_vocab: usize) -> MsArena {
+    fn new(n_vocab: usize, geom: crate::engine::ModelGeom) -> MsArena {
+        let nexp = geom.nexp;
+        let ff = geom.ff;
         let mut o = 0u32;
         let take = |o: &mut u32, n: usize| -> u32 {
             let r = *o;
@@ -902,19 +904,19 @@ impl MsArena {
         // FFN scratch
         a.fin = take(&mut o, cap * E);
         a.fh = take(&mut o, cap * E / 2);
-        a.rlog = take(&mut o, cap * NEXP);
+        a.rlog = take(&mut o, cap * nexp);
         a.sel = take(&mut o, cap * 16);
         a.perm = take(&mut o, cap * TOPK);
         a.inv = take(&mut o, cap * TOPK);
         a.aw = take(&mut o, cap * TOPK);
         a.tl = [
-            take(&mut o, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
+            take(&mut o, (cap * TOPK / 128 + nexp + 1) * 4),
+            take(&mut o, (nexp + 1) * 4),
+            take(&mut o, (nexp + 1) * 4),
+            take(&mut o, (nexp + 1) * 4),
         ];
         a.ind = take(&mut o, 64);
-        a.acth = take(&mut o, cap * TOPK * FF / 2);
+        a.acth = take(&mut o, cap * TOPK * ff / 2);
         a.xgh = take(&mut o, cap * TOPK * E / 2);
         a.yd = a.xgh;
 
@@ -1113,12 +1115,18 @@ const META_KVW_OFF: u32 = 32;
 
 impl<'a> MsEngine<'a> {
     pub fn new(eng: &'a Engine, adapter: MsAdapter, max_kv: usize) -> MsEngine<'a> {
+        assert!(eng.hgemm, "MsEngine (multistream / serve) requires the validated fp16 tensor path (Metal 4.0)");
+        assert!(
+            eng.geom.is_stock_topology(),
+            "MsEngine requires 24-layer 3-pass topology (48 slots / 8 full), got {}L/{}p",
+            eng.geom.n_phys, eng.geom.n_pass
+        );
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
-        let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
+        let n_swa = eng.geom.n_swa;
+        let n_full = eng.geom.n_full;
 
-        let arena = MsArena::new(eng.n_vocab);
+        let arena = MsArena::new(eng.n_vocab, eng.geom);
         let act = eng.gpu.buffer(arena.total as usize * 4);
         let cs_pool = eng.gpu.buffer(N_SLOT * MS_CHANNELS * 3 * NCH * 4);
         let kv_swa = eng.gpu.buffer(n_swa * 2 * NKV * init_cap * HD * 2);
@@ -1492,7 +1500,9 @@ impl<'a> MsEngine<'a> {
 
     fn moe_4class(&self, e: &Enc, l: &Layer, m: usize) {
         let d = self.arena;
-        self.gemm_h(e, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], m);
+        let nexp = self.eng.geom.nexp;
+        let ff = self.eng.geom.ff;
+        self.gemm_h(e, &[Engine::hseg_pb(l.router, nexp as u32, E as u32, d.fh, d.rlog)], m);
         let ta = TopkBArgs {
             logits_off: d.rlog,
             bias_off: l.exp_bias,
@@ -1509,7 +1519,7 @@ impl<'a> MsEngine<'a> {
             inv_off: d.inv,
             aw_off: d.aw,
             ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: d.tl,
         };
@@ -1547,13 +1557,13 @@ impl<'a> MsEngine<'a> {
                 expert_bytes: l.gu.expert_bytes as u32,
                 row_bytes: l.gu.row_bytes,
                 wtype: l.gu.ty,
-                nrows: (2 * FF) as u32,
+                nrows: (2 * ff) as u32,
                 k: E as u32,
                 xh_off: d.xgh,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.acth,
-                ldo: FF as u32,
+                ldo: ff as u32,
                 situ: 1,
                 aw_off: d.aw,
                 beta: self.eng.situ_beta,
@@ -1573,7 +1583,7 @@ impl<'a> MsEngine<'a> {
                 row_bytes: l.dn.row_bytes,
                 wtype: l.dn.ty,
                 nrows: E as u32,
-                k: FF as u32,
+                k: ff as u32,
                 xh_off: d.acth,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,

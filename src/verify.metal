@@ -2037,6 +2037,7 @@ template [[host_name("k_mv_t_bw_8")]] kernel void k_mv_t_bw<8>(device const ucha
 // - 4x more TGs than k_gemm_sg4 (144 TGs for wo, ~640 TGs for qkv) -> saturates all 20 M5 Pro GPU cores!
 // - 100% bit-exact identical across ALL T in 1..8!
 // Grid: (1, total_tiles_16, 1), TG = 32 (1 SG).
+#if __METAL_VERSION__ >= 400
 kernel void k_gemm_tc16(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
                         device float * A [[buffer(2)]], constant GemmHArgs & args [[buffer(5)]],
                         uint2 tgq [[threadgroup_position_in_grid]],
@@ -2090,6 +2091,7 @@ kernel void k_gemm_tc16(device const uchar * W [[buffer(0)]], device const uchar
     auto tC = tensor(A + S.out_off + r0, dextents<int32_t, 2>(min(BM, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
     cT.store(tC);
 }
+#endif // __METAL_VERSION__ >= 400
 
 // ---- BK=64 weight tile staging into threadgroup half4 sa_row_h4[16] (64 half weights per row).
 // Eliminates 2x duplicate Q4_K/Q5_0/Q6_K/Q8_0 loads AND halves matmul2d + simdgroup_barrier counts!
@@ -2179,6 +2181,19 @@ inline void wstage64(device const uchar * wr, uint wtype, uint k0, uint hp, bool
             d0[i] = half4(float4(q0) * df0);
             d1[i] = half4(float4(q1) * df1);
         }
+    } else if (wtype == 10u || wtype == 11u) {
+        half wh0[16], wh1[16];
+        if (wtype == 10u) {
+            deq16_q2k(wr, k0 + hp * 32u, wh0);
+            deq16_q2k(wr, k0 + hp * 32u + 16u, wh1);
+        } else {
+            deq16_q3k(wr, k0 + hp * 32u, wh0);
+            deq16_q3k(wr, k0 + hp * 32u + 16u, wh1);
+        }
+        const thread half4 * w0 = (const thread half4 *) wh0;
+        const thread half4 * w1 = (const thread half4 *) wh1;
+        threadgroup half4 * dst = sa_row_h4 + hp * 8u;
+        for (int i = 0; i < 4; i++) { dst[i] = w0[i]; dst[4 + i] = w1[i]; }
     } else {
         device const packed_ushort4 * p = (device const packed_ushort4 *) ((device const ushort *) wr + k0 + hp * 32u);
         threadgroup half4 * dst = sa_row_h4 + hp * 8u;
@@ -2262,6 +2277,7 @@ inline void q4k_unpack_pair(float hd, float hm, uint3 sc3, uint4 raw, uint pair,
     d1[3] = half4(fma(float4(as_type<uchar4>(hi.w)), df1, -mf1));
 }
 
+#if __METAL_VERSION__ >= 400
 // High-occupancy BK=64 Tensor-Core Small-T Segmented GEMM (NSG independent SGs/TG, Split-K via args.pad0!).
 // Software-pipelines full 256-weight Q4_K superblocks into registers -> overlaps DRAM fetch with matmul2d at 2 KiB TG SRAM!
 // Grid: (nsplit, total_tiles, 1) where tile_start counts nrows.div_ceil(16 * NSG), TG = 32 * NSG.
@@ -2686,6 +2702,20 @@ inline void wstage128_coal(device const uchar * base0, uint row_bytes, uint wtyp
             const int4 q = int4(((l4 >> s4) & 0xFu) | (((h4 >> s2) & 3u) << 4)) - 32;
             sa4[rr * 32u + g * 8u + sub] = half4(float4(q) * df);
         }
+    } else if (wtype == 10u || wtype == 11u) {
+        const uint rr_pair = lane >> 3, sub8 = lane & 7u;
+        for (uint b = 0u; b < 4u; b++) {
+            const uint rr = b * 4u + rr_pair;
+            const uint wrow = (situ_ff != 0u) ? ((rr < 8u) ? (cb8 + rr) : (situ_ff + cb8 + (rr - 8u)))
+                                              : min(r0 + rr, nrows_clamp);
+            device const uchar * wr = base0 + (ulong) wrow * row_bytes;
+            half wh[16];
+            if (wtype == 10u) deq16_q2k(wr, k0 + sub8 * 16u, wh);
+            else deq16_q3k(wr, k0 + sub8 * 16u, wh);
+            const thread half4 * w4 = (const thread half4 *) wh;
+            threadgroup half4 * dst = sa4 + rr * 32u + sub8 * 4u;
+            for (int i = 0; i < 4; i++) dst[i] = w4[i];
+        }
     } else {
         for (uint rr = 0u; rr < 16u; rr++) {
             const uint wrow = (situ_ff != 0u) ? ((rr < 8u) ? (cb8 + rr) : (situ_ff + cb8 + (rr - 8u)))
@@ -2949,6 +2979,7 @@ kernel void k_moe_tc16_bk64_db(device const uchar * W [[buffer(0)]], device floa
         }
     }
 }
+#endif // __METAL_VERSION__ >= 400
 
 // Bit-exact zero-spill bitwise Q4_K MoE gate_up + SiTU * aw for class 2 (cnt in 3..8)!
 // Loads each Q4_K superblock ONCE per row (gate, then up) and reuses across all cnt tokens from L1!
@@ -3272,8 +3303,8 @@ kernel void k_topk_route_v3(device const uchar * PB [[buffer(1)]], device float 
         float pr[4], sel[4];
         for (int i = 0; i < 4; i++) {
             const int e = lane * 4 + i;
-            pr[i] = sigm(lg[e]);
-            sel[i] = pr[i] + bias[e];
+            if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+            else { pr[i] = 0.0f; sel[i] = -INFINITY; }
         }
         float wsum = 0.0f, myw = 0.0f;
         int myid = 0;
@@ -3770,6 +3801,7 @@ inline void q4k_unpack_pair_4l(float hd, float hm, uint3 sc3, uint2 raw, uint pa
     d1[1] = half4(fma(float4(as_type<uchar4>(hi.y)), df1, -mf1));
 }
 
+#if __METAL_VERSION__ >= 400
 kernel void k_moe_tc16_bk64_4l(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
                                constant MoeGemmHArgs & a [[buffer(5)]],
                                uint2 tgq [[threadgroup_position_in_grid]],
@@ -3965,6 +3997,7 @@ kernel void k_gemm_tc16_bk64_4l(device const uchar * W [[buffer(0)]], device con
     auto tC = tensor(A + out_base + r0, dextents<int32_t, 2>(min(BM, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
     cT.store(tC);
 }
+#endif // __METAL_VERSION__ >= 400
 
 // ============================================================================================================
 // 11. 100%-Lane-Utilized Unified Register-Direct MoE (4 lanes/row x 8 rows/SG, ZERO gather, ZERO spills!)
@@ -4471,13 +4504,13 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
             #undef RT_ACC
         }
     }
-    #define RT_ST(ti, sf) do { const float y = simd_sum(sf); if (lane == 0 && (ti) < T) A[a.logits_off + (ulong) (ti) * NEXP + row] = y; } while (0)
+    #define RT_ST(ti, sf) do { const float y = simd_sum(sf); if (lane == 0 && (ti) < T && row < (uint) NEXP) A[a.logits_off + (ulong) (ti) * NEXP + row] = y; } while (0)
     RT_ST(0u, s0); RT_ST(1u, s1); RT_ST(2u, s2); RT_ST(3u, s3);
     if (T > 4u) { RT_ST(4u, s4); RT_ST(5u, s5); RT_ST(6u, s6); RT_ST(7u, s7); }
     #undef RT_ST
 
     threadgroup uint flag;
-    if (!last_tg(CTR + a.ctr, 32u, tid, &flag)) return;
+    if (!last_tg(CTR + a.ctr, (uint) (NEXP / 4), tid, &flag)) return;
 
     threadgroup atomic_uint cnt[NEXP];
     threadgroup uint off[NEXP], toff[NEXP];
@@ -4487,7 +4520,7 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     threadgroup uchar exp_keep[NEXP];
     threadgroup float tok_wsum_ref[VER_MAX_T];
 
-    atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
+    if (tid < (uint) NEXP) atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Optional MoE verify pruning / batch-shared budget packed in a.pad0 (0 == 100% lossless exact Top-8!)
@@ -4510,8 +4543,8 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
         float pr[4], sel[4];
         for (int i = 0; i < 4; i++) {
             const int e = lane * 4 + i;
-            pr[i] = sigm(lg[e]);
-            sel[i] = pr[i] + bias[e];
+            if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+            else { pr[i] = 0.0f; sel[i] = -INFINITY; }
         }
         float wsum = 0.0f, myw = 0.0f;
         int myid = 0;
@@ -4616,18 +4649,20 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
                 else if (best_rank < pin_k) tier = 100.0f;
             }
         }
-        exp_score[tid] = (sc > 0.0f) ? (tier + sc) : -1.0f;
+        if (tid < (uint) NEXP) exp_score[tid] = (sc > 0.0f) ? (tier + sc) : -1.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float my_sc = exp_score[tid];
-        uint r = 0u;
-        if (my_sc > 0.0f) {
-            for (uint j = 0u; j < NEXP; j++) {
-                const float os = exp_score[j];
-                if (os > my_sc || (os == my_sc && j < tid)) r++;
+        if (tid < (uint) NEXP) {
+            const float my_sc = exp_score[tid];
+            uint r = 0u;
+            if (my_sc > 0.0f) {
+                for (uint j = 0u; j < NEXP; j++) {
+                    const float os = exp_score[j];
+                    if (os > my_sc || (os == my_sc && j < tid)) r++;
+                }
             }
+            exp_keep[tid] = (my_sc > 0.0f && r < moe_budget) ? 1u : 0u;
         }
-        exp_keep[tid] = (my_sc > 0.0f && r < moe_budget) ? 1u : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint tok = sg; tok < T; tok += 4u) {
@@ -4674,20 +4709,22 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     for (uint i = tid; i < n; i += 128u) inv[i] = 0xFFFFFFFFu;
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-    const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
-    if (c > 0u) {
-        device uint * perm = (device uint *) (A + a.perm_off);
-        uint slot = off[tid];
-        for (uint i = 0u; i < n; i++) {
-            if ((uint) sel_e[i] == tid) {
-                perm[slot] = i / TOPK;
-                inv[i] = slot;
-                A[a.aw_off + slot] = sel_w[i];
-                slot++;
+    if (tid < (uint) NEXP) {
+        const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
+        if (c > 0u) {
+            device uint * perm = (device uint *) (A + a.perm_off);
+            uint slot = off[tid];
+            for (uint i = 0u; i < n; i++) {
+                if ((uint) sel_e[i] == tid) {
+                    perm[slot] = i / TOPK;
+                    inv[i] = slot;
+                    A[a.aw_off + slot] = sel_w[i];
+                    slot++;
+                }
             }
+            device uint * tt = (device uint *) (A + a.tiles_off) + toff[tid] * 4u;
+            tt[0] = tid; tt[1] = off[tid]; tt[2] = c; tt[3] = 0u;
         }
-        device uint * tt = (device uint *) (A + a.tiles_off) + toff[tid] * 4u;
-        tt[0] = tid; tt[1] = off[tid]; tt[2] = c; tt[3] = 0u;
     }
 }
 
@@ -4851,6 +4888,96 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
 #undef UGUP_UNPACK
 #undef UGUP_ACC
 #undef UGUP_STORE
+
+// Specialized Q2_K / Q3_K register-direct MoE gate+up verify kernel (4 lanes/row x 8 rows/SG, zero bloat on Q4_K).
+template <int WTYPE>
+kernel void k_moe_u_gu_p_kquant(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
+                                constant MoeGemmHArgs & a [[buffer(5)]],
+                                uint2 tgq [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    if (tgq.x >= ((device const uint *) (A + a.ntiles_off))[0]) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tgq.x * 4u;
+    const uint e = tl[0], as0 = tl[1], cnt = min(tl[2], 8u);
+    const uint row0 = (tgq.y * 2u + sg) * 4u;
+    if (row0 >= FF || cnt == 0u) return;
+
+    const uint rr = lane >> 2, sub = lane & 3u;
+    const uint wrow = (rr < 4u) ? (row0 + rr) : (FF + row0 + (rr - 4u));
+    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    device const uchar * rowp = W + ebase + (ulong) wrow * a.row_bytes;
+    device const half * X = (device const half *) (A + a.xh_off);
+    device const uint * perm = (device const uint *) (A + a.ldo);
+    device half * act = (device half *) (A + a.out_off);
+
+    uint tok_id[8];
+    for (uint t = 0u; t < cnt; t++) tok_id[t] = perm[as0 + t];
+    const uint nb = a.K / 256u;
+
+    #define UGUK_ACC(ti, acc_v) do { \
+        device const half4 * xp = (device const half4 *) (X + (ulong) tok_id[(ti)] * (ulong) E + k0); \
+        const float d0 = (dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)) + (dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3)); \
+        (acc_v) = precise::fma(1.0f, d0, (acc_v)); \
+    } while (0)
+    #define UGUK_STORE(ti, acc_v) do { \
+        float gv = (acc_v); \
+        gv += simd_shuffle_xor(gv, 1); \
+        gv += simd_shuffle_xor(gv, 2); \
+        const float uv = simd_shuffle_xor(gv, 16); \
+        if (sub == 0u && rr < 4u) { \
+            const float su = a.lbeta > 0.0f ? a.lbeta * tanh(uv / a.lbeta) : uv; \
+            const float o = (A[a.aw_off + as0 + (ti)] * a.beta) * tanh(gv / a.beta) / (1.0f + exp(-gv)) * su; \
+            act[(ulong) (as0 + (ti)) * FF + row0 + rr] = half(o); \
+        } \
+    } while (0)
+
+    if (cnt <= 4u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const uint t1 = min(1u, cnt - 1u), t2 = min(2u, cnt - 1u), t3 = min(3u, cnt - 1u);
+        for (uint ib = 0u; ib < nb; ib++) {
+            for (uint g = 0u; g < 4u; g++) {
+                const uint k0 = ib * 256u + sub * 64u + g * 16u;
+                half wh[16];
+                if (WTYPE == 10) deq16_q2k(rowp, k0, wh);
+                else deq16_q3k(rowp, k0, wh);
+                const thread half4 * w4 = (const thread half4 *) wh;
+                const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+                UGUK_ACC(0u, s0);
+                if (cnt > 1u) UGUK_ACC(t1, s1);
+                if (cnt > 2u) UGUK_ACC(t2, s2);
+                if (cnt > 3u) UGUK_ACC(t3, s3);
+            }
+        }
+        UGUK_STORE(0u, s0);
+        if (cnt > 1u) UGUK_STORE(1u, s1);
+        if (cnt > 2u) UGUK_STORE(2u, s2);
+        if (cnt > 3u) UGUK_STORE(3u, s3);
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        const uint t5 = min(5u, cnt - 1u), t6 = min(6u, cnt - 1u), t7 = min(7u, cnt - 1u);
+        for (uint ib = 0u; ib < nb; ib++) {
+            for (uint g = 0u; g < 4u; g++) {
+                const uint k0 = ib * 256u + sub * 64u + g * 16u;
+                half wh[16];
+                if (WTYPE == 10) deq16_q2k(rowp, k0, wh);
+                else deq16_q3k(rowp, k0, wh);
+                const thread half4 * w4 = (const thread half4 *) wh;
+                const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+                UGUK_ACC(0u, s0); UGUK_ACC(1u, s1); UGUK_ACC(2u, s2); UGUK_ACC(3u, s3);
+                UGUK_ACC(4u, s4); UGUK_ACC(t5, s5); UGUK_ACC(t6, s6); UGUK_ACC(t7, s7);
+            }
+        }
+        UGUK_STORE(0u, s0); UGUK_STORE(1u, s1); UGUK_STORE(2u, s2); UGUK_STORE(3u, s3);
+        UGUK_STORE(4u, s4);
+        if (cnt > 5u) UGUK_STORE(5u, s5);
+        if (cnt > 6u) UGUK_STORE(6u, s6);
+        if (cnt > 7u) UGUK_STORE(7u, s7);
+    }
+    #undef UGUK_ACC
+    #undef UGUK_STORE
+}
+template [[host_name("k_moe_u_gu_p_q2k")]] kernel void k_moe_u_gu_p_kquant<10>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_u_gu_p_q3k")]] kernel void k_moe_u_gu_p_kquant<11>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 struct block_q4_0_ver {
     half d;
@@ -5302,6 +5429,89 @@ kernel void k_moe_u_dn_p(device const uchar * W [[buffer(0)]], device float * A 
 #undef UDNP_UNPACK_Q5
 #undef UDNP_ACC
 #undef UDNP_STORE
+
+// Specialized Q2_K / Q3_K / Q4_K register-direct MoE down verify kernel (4 lanes/row x 8 rows/SG; 1 superblock/lane at FF=1024!).
+template <int WTYPE>
+kernel void k_moe_u_dn_p_kquant(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
+                                constant MoeGemmHArgs & a [[buffer(5)]],
+                                uint2 tgq [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    if (tgq.x >= ((device const uint *) (A + a.ntiles_off))[0]) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + tgq.x * 4u;
+    const uint e = tl[0], as0 = tl[1], cnt = min(tl[2], 8u);
+    const uint rr = lane >> 2, sub = lane & 3u;
+    const uint row = (tgq.y * 2u + sg) * 8u + rr;
+    if (row >= a.nrows || cnt == 0u) return;
+
+    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
+    device const half * X = (device const half *) (A + a.xh_off);
+    device half * yd = (device half *) (A + a.out_off);
+    const uint nb = a.K / 256u;
+
+    #define UDNK_ACC(ti, sf) do { \
+        device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + (ti)) * (ulong) a.K + k0); \
+        const float d0 = (dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)) + (dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3)); \
+        (sf) = precise::fma(1.0f, d0, (sf)); \
+    } while (0)
+    #define UDNK_STORE(ti, sf) do { \
+        float y = (sf); \
+        y += simd_shuffle_xor(y, 1); \
+        y += simd_shuffle_xor(y, 2); \
+        if (sub == 0u) yd[(ulong) (as0 + (ti)) * a.ldo + row] = half(y); \
+    } while (0)
+
+    if (cnt <= 4u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const uint t1 = min(1u, cnt - 1u), t2 = min(2u, cnt - 1u), t3 = min(3u, cnt - 1u);
+        for (uint ib = sub; ib < nb; ib += 4u) {
+            for (uint g = 0u; g < 16u; g++) {
+                const uint k0 = ib * 256u + g * 16u;
+                half wh[16];
+                if (WTYPE == 10) deq16_q2k(rowp, k0, wh);
+                else if (WTYPE == 11) deq16_q3k(rowp, k0, wh);
+                else deq16_q4k(rowp, k0, wh);
+                const thread half4 * w4 = (const thread half4 *) wh;
+                const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+                UDNK_ACC(0u, s0);
+                if (cnt > 1u) UDNK_ACC(t1, s1);
+                if (cnt > 2u) UDNK_ACC(t2, s2);
+                if (cnt > 3u) UDNK_ACC(t3, s3);
+            }
+        }
+        UDNK_STORE(0u, s0);
+        if (cnt > 1u) UDNK_STORE(1u, s1);
+        if (cnt > 2u) UDNK_STORE(2u, s2);
+        if (cnt > 3u) UDNK_STORE(3u, s3);
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        const uint t5 = min(5u, cnt - 1u), t6 = min(6u, cnt - 1u), t7 = min(7u, cnt - 1u);
+        for (uint ib = sub; ib < nb; ib += 4u) {
+            for (uint g = 0u; g < 16u; g++) {
+                const uint k0 = ib * 256u + g * 16u;
+                half wh[16];
+                if (WTYPE == 10) deq16_q2k(rowp, k0, wh);
+                else if (WTYPE == 11) deq16_q3k(rowp, k0, wh);
+                else deq16_q4k(rowp, k0, wh);
+                const thread half4 * w4 = (const thread half4 *) wh;
+                const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+                UDNK_ACC(0u, s0); UDNK_ACC(1u, s1); UDNK_ACC(2u, s2); UDNK_ACC(3u, s3);
+                UDNK_ACC(4u, s4); UDNK_ACC(t5, s5); UDNK_ACC(t6, s6); UDNK_ACC(t7, s7);
+            }
+        }
+        UDNK_STORE(0u, s0); UDNK_STORE(1u, s1); UDNK_STORE(2u, s2); UDNK_STORE(3u, s3);
+        UDNK_STORE(4u, s4);
+        if (cnt > 5u) UDNK_STORE(5u, s5);
+        if (cnt > 6u) UDNK_STORE(6u, s6);
+        if (cnt > 7u) UDNK_STORE(7u, s7);
+    }
+    #undef UDNK_ACC
+    #undef UDNK_STORE
+}
+template [[host_name("k_moe_u_dn_p_q2k")]] kernel void k_moe_u_dn_p_kquant<10>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_u_dn_p_q3k")]] kernel void k_moe_u_dn_p_kquant<11>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_u_dn_p_q4k")]] kernel void k_moe_u_dn_p_kquant<12>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 // ============================================================================================================
 // 15. Stage-2/3 Sparse 128K Verify Overhaul (Split-Page Scorer + Zero-Barrier Split-K + Tree + Fused LM Top-K!)
