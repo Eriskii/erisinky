@@ -48,6 +48,7 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
     threadgroup uint off[NEXP], toff[NTC_OPT][NEXP];
     threadgroup atomic_uint fill[NEXP];
     threadgroup uchar sel_e[2048];
+    threadgroup uint s_tot;
     if (tid < NEXP) {
         atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
         atomic_store_explicit(&fill[tid], 0u, memory_order_relaxed);
@@ -57,7 +58,7 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
     for (uint i = tid; i < n; i += 1024u) {
         const uint e = (uint) A[a.sel_off + (i / TOPK) * 16u + (i % TOPK)];
         if (i < 2048u) sel_e[i] = (uchar) e;
-        atomic_fetch_add_explicit(&cnt[e], 1u, memory_order_relaxed);
+        if (e < NEXP) atomic_fetch_add_explicit(&cnt[e], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
@@ -74,16 +75,21 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
                 ts[cls] += 1u;
             }
         }
+        s_tot = s;
         device uint * ind = (device uint *) (A + a.ind_off);
         for (int c = 0; c < NTC_OPT; c++) {
             ind[c * 4 + 0] = ts[c]; ind[c * 4 + 1] = a.gu_y[c]; ind[c * 4 + 2] = 1u; ind[c * 4 + 3] = ts[c];
             ind[(NTC_OPT + c) * 4 + 0] = ts[c]; ind[(NTC_OPT + c) * 4 + 1] = a.dn_y[c]; ind[(NTC_OPT + c) * 4 + 2] = 1u; ind[(NTC_OPT + c) * 4 + 3] = ts[c];
         }
+        ind[2 * NTC_OPT * 4] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * perm = (device uint *) (A + a.perm_off);
     device uint * inv = (device uint *) (A + a.inv_off);
     if (n <= 2048u) {
+        for (uint i = tid; i < n; i += 1024u) {
+            if ((uint) sel_e[i] >= NEXP) inv[i] = 0xFFFFFFFFu;
+        }
         if (tid < NEXP) {
             uint slot = off[tid];
             for (uint i = 0u; i < n; i++) {
@@ -100,12 +106,17 @@ kernel void k_moe_route6(device float * A [[buffer(2)]], constant Route6Args & a
         for (uint i = tid; i < n; i += 1024u) {
             const uint t = i / TOPK, k = i % TOPK;
             const uint e = (uint) A[a.sel_off + t * 16u + k];
-            const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
-            perm[slot] = t;
-            inv[i] = slot;
-            A[a.aw_off + slot] = A[a.sel_off + t * 16u + TOPK + k];
+            if (e < NEXP) {
+                const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
+                perm[slot] = t;
+                inv[i] = slot;
+                A[a.aw_off + slot] = A[a.sel_off + t * 16u + TOPK + k];
+            } else {
+                inv[i] = 0xFFFFFFFFu;
+            }
         }
     }
+    for (uint slot = s_tot + tid; slot < n; slot += 1024u) perm[slot] = 0xFFFFFFFFu;
     if (tid < NEXP) {
         const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
         const uint n128 = c / 128u, r = c % 128u;
@@ -254,7 +265,22 @@ template [[host_name("k_moe_dir_gu_dyn8")]] kernel void k_moe_dir_gu_dyn<8>(devi
 #define MOE_DN_LOAD_BLK(ib) \
     char4 qv0, qv1, qv2, qv3, qv4, qv5, qv6, qv7; \
     float d; \
-    if (a.wtype == 8u) { \
+    if (a.wtype == 2u) { \
+        device const uchar * bp = rowp + (ulong) (ib) * 18ul; \
+        d = float(*(device const half *) bp); \
+        const ushort4 qa = ushort4(((device const packed_ushort4 *) (bp + 2))[0]); \
+        const ushort4 qb = ushort4(((device const packed_ushort4 *) (bp + 2))[1]); \
+        const uint4 vv = uint4(uint(qa.x) | (uint(qa.y) << 16), uint(qa.z) | (uint(qa.w) << 16), \
+                               uint(qb.x) | (uint(qb.y) << 16), uint(qb.z) | (uint(qb.w) << 16)); \
+        qv0 = char4(as_type<uchar4>(vv.x & 0x0F0F0F0Fu)) - char4(8); \
+        qv1 = char4(as_type<uchar4>(vv.y & 0x0F0F0F0Fu)) - char4(8); \
+        qv2 = char4(as_type<uchar4>(vv.z & 0x0F0F0F0Fu)) - char4(8); \
+        qv3 = char4(as_type<uchar4>(vv.w & 0x0F0F0F0Fu)) - char4(8); \
+        qv4 = char4(as_type<uchar4>((vv.x >> 4) & 0x0F0F0F0Fu)) - char4(8); \
+        qv5 = char4(as_type<uchar4>((vv.y >> 4) & 0x0F0F0F0Fu)) - char4(8); \
+        qv6 = char4(as_type<uchar4>((vv.z >> 4) & 0x0F0F0F0Fu)) - char4(8); \
+        qv7 = char4(as_type<uchar4>((vv.w >> 4) & 0x0F0F0F0Fu)) - char4(8); \
+    } else if (a.wtype == 8u) { \
         device const block_q8_0 * bq = (device const block_q8_0 *) rowp + (ib); \
         d = float(bq->d); \
         device const packed_char4 * q = (device const packed_char4 *) bq->qs; \
@@ -600,7 +626,10 @@ kernel void k_moe_comb_post_hcs(device const uchar * PB [[buffer(1)]], device fl
     device const uint * inv = (device const uint *) (A + a.inv_off) + t * TOPK;
     device const half * yd = (device const half *) (A + a.yd_off);
     float4 y = 0.0f;
-    for (int k = 0; k < TOPK; k++) y += float4(*(device const half4 *) (yd + (ulong) inv[k] * E + c));
+    for (int k = 0; k < TOPK; k++) {
+        const uint slot = inv[k];
+        if (slot != 0xFFFFFFFFu) y += float4(*(device const half4 *) (yd + (ulong) slot * E + c));
+    }
     const uint tap0 = META[a.seq_pos_off + t] % 3u;
     const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
     const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);

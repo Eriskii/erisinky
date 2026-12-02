@@ -5006,8 +5006,8 @@ kernel void k_wht32_act(device float * A [[buffer(2)]],
                         uint2 tgp [[threadgroup_position_in_grid]],
                         ushort lane [[thread_index_in_simdgroup]]) {
     const uint blk = tgp.x, row = tgp.y;
-    if (row >= a.nrows) return;
     if (a.pad0 == 1u) {
+        if (row >= a.nrows) return;
         device float * Xf = A + a.xh_off;
         const ulong idx = (ulong) row * a.K + (ulong) blk * 32ul + lane;
         float v = Xf[idx] * dn_rademacher(blk, lane);
@@ -5018,6 +5018,8 @@ kernel void k_wht32_act(device float * A [[buffer(2)]],
         Xf[idx] = v * 0.1767766953f;
         return;
     }
+    const uint nrows_eff = (a.pad0 != 0u) ? min(a.nrows, ((device const uint *) (A + a.pad0))[0]) : a.nrows;
+    if (row >= nrows_eff) return;
     device half * X = (device half *) (A + a.xh_off);
     const ulong idx = (ulong) row * a.K + (ulong) blk * 32ul + lane;
     float v = float(X[idx]) * dn_rademacher(blk, lane);

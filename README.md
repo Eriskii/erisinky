@@ -88,6 +88,20 @@ Not every workload benefits from every lever. Use this guide to pick the right m
 
 ---
 
+## Models & Auto-Download
+
+Missing weights are **automatically downloaded on first run** (resumable via system `curl` with atomic `.part` rename) into **`~/.inkling/models/`** (or run `inkling download` to pre-fetch them up front):
+
+| File | Size | Purpose | Auto-Download Source |
+|---|---:|---|---|
+| `Inkling-2-Mini-Q4_K_M.gguf` | `16.3 GiB` | Base model weights | [`lmstudio-community/Inkling-2-Mini-GGUF`](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-Q4_K_M.gguf) |
+| `mtp.safetensors` | `606 MiB` | Official DSpark MTP drafter (used by `--fast` / `--spec`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/mtp.safetensors) |
+| `think_effort_l17.f32` | `9 KiB` | Layer-17 thinking compression vector | **Built directly into the binary** (no download needed) |
+
+**Manual placement:** Place `Inkling-2-Mini-Q4_K_M.gguf` and `mtp.safetensors` in **`~/.inkling/models/`** (or `./models/` next to the binary). Existing files are discovered automatically in order: explicit `-m` / `--dspark` flags → `$INKLING_MODELS_DIR/` → `<exe_dir>/models/` & `<exe_dir>/` → `./models/` → `~/.inkling/models/` → LM Studio cache (`~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/`). Set `INKLING_MODELS_DIR=<dir>` to relocate the cache or `INKLING_NO_AUTO_DOWNLOAD=1` to disable auto-downloading.
+
+---
+
 ## Build & Usage
 
 Requires macOS on Apple Silicon with Metal 4 (M5 neural accelerators are used for prefill GEMMs and prefill attention).

@@ -797,9 +797,20 @@ fn enc_ctrl_dec(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, jobs: &[CtrlJob]
     enc_go(eng, e, skip, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
 }
 
-fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer, t: usize, cfg: MoeRouteCfg) {
+fn enc_moe_dispatch(
+    eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer,
+    ip: usize, slot: usize, t: usize, cfg: MoeRouteCfg, is_decode: bool,
+) {
     enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
-    let ta = TopkBArgs { logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32, wscale: eng.wscale, pad: [0; 3] };
+    let moe_eff = if is_decode {
+        eng.per_stage_moe.get().map_or(eng.verify_moe.get(), |arr| arr[stage_of_slot(slot)])
+    } else {
+        VerifyMoeOpt::exact()
+    };
+    let ta = TopkBArgs {
+        logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32,
+        wscale: eng.wscale, pad: [moe_eff.pack(), moe_eff.pack_renorm(), 0],
+    };
     enc_go(eng, e, skip, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
 
     if cfg.use_6class {
@@ -836,69 +847,70 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
         e.barrier();
     }
 
-    if cfg.use_6class {
-        let dir_gu = if cfg.use_dyn8 { "k_moe_dir_gu_dyn8" } else { "k_moe_dir_gu_dyn4" };
-        let dir_dn = if cfg.use_dyn8 { "k_moe_dir_dn_dyn8" } else { "k_moe_dir_dn_dyn4" };
-        let gu_cls: [(&str, usize); NTC_OPT] = [
-            ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32), (dir_gu, 128), ("k_moe_dir_gu1", 128),
-        ];
-        let dn_cls: [(&str, usize); NTC_OPT] = [
-            ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32), (dir_dn, 128), ("k_moe_dir_dn1", 128),
-        ];
-        if skip & (1 << C_GU) == 0 {
-            for (c, &(name, tg)) in gu_cls.iter().enumerate() {
-                let g = MoeGemmHArgs {
-                    w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
-                };
-                e.pso(&eng.gpu.pso(name));
-                e.bytes(&g, 5);
-                e.dispatch_indirect(act, (d.ind as usize + c * 4) * 4, tg);
-            }
+    let ntc = if cfg.use_6class { NTC_OPT } else { 4 };
+    let gu_cls_6: [(&str, usize); NTC_OPT] = [
+        ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32),
+        (if cfg.use_dyn8 { "k_moe_dir_gu_dyn8" } else { "k_moe_dir_gu_dyn4" }, 128), ("k_moe_dir_gu1", 128),
+    ];
+    let dn_cls_6: [(&str, usize); NTC_OPT] = [
+        ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32),
+        (if cfg.use_dyn8 { "k_moe_dir_dn_dyn8" } else { "k_moe_dir_dn_dyn4" }, 128), ("k_moe_dir_dn1", 128),
+    ];
+    let gu_cls_4: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
+    let dn_cls_4: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
+    let gu_cls: &[(&str, usize)] = if cfg.use_6class { &gu_cls_6 } else { &gu_cls_4 };
+    let dn_cls: &[(&str, usize)] = if cfg.use_6class { &dn_cls_6 } else { &dn_cls_4 };
+
+    if skip & (1 << C_GU) == 0 {
+        for (c, &(name, tg)) in gu_cls.iter().enumerate() {
+            let g = MoeGemmHArgs {
+                w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+                wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
+            };
+            e.pso(&eng.gpu.pso(name));
+            e.bytes(&g, 5);
+            e.dispatch_indirect(act, (d.ind as usize + c * 4) * 4, tg);
+        }
+        e.barrier();
+    }
+    if skip & (1 << C_DOWN) == 0 {
+        let dn_q4_ref = eng.dn_q4.borrow();
+        let use_q4_dn = is_decode && dn_q4_ref.as_ref().is_some_and(|v| v.active && ((v.layer_mask & (1u32 << ip)) != 0));
+        let use_wht32 = is_decode && dn_q4_ref.as_ref().is_some_and(|v| v.active && v.wht32 && ((v.layer_mask & (1u32 << ip)) != 0));
+        if use_wht32 {
+            #[repr(C)] #[derive(Clone, Copy)]
+            struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
+            let wa = Wht32ActArgs {
+                xh_off: d.acth, nrows: (t * TOPK) as u32, k: FF as u32,
+                pad0: d.ind + (2 * ntc * 4) as u32,
+            };
+            e.pso(&eng.gpu.pso("k_wht32_act"));
+            e.bytes(&wa, 5);
+            e.dispatch((FF / 32, t * TOPK, 1), 32);
             e.barrier();
         }
-        if skip & (1 << C_DOWN) == 0 {
-            for (c, &(name, tg)) in dn_cls.iter().enumerate() {
-                let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
-                };
-                e.pso(&eng.gpu.pso(name));
-                e.bytes(&dn, 5);
-                e.dispatch_indirect(act, (d.ind as usize + (NTC_OPT + c) * 4) * 4, tg);
-            }
-            e.barrier();
+        let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
+            let st = dn_q4_ref.as_ref().unwrap();
+            e.buf(&st.buf, 0, 0);
+            let rb = ((FF / 32) * 18) as u32;
+            (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
+        } else {
+            (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
+        };
+        for (c, &(name, tg)) in dn_cls.iter().enumerate() {
+            let dn = MoeGemmHArgs {
+                w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
+                wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
+            };
+            e.pso(&eng.gpu.pso(name));
+            e.bytes(&dn, 5);
+            e.dispatch_indirect(act, (d.ind as usize + (ntc + c) * 4) * 4, tg);
         }
-    } else {
-        let gu_cls: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_gu2", 128), ("k_moe_dir_gu1", 128)];
-        let dn_cls: [(&str, usize); 4] = [("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_dir_dn2", 128), ("k_moe_dir_dn1", 128)];
-        if skip & (1 << C_GU) == 0 {
-            for (c, &(name, tg)) in gu_cls.iter().enumerate() {
-                let g = MoeGemmHArgs {
-                    w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
-                };
-                e.pso(&eng.gpu.pso(name));
-                e.bytes(&g, 5);
-                e.dispatch_indirect(act, (d.ind as usize + c * 4) * 4, tg);
-            }
-            e.barrier();
-        }
-        if skip & (1 << C_DOWN) == 0 {
-            for (c, &(name, tg)) in dn_cls.iter().enumerate() {
-                let dn = MoeGemmHArgs {
-                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
-                };
-                e.pso(&eng.gpu.pso(name));
-                e.bytes(&dn, 5);
-                e.dispatch_indirect(act, (d.ind as usize + (4 + c) * 4) * 4, tg);
-            }
-            e.barrier();
+        e.barrier();
+        if use_q4_dn {
+            e.buf(&eng.w, 0, 0);
         }
     }
 }
@@ -1079,7 +1091,7 @@ impl MoEOptBench {
             }
 
             // 6. MoE (4-class vs 6-class!)
-            enc_moe_dispatch(eng, &e, act, skip, da, l, b_len, cfg);
+            enc_moe_dispatch(eng, &e, act, skip, da, l, ip, slot, b_len, cfg, true);
 
             // 7. Fused MoE combine + post-conv + residual
             let mut live: Vec<usize> = blks.clone(); live.push(mid); live.extend_from_slice(pinned);
@@ -1205,7 +1217,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
             let mut jf = eng.mix_job_off(&[da.vec(0)], l.ffn_res_query as i32, 1, &[da.fin], &[l.ffn_norm as i32], E as u32);
             jf.hout[0] = da.fh as i32; jf.nof32 = 1;
             enc_mix_b(eng, &e, 0, C_MIXF, &[jf], b_chk);
-            enc_moe_dispatch(eng, &e, &act, 0, &da, l, b_chk, cfg);
+            enc_moe_dispatch(eng, &e, &act, 0, &da, l, 0, 0, b_chk, cfg, true);
             let cp = MoeCombPostArgs {
                 yd_off: da.yd, inv_off: da.inv, res_off: da.vec(0), out_off: da.vec(1),
                 layer_slot: 0, max_batch: b_chk as u32, convw_t_off: l.ffn_post_conv_t,
@@ -3636,7 +3648,7 @@ impl<'a> Kv256kPool<'a> {
                     jf.hout[0] = da.fh as i32; jf.nof32 = 1;
                     enc_mix_b(self.eng, &e, 0, C_MIXF, &[jf], t);
                 }
-                enc_moe_dispatch(self.eng, &e, &self.act, 0, da, l, t, self.moe_cfg);
+                enc_moe_dispatch(self.eng, &e, &self.act, 0, da, l, ip, slot, t, self.moe_cfg, false);
                 #[repr(C)] #[derive(Clone, Copy)]
                 struct MoeCombArgsLocal { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
                 let mca = MoeCombArgsLocal { yd_off: da.yd, inv_off: da.inv, sel_off: da.sel, out_off: da.ffn_y };
@@ -4147,7 +4159,7 @@ impl<'a> Kv256kPool<'a> {
                     jf.hout[0] = da.fh as i32; jf.nof32 = 1;
                     enc_mix_b(self.eng, &e, 0, C_MIXF, &[jf], t);
                 }
-                enc_moe_dispatch(self.eng, &e, &self.act, 0, da, l, t, self.moe_cfg);
+                enc_moe_dispatch(self.eng, &e, &self.act, 0, da, l, ip, slot, t, self.moe_cfg, false);
                 #[repr(C)] #[derive(Clone, Copy)]
                 struct MoeCombArgsLocal { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
                 let mca = MoeCombArgsLocal { yd_off: da.yd, inv_off: da.inv, sel_off: da.sel, out_off: da.ffn_y };
@@ -5628,7 +5640,7 @@ impl<'a> Kv256kPool<'a> {
                 jf.hout[0] = da.fh as i32; jf.nof32 = 1;
                 enc_mix_b(self.eng, &e, skip, C_MIXF, &[jf], b_len);
             }
-            enc_moe_dispatch(self.eng, &e, &self.act, skip, da, l, b_len, self.moe_cfg);
+            enc_moe_dispatch(self.eng, &e, &self.act, skip, da, l, ip, slot, b_len, self.moe_cfg, true);
             let mut live: Vec<usize> = blks.clone(); live.push(mid); live.extend_from_slice(pinned);
             let out = va.alloc(&live);
             let cp = MoeCombPostArgs {
