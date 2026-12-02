@@ -1045,6 +1045,38 @@ impl<'a> BatchEngine<'a> {
     // ------------------------------------------------------------------------- Packed Multi-Prompt Batched Prefill
     /// Prefill a batch of independent prompts packed together into the paged KV cache & CS pool at full tensor-core speed!
     /// Returns initialized `SeqSlot`s (each with its first predicted token already computed in `slot.next_tok`).
+    /// A slot with its own CS slot and room to grow, but no prompt in it yet.
+    ///
+    /// `prefill_packed` builds its own slots, which forces a whole prompt to land in one call — and therefore costs
+    /// every live seat the length of that call. The seat layer instead opens a slot here and fills it a window at a
+    /// time with `prefill_window`, so a long prompt is paid for across several steps.
+    pub fn open_slot(&mut self, id: usize, max_new: usize) -> SeqSlot {
+        assert!(self.prefix.is_none(), "open_slot is for independent prompts (no shared prefix)");
+        let cs_slot = self.alloc_cs();
+        self.zero_cs(&[cs_slot]);
+        SeqSlot {
+            id, cs_slot, pos: 0, suf: 0, swa_pages: Vec::new(), full_pages: Vec::new(),
+            generated: Vec::new(), max_new, next_tok: 0, done: false,
+        }
+    }
+
+    /// Prefill the next `window` tokens of `toks` into `slot`, continuing where `slot.pos` left off.
+    ///
+    /// Returns `true` on the window that completes the prompt; `slot.next_tok` then holds the first generated token.
+    /// A prompt must fit the SWA ring (`EXT`), because a windowed fill that exceeded it would wrap the ring between
+    /// windows — longer prompts keep the one-shot `prefill_packed` path.
+    pub fn prefill_window(&mut self, slot: &mut SeqSlot, toks: &[u32], window: usize, sample: Option<SampleCfg>) -> bool {
+        assert!(self.prefix.is_none(), "prefill_window is for independent prompts (no shared prefix)");
+        assert!(!toks.is_empty() && toks.len() < self.max_ctx);
+        assert!(toks.len() <= EXT, "windowed prefill is for prompts that fit the SWA ring ({EXT})");
+        let p0 = slot.pos.min(toks.len());
+        let n = (toks.len() - p0).min(window.max(1)).min(self.eng.chunk);
+        let is_last = p0 + n == toks.len();
+        let need_slice = sample.is_some_and(|s| !s.greedy());
+        self.run_packed_chunk(std::slice::from_mut(slot), &[(0, p0, &toks[p0..p0 + n], is_last)], n, sample, need_slice);
+        is_last
+    }
+
     pub fn prefill_packed(&mut self, prompts: &[(usize, &[u32], usize)], sample: Option<SampleCfg>) -> (Vec<SeqSlot>, usize, Duration) {
         assert!(self.prefix.is_none(), "prefill_packed is for independent prompts (no shared prefix)");
         let t0 = Instant::now();

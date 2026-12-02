@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::batch::{BatchEngine, PagedKvPool, SampleCfg, SeqSlot, KV_BLK, SWA_RING_BLKS};
+use crate::engine::EXT;
 
 /// Handle for one admitted seat. Plain data: the backing engine decides what it means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,17 @@ pub struct SeatAdmission {
     pub first_token: u32,
 }
 
+/// One admission attempt, resolved against a snapshot of the pool taken before the wave started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The seat was admitted: its CS slot and the token prefill already predicted.
+    Opened(SeatAdmission),
+    /// The engine cannot hold this seat right now (pages, arena, or a duplicate id).
+    CannotHold,
+    /// The prompt is empty or not strictly shorter than the engine's context, so it cannot be pre-filled at all.
+    OverContext,
+}
+
 /// What the seat layer needs from the batched engine.
 ///
 /// The seat logic must never name a Metal type, so everything it can touch is behind this narrow port. The engine
@@ -133,6 +145,33 @@ pub trait SeatEngine {
     /// Record the token this seat will feed into its next decode step. The only writer of the engine's stored
     /// `next_tok` after admission: `step_logits` consumes it but never updates it.
     fn set_next_token(&mut self, id: SeatId, tok: u32);
+    /// Admit a whole wave of seats in one pass, resolved against ONE snapshot of the pool. The default keeps every
+    /// implementor working as before: it loops `admit` per entry (admission decisions are seed-independent).
+    fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        wave.iter()
+            .map(|&(id, prompt, max_new)| {
+                if prompt.is_empty() {
+                    return Admission::OverContext;
+                }
+                match self.admit(id, prompt, max_new, DEFAULT_SAMPLING, seat_seed(0, id)) {
+                    Some(adm) => Admission::Opened(adm),
+                    None => Admission::CannotHold,
+                }
+            })
+            .collect()
+    }
+    /// Begin (or continue) a seat's prefill, doing at most `budget` tokens of work. `None` = the prompt is only
+    /// partly in KV and the caller should tick again. The default admits atomically (whole prompt in one call).
+    fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        let _ = budget;
+        if prompt.is_empty() {
+            return Some(Admission::OverContext);
+        }
+        match self.admit(id, prompt, max_new, DEFAULT_SAMPLING, seat_seed(0, id)) {
+            Some(adm) => Some(Admission::Opened(adm)),
+            None => Some(Admission::CannotHold),
+        }
+    }
     /// One decode step over the live seats, in `live` order; returns logits per seat in the same order.
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>>;
     /// Return a seat's CS slot and KV pages.
@@ -187,6 +226,14 @@ pub struct RealSeatEngine<'a> {
     slots: BTreeMap<u32, SeqSlot>,
     /// Last token each seat fed into a decode step (the prefill prediction for a freshly admitted seat).
     last: BTreeMap<u32, u32>,
+    /// Seats whose prompt is only partly in KV: the slot exists, the prefill is spread over several ticks.
+    opening: BTreeMap<u32, Opening>,
+}
+
+/// A seat mid-prefill: its slot holds the windows that landed so far, `slot.pos` is where the next one starts.
+struct Opening {
+    prompt: Vec<u32>,
+    slot: SeqSlot,
 }
 
 impl<'a> RealSeatEngine<'a> {
@@ -194,7 +241,7 @@ impl<'a> RealSeatEngine<'a> {
         // `step_logits` extracts full logits through the slice arena; an external constructor that passed
         // `need_slice = false` must still reach its first decode with the arena present.
         batch.ensure_arena(1, true, false);
-        Self { batch, slots: BTreeMap::new(), last: BTreeMap::new() }
+        Self { batch, slots: BTreeMap::new(), last: BTreeMap::new(), opening: BTreeMap::new() }
     }
 
     pub fn batch(&self) -> &BatchEngine<'a> {
@@ -210,6 +257,21 @@ impl<'a> RealSeatEngine<'a> {
     fn page_bytes(&self) -> (usize, usize) {
         let kvb = self.batch.eng.kvb;
         (PagedKvPool::swa_page_bytes(kvb), PagedKvPool::full_page_bytes(kvb))
+    }
+
+    /// Eagerly reserve every page the whole request will hold (prompt + decode tail), so a later admission cannot
+    /// consume the pages this seat needs. Idempotent: pages already in the slot are left alone. Iterating EVERY
+    /// block (not just the final position) is required for the modulo-`SWA_RING_BLKS` ring.
+    fn reserve_tail(&mut self, slot: &mut SeqSlot, prompt_len: usize, max_new: usize) {
+        let Some((need_swa, need_full)) = request_page_cost(prompt_len, max_new, self.batch.max_ctx) else { return };
+        let add_swa = need_swa.saturating_sub(slot.swa_pages.len());
+        let add_full = need_full.saturating_sub(slot.full_pages.len());
+        let kv_bud = self.batch.kv_budget();
+        self.batch.pool.ensure_free(&self.batch.eng.gpu, add_swa, add_full, kv_bud);
+        let positions = if max_new == 0 { prompt_len } else { prompt_len + max_new - 1 };
+        for p in (0..positions).step_by(KV_BLK) {
+            slot.ensure_pages_for(&mut self.batch.pool, p);
+        }
     }
 }
 
@@ -257,21 +319,101 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         let cs_slot = slot.cs_slot;
         let first_token = slot.next_tok;
 
-        // Reserve the remaining decode pages now. Iterating EVERY block (not just the final position) is required
-        // for the modulo-`SWA_RING_BLKS` ring: a wrapped slot needs the low ring indices too.
-        let (need_swa, need_full) = request_page_cost(prompt.len(), max_new, self.batch.max_ctx)?;
-        let add_swa = need_swa.saturating_sub(slot.swa_pages.len());
-        let add_full = need_full.saturating_sub(slot.full_pages.len());
-        let kv_bud = self.batch.kv_budget();
-        self.batch.pool.ensure_free(&self.batch.eng.gpu, add_swa, add_full, kv_bud);
-        let positions = if max_new == 0 { prompt.len() } else { prompt.len() + max_new - 1 };
-        for p in (0..positions).step_by(KV_BLK) {
-            slot.ensure_pages_for(&mut self.batch.pool, p);
-        }
+        self.reserve_tail(&mut slot, prompt.len(), max_new);
 
         self.last.insert(id.0, first_token);
         self.slots.insert(id.0, slot);
         Some(SeatAdmission { cs_slot, first_token })
+    }
+
+    /// One packed prefill for the whole wave, after resolving every entry's WHOLE request against one pool snapshot.
+    fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        let mut out = vec![Admission::CannotHold; wave.len()];
+        let (free_swa, free_full, budget) = self.free_pages();
+        let (swa_page, full_page) = self.page_bytes();
+        let budget_bytes = budget.saturating_sub(self.batch.pool.bytes());
+        let (mut need_swa, mut need_full) = (0usize, 0usize);
+        let mut fitted: Vec<usize> = Vec::with_capacity(wave.len());
+        for (i, &(id, prompt, max_new)) in wave.iter().enumerate() {
+            if self.slots.contains_key(&id.0) {
+                continue; // a duplicate live id is a CannotHold, never a second prefill
+            }
+            if prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
+                out[i] = Admission::OverContext;
+                continue;
+            }
+            if self.slots.len() + fitted.len() >= self.batch.max_batch {
+                continue;
+            }
+            let Some((pf_swa, pf_full)) = request_page_cost(prompt.len(), max_new, self.batch.max_ctx) else {
+                continue;
+            };
+            let next_swa = need_swa + pf_swa;
+            let next_full = need_full + pf_full;
+            let grow_bytes = next_swa.saturating_sub(free_swa) * swa_page
+                + next_full.saturating_sub(free_full) * full_page;
+            if grow_bytes > budget_bytes {
+                continue;
+            }
+            need_swa = next_swa;
+            need_full = next_full;
+            fitted.push(i);
+        }
+        if fitted.is_empty() {
+            return out;
+        }
+        let prompts: Vec<(usize, &[u32], usize)> =
+            fitted.iter().map(|&i| (wave[i].0 .0 as usize, wave[i].1, wave[i].2)).collect();
+        let (slots, _, _) = self.batch.prefill_packed(&prompts, None);
+        debug_assert_eq!(slots.len(), fitted.len(), "one pre-filled slot per fitted prompt");
+        for (&i, mut slot) in fitted.iter().zip(slots) {
+            let (id, prompt, max_new) = wave[i];
+            let cs_slot = slot.cs_slot;
+            let first_token = slot.next_tok;
+            self.reserve_tail(&mut slot, prompt.len(), max_new);
+            self.last.insert(id.0, first_token);
+            self.slots.insert(id.0, slot);
+            out[i] = Admission::Opened(SeatAdmission { cs_slot, first_token });
+        }
+        out
+    }
+
+    /// Prefill a seat's prompt a window at a time, so one arrival costs the live seats a window instead of a whole
+    /// prompt. The whole request's pages are reserved on the FIRST window (the decode tail is safe from later
+    /// admissions); only the prefill COMPUTE is spread across ticks. A prompt longer than the SWA ring (`EXT`)
+    /// cannot be windowed without wrapping the ring between windows, so it takes the one-shot `admit` path.
+    fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        if self.slots.contains_key(&id.0) {
+            return Some(Admission::CannotHold);
+        }
+        if prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
+            return Some(Admission::OverContext);
+        }
+        if prompt.len() > EXT {
+            return match self.admit(id, prompt, max_new, DEFAULT_SAMPLING, seat_seed(0, id)) {
+                Some(adm) => Some(Admission::Opened(adm)),
+                None => Some(Admission::CannotHold),
+            };
+        }
+        if !self.opening.contains_key(&id.0) {
+            if self.slots.len() + self.opening.len() >= self.batch.max_batch || !self.request_fits(prompt.len(), max_new) {
+                return Some(Admission::CannotHold);
+            }
+            let mut slot = self.batch.open_slot(id.0 as usize, max_new);
+            self.reserve_tail(&mut slot, prompt.len(), max_new);
+            self.opening.insert(id.0, Opening { prompt: prompt.to_vec(), slot });
+        }
+        let mut opening = self.opening.remove(&id.0).expect("inserted above or carried over from an earlier tick");
+        let done = self.batch.prefill_window(&mut opening.slot, &opening.prompt, budget, None);
+        if !done {
+            self.opening.insert(id.0, opening);
+            return None;
+        }
+        let cs_slot = opening.slot.cs_slot;
+        let first_token = opening.slot.next_tok;
+        self.last.insert(id.0, first_token);
+        self.slots.insert(id.0, opening.slot);
+        Some(Admission::Opened(SeatAdmission { cs_slot, first_token }))
     }
 
     fn set_next_token(&mut self, id: SeatId, tok: u32) {
@@ -304,6 +446,7 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
 
     /// Frees the seat's KV pages and CS slot exactly once; a second retire is a no-op.
     fn retire(&mut self, id: SeatId) {
+        self.opening.remove(&id.0);
         if let Some(mut slot) = self.slots.remove(&id.0) {
             slot.free_pages(&mut self.batch.pool);
             self.batch.free_cs(slot.cs_slot);
@@ -410,6 +553,14 @@ impl<E: SeatEngine> SeatBackend<E> {
         let Some(admission) = self.engine.admit(id, prompt, max_new, sampling, seed) else {
             return false;
         };
+        self.install(id, max_new, admission, sampling, stop);
+        true
+    }
+
+    /// Install a seat's live state from an admission: the prefill token waits in `pending` to be emitted without a
+    /// decode call, and a seat whose budget is spent (or whose first token is its stop) is finished at admission.
+    fn install(&mut self, id: SeatId, max_new: usize, admission: SeatAdmission, sampling: Sampling, stop: u32) {
+        let seed = seat_seed(self.seed, id);
         let sampler = crate::sampler::Sampler::new(sampling.temp, sampling.top_k, sampling.top_p, sampling.softcap, seed);
         let mut produced = Vec::with_capacity(max_new.min(64));
         let (pending, finished) = if max_new == 0 {
@@ -420,18 +571,77 @@ impl<E: SeatEngine> SeatBackend<E> {
         };
         self.seats.insert(
             id.0 as usize,
-            SeatRun {
-                id,
-                max_new,
-                produced,
-                pending,
-                finished,
-                stop,
-                sampler,
-                cs_slot: admission.cs_slot,
-            },
+            SeatRun { id, max_new, produced, pending, finished, stop, sampler, cs_slot: admission.cs_slot },
         );
-        true
+    }
+
+    /// Admit a whole wave in ONE engine call, returning one `Admission` per entry in wave order. Pre-checks mirror
+    /// `open_with` (capacity, whole-request fit); `admit_wave` resolves the accepted entries against one pool snapshot.
+    pub fn open_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        let mut out = vec![Admission::CannotHold; wave.len()];
+        if wave.is_empty() {
+            return out;
+        }
+        let mut room = self.capacity.saturating_sub(self.seats.len());
+        let mut accepted: Vec<usize> = Vec::with_capacity(wave.len());
+        for (i, &(id, prompt, max_new)) in wave.iter().enumerate() {
+            if room == 0 || self.seats.contains_key(&(id.0 as usize)) {
+                continue;
+            }
+            if !self.engine.request_fits(prompt.len(), max_new) {
+                continue;
+            }
+            room -= 1;
+            accepted.push(i);
+        }
+        if accepted.is_empty() {
+            return out;
+        }
+        let admitted: Vec<(SeatId, &[u32], usize)> = accepted.iter().map(|&i| wave[i]).collect();
+        let admissions = self.engine.admit_wave(&admitted);
+        for (&i, admission) in accepted.iter().zip(admissions) {
+            let Admission::Opened(adm) = admission else {
+                out[i] = admission;
+                continue;
+            };
+            let (id, _prompt, max_new) = wave[i];
+            self.install(id, max_new, adm, DEFAULT_SAMPLING, NO_STOP);
+            out[i] = Admission::Opened(adm);
+        }
+        out
+    }
+
+    /// Begin or continue one seat's prefill, doing at most `budget` tokens of engine work. Registers the `SeatRun`
+    /// on the tick that finishes the prefill, so a seat is live exactly when its prompt is fully in KV. `None` =
+    /// still prefilling.
+    pub fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        let key = id.0 as usize;
+        let already = self.seats.contains_key(&key);
+        if !already && (self.seats.len() >= self.capacity || !self.engine.request_fits(prompt.len(), max_new)) {
+            return Some(Admission::CannotHold);
+        }
+        let admission = self.engine.open_chunk(id, prompt, max_new, budget)?;
+        let Admission::Opened(adm) = admission else {
+            return Some(admission);
+        };
+        if !already {
+            self.install(id, max_new, adm, DEFAULT_SAMPLING, NO_STOP);
+        }
+        Some(Admission::Opened(adm))
+    }
+
+    /// Apply a request's own sampling and stop token to a seat admitted by `open_wave`/`open_chunk` (which prefill
+    /// payload-free). The sampler is rebuilt from the same per-seat seed `open_with` uses, so the stream is identical.
+    pub fn retune(&mut self, id: SeatId, sampling: Sampling, stop: u32) {
+        let seed = seat_seed(self.seed, id);
+        if let Some(run) = self.seats.get_mut(&(id.0 as usize)) {
+            let sampling = sampling.normalized();
+            run.sampler = crate::sampler::Sampler::new(sampling.temp, sampling.top_k, sampling.top_p, sampling.softcap, seed);
+            run.stop = stop;
+            if run.produced.last() == Some(&stop) {
+                run.finished = true;
+            }
+        }
     }
 
     /// Bytes the engine's KV pool currently commits (see `SeatEngine::kv_bytes`): the memory evidence a test reads.
