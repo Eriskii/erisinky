@@ -5412,192 +5412,85 @@ impl<'a> Kv256kPool<'a> {
             published: false,
         };
         let SparseCommit { pool, session: sess, plan, submitted, old_pins, .. } = &mut transaction;
-        let gpu_ms = {
-            let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
-            let mut commit_write_pids: Vec<u32> = Vec::new();
-            let mut commit_cs_slot = 0u32;
+        let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
+        let mut commit_write_pids: Vec<u32> = Vec::new();
+        let mut commit_cs_slot = 0u32;
 
-            if n_acc > 0 {
-                let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
-                commit_cs_slot = cs_slot;
-                let new_pos = plan.pos;
-                let pt = pool.cfg.page_toks;
+        if n_acc > 0 {
+            let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
+            commit_cs_slot = cs_slot;
+            let new_pos = plan.pos;
+            let pt = pool.cfg.page_toks;
 
-                // Compute exact Tiered-SWA graduations crossed by [p0 .. p0 + n_acc)
-                let old_inner_start = if p0 == 0 {
-                    0usize
-                } else {
-                    ((p0 - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1)
-                };
-                let new_inner_start = ((new_pos - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1);
-                if p0 > 0 && new_inner_start > old_inner_start {
-                    for b in old_inner_start..new_inner_start {
-                        grad_jobs.push((
-                            sess.swa_pages[b % SWA_INNER_BLKS],
-                            sess.swa_outer_pages[b % SWA_OUTER_BLKS],
-                        ));
-                    }
-                }
-
-                // Snapshot hot physical page IDs for k_full_commit_verify_sparse BEFORE next_prep mutates meta[0]!
-                let last_commit_page = (new_pos - 1) / pt;
-                for lp in first_page..=last_commit_page {
-                    let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    commit_write_pids.push(hot_pid);
-                }
-
-                // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
-                let completed_end = new_pos / pt;
-                for lp in first_page..completed_end {
-                    if sess.sum_pages[lp] == u32::MAX {
-                        let spid = pool.alloc_sum_page()?;
-                        let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                        plan.summaries.push((lp, hot_pid, spid));
-                    }
-                }
-            }
-
-            // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
-            unsafe {
-                let mp0 = pool.meta[0].contents().as_ptr() as *mut u32;
-                for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
-                    *mp0.add(pool.ml.swa_grad_src as usize + j) = sp;
-                    *mp0.add(pool.ml.swa_grad_dst as usize + j) = dp;
-                }
-                let mp1 = pool.meta[1].contents().as_ptr() as *mut u32;
-                for (j, &(_, hp, sp)) in plan.summaries.iter().enumerate() {
-                    *mp1.add(j) = hp;
-                    *mp1.add(16 + j) = sp;
-                    *mp1.add(32 + j) = pool.cfg.page_toks as u32;
-                }
-                for (j, &hp) in commit_write_pids.iter().enumerate() {
-                    *mp1.add(48 + j) = hp;
-                }
-            }
-
-            // Plan the next verification against the proposed position. Keep the
-            // session at p0 until both operations finish on the GPU.
-            let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
-                let prep = pool.prepare_verify_step_tree(sess, plan.pos, plan.committed_pages, next_tree, toks_opt)?;
-                plan.kept_pages = plan.committed_pages.cover(plan.pos + next_tree.max_depth + 1, pool.cfg.page_toks);
-                Some(prep)
+            // Compute exact Tiered-SWA graduations crossed by [p0 .. p0 + n_acc)
+            let old_inner_start = if p0 == 0 {
+                0usize
             } else {
-                None
+                ((p0 - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1)
             };
-
-            let (path_lo, path_hi) = crate::spec::pack_node_path(path);
-            let gpu_ms = {
-                let vb = pool.verify_buf.as_ref().unwrap();
-                let cb = pool.eng.gpu.cmd();
-                let encoder = SparseEncoder(Some(Enc::new(&cb)));
-                let e = encoder.0.as_ref().unwrap();
-                if n_acc > 0 {
-                    e.buf(&pool.swa_inner, 0, 3);
-                    e.buf(&pool.cs_pool_hcs, 0, 4);
-                    e.buf(&pool.swa_inner_sc, 0, 6);
-                    e.buf(&pool.meta[0], 0, 7);
-                    e.buf(&pool.swa_outer_comp, 0, 8);
-                    e.buf(&pool.swa_outer_sc, 0, 9);
-                    e.buf(&vb.swa_ver, 0, 11);
-
-                    if !grad_jobs.is_empty() {
-                        for s_idx in 0..N_SWA {
-                            let ga = SwaCompressArgs {
-                                n_jobs: grad_jobs.len() as u32,
-                                inner_cap: pool.swa_inner_cap as u32,
-                                outer_cap: pool.swa_outer_cap as u32,
-                                slot_start: s_idx as u32,
-                                inner_fp16: pool.cfg.swa_inner_fp16 as u32,
-                                src_pid_off: pool.ml.swa_grad_src,
-                                dst_pid_off: pool.ml.swa_grad_dst,
-                                pad0: 0,
-                            };
-                            enc_go(pool.eng, &e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
-                        }
-                    }
-
-                    let cm = SwaCommitChunkArgs {
-                        t: n_acc as u32,
-                        p0: p0 as u32,
-                        inner_cap: pool.swa_inner_cap as u32,
-                        slot_idx: 0,
-                        inner_fp16: pool.cfg.swa_inner_fp16 as u32,
-                        inner_pt_off: pool.ml.swa_inner_pt,
-                        pad0: path_lo,
-                        pad1: path_hi,
-                    };
-                    enc_go(pool.eng, &e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
-
-                    e.buf(&vb.cs_ring_hcs, 0, 8);
-                    let ca = CsCommitArgs {
-                        n_acc: n_acc as u32,
-                        p0: p0 as u32,
-                        seq_cs: commit_cs_slot,
-                        max_batch: pool.cfg.max_active_batch as u32,
-                        path_lo,
-                        path_hi,
-                        pad0: 0,
-                        pad1: 0,
-                    };
-                    enc_go(pool.eng, &e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
-
-                    // Commit accepted path[0..n_acc] from sibling-safe FULL_VER_COMP/FULL_VER_SC into KV_COMP/KV_SCALES
-                    // BEFORE summarizing any completed page!
-                    e.buf(&pool.kv_comp, 0, 3);
-                    e.buf(&pool.kv_scales, 0, 6);
-                    e.buf(&pool.meta[1], 0, 7);
-                    e.buf(&vb.full_ver_comp, 0, 11);
-                    e.buf(&vb.full_ver_sc, 0, 12);
-                    let fca = FullCommitVerifyArgs {
-                        n_acc: n_acc as u32,
-                        p0: p0 as u32,
-                        pool_cap: pool.lru.hot_cap as u32,
-                        page_toks: pool.cfg.page_toks as u32,
-                        kv_bits: pool.cfg.kv_bits,
-                        write_pid_off: 48,
-                        path_lo,
-                        path_hi,
-                    };
-                    enc_go(pool.eng, &e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
-
-                    if !plan.summaries.is_empty() {
-                        let kname = if pool.cfg.use_wht2_sketch { "k_page_summarize_wht2" } else { "k_page_summarize_kv" };
-                        e.pso(&pool.eng.gpu.pso(kname));
-                        e.buf(&pool.kv_sum, 0, 8);
-                        let sa = PageSumArgs {
-                            pool_cap: pool.lru.hot_cap as u32,
-                            slot_idx: 0,
-                            page_toks: pool.cfg.page_toks as u32,
-                            kv_bits: pool.cfg.kv_bits,
-                            n_pages: plan.summaries.len() as u32,
-                            pid_list_off: 0,
-                            spid_list_off: 16,
-                            cnt_list_off: 32,
-                            sum_pool_cap: pool.cfg.sum_pool_pages as u32,
-                            pad0: 0, pad1: 0, pad2: 0,
-                        };
-                        e.bytes(&sa, 5);
-                        e.dispatch((plan.summaries.len(), NKV, N_FULL), 128);
-                        e.barrier();
-                    }
-
-                    // Fused tail: DSpark ingest_context_kv_path + optional DSpark draft + GPU token handoff into toks[0]!
-                    after_commit(&e, &vb.taps, &pool.toks[0]);
+            let new_inner_start = ((new_pos - 1) / KV_BLK).saturating_sub(SWA_INNER_BLKS - 1);
+            if p0 > 0 && new_inner_start > old_inner_start {
+                for b in old_inner_start..new_inner_start {
+                    grad_jobs.push((
+                        sess.swa_pages[b % SWA_INNER_BLKS],
+                        sess.swa_outer_pages[b % SWA_OUTER_BLKS],
+                    ));
                 }
+            }
 
-                if let Some(ref prep) = next_prep {
-                    e.barrier();
-                    pool.encode_verify_body(&e, prep, capture_taps);
+            // Snapshot hot physical page IDs for k_full_commit_verify_sparse BEFORE next_prep mutates meta[0]!
+            let last_commit_page = (new_pos - 1) / pt;
+            for lp in first_page..=last_commit_page {
+                let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                commit_write_pids.push(hot_pid);
+            }
+
+            // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
+            let completed_end = new_pos / pt;
+            for lp in first_page..completed_end {
+                if sess.sum_pages[lp] == u32::MAX {
+                    let spid = pool.alloc_sum_page()?;
+                    let hot_pid = pool.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                    plan.summaries.push((lp, hot_pid, spid));
                 }
+            }
+        }
 
-                drop(encoder);
-                *submitted = true;
-                cb.commit();
-                sparse_gpu_time(&cb)?
-            };
+        // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
+        unsafe {
+            let mp0 = pool.meta[0].contents().as_ptr() as *mut u32;
+            for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
+                *mp0.add(pool.ml.swa_grad_src as usize + j) = sp;
+                *mp0.add(pool.ml.swa_grad_dst as usize + j) = dp;
+            }
+            let mp1 = pool.meta[1].contents().as_ptr() as *mut u32;
+            for (j, &(_, hp, sp)) in plan.summaries.iter().enumerate() {
+                *mp1.add(j) = hp;
+                *mp1.add(16 + j) = sp;
+                *mp1.add(32 + j) = pool.cfg.page_toks as u32;
+            }
+            for (j, &hp) in commit_write_pids.iter().enumerate() {
+                *mp1.add(48 + j) = hp;
+            }
+        }
 
-            gpu_ms
+        // Plan the next verification against the proposed position. Keep the
+        // session at p0 until both operations finish on the GPU.
+        let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
+            let prep = pool.prepare_verify_step_tree(sess, plan.pos, plan.committed_pages, next_tree, toks_opt)?;
+            plan.kept_pages = plan.committed_pages.cover(plan.pos + next_tree.max_depth + 1, pool.cfg.page_toks);
+            Some(prep)
+        } else {
+            None
         };
+
+        let cb = pool.encode_sparse_step(
+            p0, path, &grad_jobs, commit_cs_slot, &plan.summaries,
+            next_prep.as_ref().map(|prep| (prep, capture_taps)), after_commit,
+        );
+        *submitted = true;
+        cb.commit();
+        let gpu_ms = sparse_gpu_time(&cb)?;
         for (lp, _, spid) in plan.summaries.drain(..) {
             sess.sum_pages[lp] = spid;
         }
@@ -5608,6 +5501,125 @@ impl<'a> Kv256kPool<'a> {
         Ok(gpu_ms)
     }
 
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sparse_step(
+        &self,
+        p0: usize,
+        path: &[usize],
+        grad_jobs: &[(u32, u32)],
+        commit_cs_slot: u32,
+        sum_jobs: &[(usize, u32, u32)],
+        next: Option<(&PreparedSparseVerify, bool)>,
+        after_commit: impl FnOnce(&Enc, &Buf, &Buf),
+    ) -> CmdBuf {
+        let n_acc = path.len();
+        let (path_lo, path_hi) = crate::spec::pack_node_path(path);
+        let cb = self.eng.gpu.cmd();
+        {
+            let vb = self.verify_buf.as_ref().unwrap();
+            let encoder = SparseEncoder(Some(Enc::new(&cb)));
+            let e = encoder.0.as_ref().unwrap();
+            if n_acc > 0 {
+                e.buf(&self.swa_inner, 0, 3);
+                e.buf(&self.cs_pool_hcs, 0, 4);
+                e.buf(&self.swa_inner_sc, 0, 6);
+                e.buf(&self.meta[0], 0, 7);
+                e.buf(&self.swa_outer_comp, 0, 8);
+                e.buf(&self.swa_outer_sc, 0, 9);
+                e.buf(&vb.swa_ver, 0, 11);
+
+                if !grad_jobs.is_empty() {
+                    for s_idx in 0..N_SWA {
+                        let ga = SwaCompressArgs {
+                            n_jobs: grad_jobs.len() as u32,
+                            inner_cap: self.swa_inner_cap as u32,
+                            outer_cap: self.swa_outer_cap as u32,
+                            slot_start: s_idx as u32,
+                            inner_fp16: self.cfg.swa_inner_fp16 as u32,
+                            src_pid_off: self.ml.swa_grad_src,
+                            dst_pid_off: self.ml.swa_grad_dst,
+                            pad0: 0,
+                        };
+                        enc_go(self.eng, e, 0, C_KVPREP, "k_swa_compress_outer", &ga, (grad_jobs.len() * KV_BLK, NKV, 1), 128);
+                    }
+                }
+
+                let cm = SwaCommitChunkArgs {
+                    t: n_acc as u32,
+                    p0: p0 as u32,
+                    inner_cap: self.swa_inner_cap as u32,
+                    slot_idx: 0,
+                    inner_fp16: self.cfg.swa_inner_fp16 as u32,
+                    inner_pt_off: self.ml.swa_inner_pt,
+                    pad0: path_lo,
+                    pad1: path_hi,
+                };
+                enc_go(self.eng, e, 0, C_KVPREP, "k_swa_commit_verify_sparse", &cm, (n_acc, NKV, N_SWA), 128);
+
+                e.buf(&vb.cs_ring_hcs, 0, 8);
+                let ca = CsCommitArgs {
+                    n_acc: n_acc as u32,
+                    p0: p0 as u32,
+                    seq_cs: commit_cs_slot,
+                    max_batch: self.cfg.max_active_batch as u32,
+                    path_lo,
+                    path_hi,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                enc_go(self.eng, e, 0, C_KVPREP, "k_cs_commit_hcs", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
+
+                // Commit accepted path[0..n_acc] from sibling-safe FULL_VER_COMP/FULL_VER_SC into KV_COMP/KV_SCALES
+                // BEFORE summarizing any completed page!
+                e.buf(&self.kv_comp, 0, 3);
+                e.buf(&self.kv_scales, 0, 6);
+                e.buf(&self.meta[1], 0, 7);
+                e.buf(&vb.full_ver_comp, 0, 11);
+                e.buf(&vb.full_ver_sc, 0, 12);
+                let fca = FullCommitVerifyArgs {
+                    n_acc: n_acc as u32,
+                    p0: p0 as u32,
+                    pool_cap: self.lru.hot_cap as u32,
+                    page_toks: self.cfg.page_toks as u32,
+                    kv_bits: self.cfg.kv_bits,
+                    write_pid_off: 48,
+                    path_lo,
+                    path_hi,
+                };
+                enc_go(self.eng, e, 0, C_KVPREP, "k_full_commit_verify_sparse", &fca, (n_acc, NKV, N_FULL), 32);
+
+                if !sum_jobs.is_empty() {
+                    let kname = if self.cfg.use_wht2_sketch { "k_page_summarize_wht2" } else { "k_page_summarize_kv" };
+                    e.pso(&self.eng.gpu.pso(kname));
+                    e.buf(&self.kv_sum, 0, 8);
+                    let sa = PageSumArgs {
+                        pool_cap: self.lru.hot_cap as u32,
+                        slot_idx: 0,
+                        page_toks: self.cfg.page_toks as u32,
+                        kv_bits: self.cfg.kv_bits,
+                        n_pages: sum_jobs.len() as u32,
+                        pid_list_off: 0,
+                        spid_list_off: 16,
+                        cnt_list_off: 32,
+                        sum_pool_cap: self.cfg.sum_pool_pages as u32,
+                        pad0: 0, pad1: 0, pad2: 0,
+                    };
+                    e.bytes(&sa, 5);
+                    e.dispatch((sum_jobs.len(), NKV, N_FULL), 128);
+                    e.barrier();
+                }
+
+                // Fused tail: DSpark ingest_context_kv_path + optional DSpark draft + GPU token handoff into toks[0]!
+                after_commit(e, &vb.taps, &self.toks[0]);
+            }
+            if let Some((prep, capture_taps)) = next {
+                e.barrier();
+                self.encode_verify_body(e, prep, capture_taps);
+            }
+        }
+        cb
+    }
 
     /// Internal shared 48-layer decode encoder used by BOTH `upload_and_encode_decode_step` (batched argmax)
     /// and `step_single_logits` (B=1 full-vocab KL verification).
