@@ -1815,6 +1815,51 @@ kernel void k_ikv4_to_wht_compress(device const uchar * SRC [[buffer(3)]], const
 }
 #endif
 
+#if defined(INK_RT_H) && !defined(KV8)
+// ---- Helper (CUDA / ROCm): the sliding-window tail of an `.ikv` cartridge (records of codec WHT-KV4, as in the file)
+// into the engine's fp16 sliding-window ring: the arithmetic of the CPU decoder (inkling-ikv, src/ikv.rs,
+// mount_swa_slice_into_engine), so the ring gets the same bits. One launch per sliding-window slot.
+// SRC: the tail section of the file: the K mean per (slot, group) as fp16 (dc_bytes), then per (slot, group) the
+// records of head_stride bytes (132 per token). AUX: as for k_ikv4_to_wht_compress; the signs of the tail's codec
+// are at sign_off (K) and sign_off + N_SWA * NKV * HD (V).
+// Grid: (n, NKV, 1), TG = 128.
+struct Ikv4SwaArgs {
+    uint si, t_start, n, ring0;
+    uint cap, kb, vb, dc_bytes;
+    uint head_stride, sign_off, n_swa, pad0;
+};
+
+kernel void k_ikv4_swa_to_fp16(device const uchar * SRC [[buffer(3)]], constant Ikv4SwaArgs & a [[buffer(5)]],
+                               device half * DST [[buffer(8)]], device const float * AUX [[buffer(9)]],
+                               uint2 tgp [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sh[128];
+    const uint i = tgp.x, g = tgp.y;
+    if (i >= a.n) return;
+    const uint head = a.si * NKV + g;
+    device const uchar * rec = SRC + a.dc_bytes + (ulong) head * a.head_stride + (ulong) (a.t_start + i) * 132u;
+    const uint bk = rec[tid >> 1];
+    const uint bv = rec[66u + (tid >> 1)];
+    const uint hk = (uint) rec[64] | ((uint) rec[65] << 8);
+    const uint hv = (uint) rec[130] | ((uint) rec[131] << 8);
+    const uint nk = (tid & 1u) ? (bk >> 4) : (bk & 15u);
+    const uint nv = (tid & 1u) ? (bv >> 4) : (bv & 15u);
+    const float yk = AUX[24576u + hk * 16u + nk];
+    const float yv = AUX[24576u + hv * 16u + nv];
+    device const uchar * dcp = SRC + (ulong) head * HD * 2u + (ulong) tid * 2u;
+    const uint dch = (uint) dcp[0] | ((uint) dcp[1] << 8);
+    // (a mean with exponent bits all set counts as 0, as in the CPU decoder's table)
+    const float dc = ((dch & 0x7c00u) == 0x7c00u) ? 0.0f : float(as_type<half>((ushort) dch));
+    const float xk = wht128_tg(yk, tid, sg, lane, sh) * AUX[a.sign_off + head * HD + tid] + dc;
+    const float xv = wht128_tg(yv, tid, sg, lane, sh) * AUX[a.sign_off + a.n_swa * NKV * HD + head * HD + tid];
+    const ulong ring = (ulong) ((a.ring0 + i) % a.cap) * HD + tid;
+    DST[(ulong) a.kb + (ulong) g * a.cap * HD + ring] = half(xk);
+    DST[(ulong) a.vb + (ulong) g * a.cap * HD + ring] = half(xv);
+}
+#endif
+
 // ---- 2A. Legacy per-page Quest summary record (528 bytes, 16-byte aligned!) kept for Quest comparison.
 struct KvPageSummary {
     char k_min[128];

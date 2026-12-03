@@ -325,6 +325,13 @@ struct Ikv4ToWhtArgs {
     n_toks: u32, use_dc_mean: u32, src_page_bytes: u32, pad0: u32,
 }
 
+#[repr(C)] #[derive(Clone, Copy)]
+struct Ikv4SwaArgs {
+    si: u32, t_start: u32, n: u32, ring0: u32,
+    cap: u32, kb: u32, vb: u32, dc_bytes: u32,
+    head_stride: u32, sign_off: u32, n_swa: u32, pad0: u32,
+}
+
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageSumArgs {
     pool_cap: u32, slot_idx: u32, page_toks: u32, kv_bits: u32,
@@ -3142,10 +3149,12 @@ impl<'a> Kv256kPool<'a> {
     }
     /// The codec tables of `append_ikv4_kv`, once per pool: the signs of K and of V per (full slot, KV group, element)
     /// (N_FULL * NKV * HD each), and the value of code n of a vector with scale bits h at [h * 16 + n] (65536 * 16).
-    pub fn ikv4_set_tables(&mut self, signs_k: &[f32], signs_v: &[f32], values: &[f32]) -> Result<(), String> {
+    /// `swa_signs`: the signs of the sliding-window tail's codec, K then V (N_SWA * NKV * HD each), for
+    /// `ikv4_swa_to_engine`.
+    pub fn ikv4_set_tables(&mut self, signs_k: &[f32], signs_v: &[f32], values: &[f32], swa_signs: &[f32]) -> Result<(), String> {
         let n = N_FULL * NKV * HD;
-        assert!(signs_k.len() == n && signs_v.len() == n && values.len() == 65536 * 16);
-        let aux_bytes = (IKV4_AUX_HEAD + values.len()) * 4;
+        assert!(signs_k.len() == n && signs_v.len() == n && values.len() == 65536 * 16 && swa_signs.len() == 2 * N_SWA * NKV * HD);
+        let aux_bytes = (IKV4_AUX_HEAD + values.len() + swa_signs.len()) * 4;
         self.mem.reserve_host(aux_bytes + IKV4_STAGE_BYTES, "kv256k_ikv4")?;
         let gpu = &self.eng.gpu;
         let aux = gpu.buffer_dev(aux_bytes);
@@ -3154,10 +3163,46 @@ impl<'a> Kv256kPool<'a> {
         gpu.write(&aux, 0, b(signs_k));
         gpu.write(&aux, n * 4, b(signs_v));
         gpu.write(&aux, IKV4_AUX_HEAD * 4, b(values));
+        gpu.write(&aux, (IKV4_AUX_HEAD + values.len()) * 4, b(swa_signs));
         self.ikv4 = Some(Ikv4Bufs { stage, aux });
         Ok(())
     }
     pub fn ikv4_has_tables(&self) -> bool { self.ikv4.is_some() }
+    /// The sliding-window tail of an `.ikv` cartridge of codec WHT-KV4 into the engine's fp16 sliding-window ring, on
+    /// the device (the CPU decoder took 166 ms for a tail of 1,024 tokens). `tail`: the tail section of the file (the
+    /// K means as fp16, `dc_bytes`, then per (slot, group) `head_stride` bytes of records of 132 bytes); records
+    /// [t_start, t_start + n) go to ring places ring0, ring0 + 1, .. (modulo the ring). false: not possible here
+    /// (8-bit K/V, the section is larger than the staging buffer, no tables): the caller decodes on the CPU.
+    pub fn ikv4_swa_to_engine(&self, tail: &[u8], dc_bytes: usize, head_stride: usize, t_start: usize, n: usize, ring0: usize) -> bool {
+        let Some(bufs) = self.ikv4.as_ref() else { return false };
+        let eng = self.eng;
+        if eng.kv8 || tail.len() > IKV4_STAGE_BYTES || n == 0 || !eng.gpu.has_kernel("k_ikv4_swa_to_fp16") { return false; }
+        assert!(dc_bytes == N_SWA * NKV * HD * 2 && dc_bytes + N_SWA * NKV * head_stride <= tail.len() && (t_start + n) * 132 <= head_stride);
+        eng.gpu.write(&bufs.stage, 0, tail);
+        let cap = eng.swa_cap.get();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&eng.gpu.pso("k_ikv4_swa_to_fp16"));
+        e.buf(&bufs.stage, 0, 3);
+        e.buf(&eng.kv_swa.borrow(), 0, 8);
+        e.buf(&bufs.aux, 0, 9);
+        for slot in 0..N_SLOT {
+            let (is_swa, si) = eng.slot_kind[slot];
+            if !is_swa { continue; }
+            let (kb, vb, _) = eng.kv_slot(slot);
+            let a = Ikv4SwaArgs {
+                si: si as u32, t_start: t_start as u32, n: n as u32, ring0: (ring0 % cap) as u32,
+                cap: cap as u32, kb, vb, dc_bytes: dc_bytes as u32,
+                head_stride: head_stride as u32, sign_off: (IKV4_AUX_HEAD + 65536 * 16) as u32, n_swa: N_SWA as u32, pad0: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((n, NKV, 1), 128);
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        true
+    }
     /// `append_fp16_kv_from_engine` with the full-attention K/V taken from pages of an `.ikv` cartridge of codec
     /// WHT-KV4 as they are in the file, not from the engine's fp16 buffer (the sliding-window keys and the conv
     /// state still come from the engine). `pages`: whole pages of 64 tokens, `page_bytes` each; `tok0`: the first

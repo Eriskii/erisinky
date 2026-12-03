@@ -118,6 +118,18 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--vram GB`: GPU memory the engine may use, in MiB (0: what the device has free). CUDA / ROCm only.
 pub static VRAM_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What `Engine::load` keeps free of experts on a GPU with memory of its own, when the caller knows better than
+/// "the dense K/V cache at the full context": a session whose context lives in a Kv256k pool sets
+/// DENSE_RESERVE_CTX to the dense context it will really use (0: the engine's context) and EXTRA_RESERVE_BYTES to
+/// the bytes of its pool. Without them a pool of 131,072 tokens and more left 75% of the experts of the Q2_K model
+/// on a 12 GB card: the reserve was for 4 GiB of dense fp16 K/V that such a session does not hold.
+pub static DENSE_RESERVE_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static EXTRA_RESERVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The dense context the K/V reserve of the loaded engine covers (see DENSE_RESERVE_CTX): more positions than that
+/// in the dense K/V cache come out of memory nothing was set aside for.
+pub fn dense_reserve_ctx(max_ctx: usize) -> usize {
+    match DENSE_RESERVE_CTX.load(std::sync::atomic::Ordering::Relaxed) { 0 => max_ctx, n => max_ctx.min(n.max(EXT)) }
+}
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
@@ -903,7 +915,9 @@ impl Engine {
         // prefill batch: 4096 tokens on Apple Silicon; a GPU with its own memory starts with 1024 (the batch arena is
         // about 0.2 MiB per token, and that memory would otherwise hold experts)
         let chunk_default = if gpu.unified() { 4096 } else { 1024 };
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(chunk_default).min(max_ctx);
+        let chunk_env: Option<usize> = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok());
+        #[allow(unused_mut)]
+        let mut chunk: usize = chunk_env.unwrap_or(chunk_default).min(max_ctx);
         // ---- weights: one zero-copy buffer over the file (Apple Silicon, emulator), or the weight image with the
         // expert pool sized to the GPU memory budget
         #[cfg(target_os = "macos")]
@@ -921,12 +935,28 @@ impl Engine {
                 let avail = if gpu.unified() { usize::MAX } else { dev_free.saturating_sub(384 << 20) };
                 let budget = if asked > 0 { asked.min(avail) } else { avail };
                 // memory the engine needs besides the weights at the full context: K/V cache, prefill arena, conv state, staging
-                let kv = n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb + n_full * 2 * NKV * max_ctx * HD * kvb;
+                let mut rctx = dense_reserve_ctx(max_ctx);
+                let extra = EXTRA_RESERVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                 let lean = std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err();
-                let arena = BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb, geom).end as usize * 4;
                 let other = pb.data.len() + n_slot * NCH * 3 * 4 + (max_ctx + 8) * 4 + (96 << 20);
-                let reserve = kv + arena + other;
+                let reserve_for = |chunk: usize, rctx: usize| {
+                    let kv = n_swa * 2 * NKV * rctx.min(EXT) * HD * kvb + n_full * 2 * NKV * rctx * HD * kvb;
+                    kv + BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb, geom).end as usize * 4 + other + extra
+                };
+                let mut reserve = reserve_for(chunk, rctx);
                 let all = plan.all_units_bytes();
+                // A session with a pool (DENSE_RESERVE_CTX is set): when the experts do not all fit, but would with the
+                // smallest dense needs (a prefill batch of 256 tokens, dense K/V for 4096), take those. With one
+                // expert missing every kernel checks residency and no step is sent as a graph: decode at 258k tokens
+                // on a 12 GB card is 55 tok/s with 98% of the experts and about 90 with all of them.
+                if budget != usize::MAX && rctx < max_ctx && chunk_env.is_none() && budget.saturating_sub(plan.dense_end + reserve) < all {
+                    let (c2, r2) = (chunk.min(256), rctx.min(4 * EXT));
+                    if budget.saturating_sub(plan.dense_end + reserve_for(c2, r2)) >= all {
+                        chunk = c2;
+                        rctx = r2;
+                        reserve = reserve_for(c2, r2);
+                    }
+                }
                 let min_pool = crate::metal::xpool::XPool::min_pool_bytes(&plan);
                 let pool = if budget == usize::MAX { all } else { budget.saturating_sub(plan.dense_end + reserve).min(all) };
                 if pool < min_pool {
@@ -937,9 +967,10 @@ impl Engine {
                 // a token runs the loop layers once per pass
                 let weights: Vec<f64> = (0..n_phys).map(|i| if (loop_start..loop_end).contains(&i) { n_pass as f64 } else { 1.0 }).collect();
                 let xp = crate::metal::xpool::XPool::new(&gpu, &g, plan, pool, &weights);
-                eprintln!("[inkling] {}: {:.1} GiB total, budget {:.1} GiB -> dense weights {:.2} GiB + expert pool {:.2} GiB ({} of {} experts, {:.0}%) | reserved for K/V + prefill {:.2} GiB",
+                eprintln!("[inkling] {}: {:.1} GiB total, budget {:.1} GiB -> dense weights {:.2} GiB + expert pool {:.2} GiB ({} of {} experts, {:.0}%) | reserved for K/V + prefill {:.2} GiB{}",
                           gpu.device_name(), gib(dev_total), if budget == usize::MAX { gib(dev_total) } else { gib(budget) }, gib(xp.plan.dense_end), gib(xp.pool_bytes),
-                          xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve));
+                          xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve),
+                          if extra > 0 || rctx < max_ctx { format!(" (dense K/V for {rctx} tokens, {:.2} GiB for the caller's pool)", gib(extra)) } else { String::new() });
                 (xp.img.clone(), Some(xp))
             }
         };
