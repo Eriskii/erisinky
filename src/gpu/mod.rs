@@ -125,6 +125,9 @@ pub type Buf = Arc<BufInner>;
 impl MTLBuffer for BufInner {
     fn contents(&self) -> NonNull<c_void> {
         if self.host.is_null() { panic!("contents() on a device-only buffer ({} bytes): use Gpu::read / Gpu::write", self.len); }
+        // (INK_GPU_HOST=1 reports how often the host took a pointer into a shared buffer: on a GPU with memory of its
+        //  own every such use can move pages between host and device, so a count per token points at code to change)
+        CONTENTS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // the CPU is about to look at memory that queued kernels may still write
         self.sh.sync();
         NonNull::new(self.host as *mut c_void).unwrap()
@@ -179,6 +182,9 @@ impl PsoInner {
     }
 }
 pub type Pso = Arc<PsoInner>;
+
+/// uses of `contents()` since the process started (see there)
+pub static CONTENTS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `Gpu::read` for code that has the buffer and no `Gpu` at hand: a copy to host memory after all committed work,
 /// through the driver on a GPU with memory of its own (never through `contents()`, which moves pages).
@@ -466,6 +472,17 @@ impl Gpu {
             Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
             #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
+        }
+    }
+
+    /// Copy `len` bytes from one buffer to another on the device (after all committed work).
+    pub fn copy(&self, src: &Buf, soff: usize, dst: &Buf, doff: usize, len: usize) {
+        assert!(soff + len <= src.len && doff + len <= dst.len);
+        self.sh.sync();
+        match &self.sh.drv {
+            Drv::Cuda(d) => d.d2d(dst.dev + doff as u64, src.dev + soff as u64, len),
+            #[cfg(feature = "emu")]
+            _ => unsafe { std::ptr::copy_nonoverlapping(src.host.add(soff), dst.host.add(doff), len) },
         }
     }
 

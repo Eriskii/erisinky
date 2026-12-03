@@ -940,7 +940,9 @@ impl Engine {
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
-        let cap0 = KV_CAP0.min(max_ctx);
+        // (a GPU with memory of its own: start with the whole sliding window. Every growth there is a new pair of
+        //  buffers, a fill and 768 copies, and a short session grows four times in its first 1,024 tokens)
+        let cap0 = if gpu.unified_memory() { KV_CAP0 } else { EXT }.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(n_slot * NCH * 3 * 4);
@@ -1800,12 +1802,11 @@ impl Engine {
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
             // every (slot, K|V, group) row block moves to its place in the larger layout
             if !self.gpu.unified_memory() {
-                // (a GPU with memory of its own: copies through the driver. A CPU that touches these buffers makes the
+                // (a GPU with memory of its own: copies on the device. A CPU that touches these buffers makes the
                 //  driver move them to the host and back, whole, for the few pages it reads and writes)
                 let n = old * HD * eb;
-                let mut all = vec![0u8; nslots * 2 * NKV * n];
-                self.gpu.read(&buf.borrow(), 0, &mut all);
-                for blk in 0..nslots * 2 * NKV { self.gpu.write(&nb, blk * cap * HD * eb, &all[blk * n..(blk + 1) * n]); }
+                let ob = buf.borrow();
+                for blk in 0..nslots * 2 * NKV { self.gpu.copy(&ob, blk * n, &nb, blk * cap * HD * eb, n); }
             } else {
                 unsafe {
                     let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
@@ -1852,7 +1853,7 @@ impl Engine {
     pub fn shrink_kv(&self) {
         if self.kv_hold.get() { return; }
         let n_swa = self.geom.n_swa;
-        let cap0 = KV_CAP0.min(self.max_ctx);
+        let cap0 = if self.gpu.unified_memory() { KV_CAP0 } else { EXT }.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
         *self.kv_full.borrow_mut() = self.gpu.buffer(self.geom.n_full * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);

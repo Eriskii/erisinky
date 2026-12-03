@@ -146,6 +146,11 @@ impl Gpu {
     pub fn preload_kernels(&self) {}
     /// (the CUDA driver's expert pool; Apple GPUs address the whole model file)
     pub fn set_all_resident(&self) {}
+    /// copy between buffers (the CUDA / ROCm backend copies on the device)
+    pub fn copy(&self, src: &Buf, soff: usize, dst: &Buf, doff: usize, len: usize) {
+        assert!(soff + len <= src.length() && doff + len <= dst.length());
+        unsafe { std::ptr::copy_nonoverlapping((src.contents().as_ptr() as *const u8).add(soff), (dst.contents().as_ptr() as *mut u8).add(doff), len); }
+    }
     /// Apple GPUs share memory with the CPU
     pub fn unified_memory(&self) -> bool { true }
     /// (see the CUDA / ROCm driver: there a threadgroup runs on one of many processors)

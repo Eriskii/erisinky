@@ -57,6 +57,7 @@ type FnFree = unsafe extern "C" fn(u64) -> c_int;
 type FnMemset8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
 type FnHipMemset = unsafe extern "C" fn(u64, c_int, usize) -> c_int;
 type FnD2H = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type FnD2D = unsafe extern "C" fn(u64, u64, usize) -> c_int;
 type FnH2DAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
 type FnHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
 type FnHostFree = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -85,6 +86,7 @@ struct Api {
     host_free: FnHostFree,
     ctx_sync: FnCtxSync,
     d2h: FnD2H,
+    d2d: FnD2D,
     stream_sync: FnStreamSync,
     launch: FnLaunch,
     rtc_create: FnRtcCreate,
@@ -133,6 +135,7 @@ pub struct CudaDrv {
     /// then the launch count and the wait count at the last mark
     host: bool,
     host_ns: Cell<[u64; 6]>,
+    host_cc: Cell<u64>,
     /// debug mode: live allocations (address -> (bytes, CPU-visible)), allocations the probe kernel has read, the
     /// description of the launch that runs now
     allocs: RefCell<std::collections::BTreeMap<u64, (usize, bool)>>,
@@ -254,6 +257,7 @@ impl CudaDrv {
             host_free: sym!(cu, FnHostFree, "cuMemFreeHost"),
             ctx_sync: sym!(cu, FnCtxSync, "cuCtxSynchronize"),
             d2h: sym!(cu, FnD2H, "cuMemcpyDtoH_v2"),
+            d2d: sym!(cu, FnD2D, "cuMemcpyDtoD_v2"),
             stream_sync: sym!(cu, FnStreamSync, "cuStreamSynchronize"),
             launch: sym!(cu, FnLaunch, "cuLaunchKernel"),
             rtc_create: sym!(rtc, FnRtcCreate, "nvrtcCreateProgram"),
@@ -319,6 +323,7 @@ impl CudaDrv {
             host_free: sym!(hip, FnHostFree, "hipHostFree"),
             ctx_sync: sym!(hip, FnCtxSync, "hipDeviceSynchronize"),
             d2h: sym!(hip, FnD2H, "hipMemcpyDtoH"),
+            d2d: sym!(hip, FnD2D, "hipMemcpyDtoD"),
             stream_sync: sym!(hip, FnStreamSync, "hipStreamSynchronize"),
             launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
             rtc_create: sym!(r, FnRtcCreate, "hiprtcCreateProgram"),
@@ -354,7 +359,7 @@ impl CudaDrv {
             lazy_stat: Default::default(), probe_fn: Cell::new(None), xall: Cell::new(false),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
-            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(),
+            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(), host_cc: Cell::new(0),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
@@ -437,6 +442,13 @@ impl CudaDrv {
         if src.is_empty() { return; }
         check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(dev, src.as_ptr() as *const c_void, src.len(), self.stream) });
         check(self.vendor, "copy to the device (wait)", unsafe { (self.api.stream_sync)(self.stream) });
+    }
+    /// copy inside device memory (both ranges on the device; after the queue has been waited for)
+    pub fn d2d(&self, dst: u64, src: u64, len: usize) {
+        if len == 0 { return; }
+        let t0 = self.host_now();
+        check(self.vendor, "copy on the device", unsafe { (self.api.d2d)(dst, src, len) });
+        self.host_add(3, t0);
     }
     pub fn d2h(&self, dev: u64, dst: &mut [u8]) {
         if dst.is_empty() { return; }
@@ -689,12 +701,14 @@ impl CudaDrv {
             self.stream_sync();
             let wall = self.prof_t0.replace(Some(std::time::Instant::now())).map_or(0.0, |t| t.elapsed().as_secs_f64());
             let (h, st) = (self.host_ns.get(), self.stats.get());
+            let cc = super::CONTENTS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let cc0 = self.host_cc.replace(cc);
             self.host_ns.set([0, 0, 0, 0, st.launches + st.replayed, st.syncs]);
             if !label.is_empty() {
                 let ms = |k: usize| h[k] as f64 / 1e6;
                 let n = st.launches + st.replayed - h[4];
-                eprintln!("[host] {label}: {:.1} ms wall | {n} launches: {:.1} ms in the launch calls ({:.2} us each) | {} waits: {:.1} ms | staging copies {:.1} ms | read-backs {:.1} ms | rest of the host {:.1} ms",
-                          wall * 1e3, ms(0), h[0] as f64 / 1e3 / n.max(1) as f64, st.syncs - h[5], ms(1), ms(2), ms(3), wall * 1e3 - ms(0) - ms(1) - ms(2) - ms(3));
+                eprintln!("[host] {label}: {:.1} ms wall | {n} launches: {:.1} ms in the launch calls ({:.2} us each) | {} waits: {:.1} ms | staging copies {:.1} ms | read-backs {:.1} ms | rest of the host {:.1} ms | {} host pointers into shared buffers",
+                          wall * 1e3, ms(0), h[0] as f64 / 1e3 / n.max(1) as f64, st.syncs - h[5], ms(1), ms(2), ms(3), wall * 1e3 - ms(0) - ms(1) - ms(2) - ms(3), cc - cc0);
             }
             return;
         }
