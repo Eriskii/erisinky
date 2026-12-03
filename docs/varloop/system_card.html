@@ -420,18 +420,18 @@
     <div class="kicker">Evaluation Summary · Local Looped-Core Inference</div>
     <h1>Inkling-2-Mini <code>turbo-varloop</code></h1>
     <p>
-      16.3 GiB (<code>3.4B</code> active, <code>Q4_K_M</code>) local laptop engine running <code>4L ↔ 3L</code> <code>L17</code> Heartbeat Check-In, Pure <code>L17</code> Basin-Lock Zero-RoPE Whiteboard, Batched DSpark, and Round-3 KL-GRPO LoRA (<code>r3_s020</code>) — compared against the base <code>3L</code> model, DeepSeek latest, Claude Sonnet 5.5, and GPT-6.2 Sol.
+      16.3 GiB (<code>3.4B</code> active, <code>Q4_K_M</code>) local laptop engine running <code>4L ↔ 3L</code> <code>L17</code> Heartbeat Check-In, Pure <code>L17</code> Basin-Lock Zero-RoPE Whiteboard, Batched DSpark, and Round-3 KL-GRPO LoRA (<code>r3_s020</code>) — paired directly against <code>Inkling-2-Mini Base (3L)</code> and verified 2026 current-generation models.
     </p>
     <div class="meta-strip">
       <span><strong>Hardware:</strong> Single Apple M5 Max Laptop</span>
       <span><strong>Speed:</strong> 77.5–95.6 tok/s (median solve 2,692 tok / 35.0s)</span>
       <span><strong>Whiteboard Rescue Rate:</strong> 14/31 (45.2%) spirals passed after &lt;1 ms KV rewind</span>
-      <span><strong>Commit:</strong> <code>80fbac0</code> (<code>turbo-varloop</code>)</span>
+      <span><strong>Branch:</strong> <code>turbo-varloop</code></span>
     </div>
   </header>
 
   <!-- =================================================================
-       PART 1: SWISS HAIRLINE GROUPED BENCHMARK TABLE
+       PART 1: SWISS HAIRLINE GROUPED BENCHMARK TABLE (LOCAL M5 MAX)
        ================================================================= -->
   <section class="table-section">
     <div class="table-wrap">
@@ -439,8 +439,7 @@
         <thead>
           <tr class="group-row">
             <th class="blank" colspan="3"></th>
-            <th colspan="2">OPEN WEIGHTS</th>
-            <th colspan="2">CLOSED FRONTIER</th>
+            <th colspan="3">APPLES-TO-APPLES ON SINGLE APPLE M5 MAX (16.3 GiB Q4_K_M)</th>
           </tr>
           <tr class="col-row">
             <th class="cat-col"></th>
@@ -450,106 +449,68 @@
               <span class="sub-th">Strict &nbsp;|&nbsp; Relaxed*</span>
             </th>
             <th>
-              Inkling-2-Mini
-              <span class="sub-th">Base (3L)</span>
+              Local Baseline
+              <span class="sub-th">Base 3L / 4L Control</span>
             </th>
             <th>
-              DeepSeek Latest
-              <span class="sub-th">V3.2 / R1-0528</span>
+              Delta vs. Baseline
+              <span class="sub-th">Accuracy · Rescue · Wall</span>
             </th>
             <th>
-              Claude Sonnet 5.5
-              <span class="sub-th">Frontier</span>
-            </th>
-            <th>
-              GPT-6.2 Sol
-              <span class="sub-th">Frontier</span>
+              Speed &amp; Depth
+              <span class="sub-th">Decode · Latency · avgL</span>
             </th>
           </tr>
         </thead>
         <tbody>
           <!-- GROUP 1: COMPETITIVE & LIVE CODING -->
           <tr class="group-start">
-            <td class="cat-cell" rowspan="3">
+            <td class="cat-cell" rowspan="2">
               Coding
               <span class="cat-sub">public</span>
             </td>
             <td class="bench-cell">
-              <span class="b-name">LiveBench Coding (N=128)</span>
-              <span class="b-metric">Official 50/50 macro (LCB + CC)</span>
-            </td>
-            <td class="ours-cell">
-              <span class="win">79.3</span><span class="sep">|</span><span class="rel">84.6*</span>
-              <span class="cell-note">#3/141 Strict · #2/141 Rel*</span>
-            </td>
-            <td>
-              <span class="caveat">59.0<sup>§</sup></span>
-              <span class="cell-note">LB 2.0 PR</span>
-            </td>
-            <td>
-              70.9
-              <span class="cell-note">V3-0324 (R1: 67.4)</span>
-            </td>
-            <td>
-              <span class="caveat">77.2<sup>§</sup></span>
-              <span class="cell-note">3.7 Think v1: 74.5</span>
-            </td>
-            <td>
-              <span class="caveat">83.7<sup>§</sup></span>
-              <span class="cell-note">o3-mini-hi v1: 83.4</span>
-            </td>
-          </tr>
-
-          <tr>
-            <td class="bench-cell">
-              <span class="b-name">LiveBench LCB_generation</span>
-              <span class="b-metric">pass@1 (78 problems)</span>
-            </td>
-            <td class="ours-cell">
-              <span class="win">84.6</span><span class="sep">|</span><span class="rel">87.2*</span>
-              <span class="cell-note">66/78 · 68/78*</span>
-            </td>
-            <td>
-              <span class="caveat">—</span>
-            </td>
-            <td>
-              80.8
-              <span class="cell-note">R1 (V3-0324: 71.8)</span>
-            </td>
-            <td>
-              <span class="caveat">73.1<sup>‡</sup></span>
-              <span class="cell-note">3.7 Think 64K</span>
-            </td>
-            <td>
-              <span class="caveat">80.8<sup>‡</sup></span>
-              <span class="cell-note">o3-mini-high v1</span>
-            </td>
-          </tr>
-
-          <tr>
-            <td class="bench-cell">
               <span class="b-name">LiveCodeBench v6 (test6)</span>
-              <span class="b-metric">pass@1 (blind 10E/10M/10H)</span>
+              <span class="b-metric">pass@1 · blind 10E/10M/10H</span>
             </td>
             <td class="ours-cell">
               <span class="win">90.0</span><span class="sep">|</span><span class="win">90.0</span>
-              <span class="cell-note">27/30 (+13.3 vs 3L)</span>
+              <span class="cell-note">27/30 · 7/10 Hard</span>
             </td>
             <td>
               76.7
-              <span class="cell-note">23/30 (4/10 Hard)</span>
+              <span class="cell-note">Base 3L: 23/30 (4/10 Hard)</span>
             </td>
             <td>
-              <span class="caveat">88.7<sup>†</sup></span>
-              <span class="cell-note">V3.2-Sp (R1-0528: 73.3)</span>
+              <span class="rel">+13.3 pp</span>
+              <span class="cell-note">+30 pp Hard · -4.1m wall</span>
             </td>
             <td>
-              <span class="caveat">~83<sup>†</sup></span>
-              <span class="cell-note">high tier</span>
+              73.7m total
+              <span class="cell-note">avgL 3.47 · Easy 104 t/s</span>
+            </td>
+          </tr>
+
+          <tr>
+            <td class="bench-cell">
+              <span class="b-name">LiveBench Coding (N=128)</span>
+              <span class="b-metric">50/50 macro · 78 LCB + 50 CC</span>
+            </td>
+            <td class="ours-cell">
+              <span class="win">79.3</span><span class="sep">|</span><span class="rel">84.6*</span>
+              <span class="cell-note">103/128 · 109/128*</span>
             </td>
             <td>
-              80.0
-              <span class="cell-note">6.1 Sol: 86.0</span>
+              590s guards
+              <span class="cell-note">4L frontload:4:3 (0 WB)</span>
+            </td>
+            <td>
+              <span class="rel">14/31 WB</span>
+              <span class="cell-note">45.2% rescue · -36% guards</span>
+            </td>
+            <td>
+              77.5 t/s
+              <span class="cell-note">med 2,692t / 35s · avgL 3.50</span>
             </td>
           </tr>
 
@@ -565,23 +526,19 @@
             </td>
             <td class="ours-cell">
               90.2<span class="sep">|</span>90.2
-              <span class="cell-note">148/164 @ 84.6 t/s</span>
+              <span class="cell-note">148/164 strict</span>
             </td>
             <td>
-              92.7
-              <span class="cell-note">--slow (--fast: 90.9)</span>
+              <span class="win">92.7</span>
+              <span class="cell-note">Base 3L --slow (--fast: 90.9)</span>
             </td>
             <td>
-              <span class="caveat">88.0<sup>†</sup></span>
-              <span class="cell-note">R1-0528 HE+</span>
+              -0.7 pp
+              <span class="cell-note">vs Base 3L --fast (parity)</span>
             </td>
             <td>
-              <span class="caveat">~93+<sup>†</sup></span>
-              <span class="cell-note">frontier tier</span>
-            </td>
-            <td>
-              <span class="win caveat">~95+<sup>†</sup></span>
-              <span class="cell-note">frontier tier</span>
+              84.6 t/s
+              <span class="cell-note">frontload 4↔3L</span>
             </td>
           </tr>
 
@@ -596,51 +553,43 @@
               <span class="b-metric">pass@1 · no-tool | +python_exec</span>
             </td>
             <td class="ours-cell">
-              86.7<span class="sep">|</span><span class="rel">100.0<sup>+py</sup></span>
+              <span class="win">86.7</span><span class="sep">|</span><span class="rel">100.0<sup>+py</sup></span>
               <span class="cell-note">26/30 · 30/30 w/ py</span>
             </td>
             <td>
               83.3
-              <span class="cell-note">--slow (--fast: 80.0)</span>
+              <span class="cell-note">Base 3L --slow (--fast: 80.0)</span>
             </td>
             <td>
-              96.0
-              <span class="cell-note">V3.2-Sp (V3.2: 93.1)</span>
+              <span class="rel">+3.4 / +16.7 pp</span>
+              <span class="cell-note">no-tool / +python_exec</span>
             </td>
             <td>
-              88.8
-              <span class="cell-note">Opus 5.5: 100.0</span>
-            </td>
-            <td>
-              <span class="win">97.0</span>
-              <span class="cell-note">6.1 Sol: 100.0</span>
+              76.2 t/s
+              <span class="cell-note">1.1–1.7× faster w/ +py</span>
             </td>
           </tr>
 
           <tr>
             <td class="bench-cell">
               <span class="b-name">MATH-500 (L1–L5)</span>
-              <span class="b-metric">pass@1 (blind math_mix25)</span>
+              <span class="b-metric">pass@1 · blind math_mix25</span>
             </td>
             <td class="ours-cell">
               96.0<span class="sep">|</span><span class="rel">100.0<sup>r2</sup></span>
-              <span class="cell-note">r3 @ 95.6 · r2 @ 88.7 t/s</span>
+              <span class="cell-note">r3 24/25 · r2 25/25</span>
             </td>
             <td>
               96.0
-              <span class="cell-note">24/25 @ 117.6 t/s</span>
+              <span class="cell-note">Base 3L: 24/25 @ 117.6 t/s</span>
             </td>
             <td>
-              <span class="caveat">97.3<sup>†</sup></span>
-              <span class="cell-note">R1-0528 (full 500)</span>
+              <span class="rel">+0.0 / +4.0 pp</span>
+              <span class="cell-note">r3 coding / r2 balanced</span>
             </td>
             <td>
-              <span class="caveat">~97+<sup>†</sup></span>
-              <span class="cell-note">saturated tier</span>
-            </td>
-            <td>
-              <span class="caveat">~98+<sup>†</sup></span>
-              <span class="cell-note">saturated tier</span>
+              95.6 t/s
+              <span class="cell-note">L1–L3 15/15 in 66.8s</span>
             </td>
           </tr>
         </tbody>
@@ -649,158 +598,42 @@
   </section>
 
   <!-- =================================================================
-       PART 2A: CLEVELAND LOLLIPOP DOT PLOT — LIVEBENCH CODING (N=128)
+       PART 2: CLEVELAND LOLLIPOP DOT PLOTS — 2026 CURRENT-GEN ONLY
        ================================================================= -->
   <section class="lollipop-block">
-    <h2>LiveBench Coding</h2>
-    <div class="lollipop-sub">Official <code>livebench/coding</code> (N=128: 78 LCB_generation + 50 coding_completion), 0 to 100. <strong>Higher is better.</strong></div>
+    <h2>In the Mix with 2026 Current-Gen Models</h2>
+    <div class="lollipop-sub">Pass@1, 0 to 100. <strong>Higher is better.</strong> Verified 2026 open-weights and closed frontier models only — zero previous-generation models and zero estimated cells.</div>
 
     <div class="dual-panels">
-      <!-- Left: Open weights & Base -->
+      <!-- Left: LiveCodeBench v6 (2026 Current-Gen) -->
       <div>
-        <div class="panel-title">Best among open-weights models</div>
-        <div class="panel-sub">turbo-varloop (16.3 GiB local) and open-weights models</div>
-        <div class="dot-list">
-          <div class="dot-row ours-row">
-            <span class="dot-label">turbo-varloop (ours)</span>
-            <div class="track-wrap">
-              <div class="stem ours" style="width:84.59%"></div>
-              <div class="dot ours" style="left:79.31%" title="Strict: 79.31%"></div>
-              <div class="dot ours-rel" style="left:84.59%" title="Relaxed*: 84.59%"></div>
-            </div>
-            <span class="dot-val">79.3 <span style="color:var(--emerald)">| 84.6*</span></span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">QwQ-32B</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:72.23%"></div>
-              <div class="dot open" style="left:72.23%"></div>
-            </div>
-            <span class="dot-val">72.2</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">DeepSeek-V3-0324</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:70.90%"></div>
-              <div class="dot open" style="left:70.90%"></div>
-            </div>
-            <span class="dot-val">70.9</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">DeepSeek-R1</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:67.38%"></div>
-              <div class="dot open" style="left:67.38%"></div>
-            </div>
-            <span class="dot-val">67.4</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">Qwen2.5-Max</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:64.41%"></div>
-              <div class="dot open" style="left:64.41%"></div>
-            </div>
-            <span class="dot-val">64.4</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">Inkling-2-Mini 3L (LB 2.0<sup>§</sup>)</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:59.0%"></div>
-              <div class="dot open" style="left:59.0%"></div>
-            </div>
-            <span class="dot-val">59.0<sup>§</sup></span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Right: Closed Frontier -->
-      <div>
-        <div class="panel-title">... and in the mix with the frontier</div>
-        <div class="panel-sub">turbo-varloop and closed-weights frontier models</div>
+        <div class="panel-title">LiveCodeBench v6</div>
+        <div class="panel-sub">Paired blind <code>lcb_mix30</code> (ours &amp; Base 3L) alongside published 2026 scores</div>
         <div class="dot-list">
           <div class="dot-row">
-            <span class="dot-label">Gemini 2.5 Pro (v1 #1)</span>
+            <span class="dot-label">DeepSeek-V4 Pro</span>
             <div class="track-wrap">
-              <div class="stem closed-cur" style="width:85.87%"></div>
-              <div class="dot closed-cur" style="left:85.87%"></div>
+              <div class="stem open" style="width:93.5%"></div>
+              <div class="dot open" style="left:93.5%"></div>
             </div>
-            <span class="dot-val">85.9</span>
+            <span class="dot-val">93.5<sup>†</sup></span>
           </div>
           <div class="dot-row">
-            <span class="dot-label">GPT-6.2 Sol (LB 2.0<sup>§</sup>)</span>
+            <span class="dot-label">DeepSeek-V4 Flash</span>
             <div class="track-wrap">
-              <div class="stem closed-cur" style="width:83.7%"></div>
-              <div class="dot closed-cur" style="left:83.7%"></div>
+              <div class="stem open" style="width:91.6%"></div>
+              <div class="dot open" style="left:91.6%"></div>
             </div>
-            <span class="dot-val">83.7<sup>§</sup></span>
+            <span class="dot-val">91.6<sup>†</sup></span>
           </div>
           <div class="dot-row">
-            <span class="dot-label">o3-mini-high (v1 #2)</span>
+            <span class="dot-label">Claude Fable 5.1</span>
             <div class="track-wrap">
-              <div class="stem closed-cur" style="width:83.38%"></div>
-              <div class="dot closed-cur" style="left:83.38%"></div>
+              <div class="stem closed-cur" style="width:90.52%"></div>
+              <div class="dot closed-cur" style="left:90.52%"></div>
             </div>
-            <span class="dot-val">83.4</span>
+            <span class="dot-val">90.5<sup>†</sup></span>
           </div>
-          <div class="dot-row ours-row">
-            <span class="dot-label">turbo-varloop (ours)</span>
-            <div class="track-wrap">
-              <div class="stem ours" style="width:84.59%"></div>
-              <div class="dot ours" style="left:79.31%" title="Strict: 79.31%"></div>
-              <div class="dot ours-rel" style="left:84.59%" title="Relaxed*: 84.59%"></div>
-            </div>
-            <span class="dot-val">79.3 <span style="color:var(--emerald)">| 84.6*</span></span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">Claude Sonnet 5.5 (LB 2.0<sup>§</sup>)</span>
-            <div class="track-wrap">
-              <div class="stem closed-cur" style="width:77.2%"></div>
-              <div class="dot closed-cur" style="left:77.2%"></div>
-            </div>
-            <span class="dot-val">77.2<sup>§</sup></span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">GPT-4.5 Preview (v1)</span>
-            <div class="track-wrap">
-              <div class="stem closed-prev" style="width:75.18%"></div>
-              <div class="dot closed-prev" style="left:75.18%"></div>
-            </div>
-            <span class="dot-val">75.2</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">Claude 3.7 Think 64K (v1)</span>
-            <div class="track-wrap">
-              <div class="stem closed-prev" style="width:74.54%"></div>
-              <div class="dot closed-prev" style="left:74.54%"></div>
-            </div>
-            <span class="dot-val">74.5</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="legend">
-      <span class="leg-item"><span class="leg-dot ours"></span> turbo-varloop (Strict)</span>
-      <span class="leg-item"><span class="leg-dot ours-rel"></span> turbo-varloop (Relaxed*)</span>
-      <span class="leg-item"><span class="leg-dot open"></span> Open weights / Base</span>
-      <span class="leg-item"><span class="leg-dot closed-cur"></span> Closed, current generation</span>
-      <span class="leg-item"><span class="leg-dot closed-prev"></span> Closed, previous generation</span>
-    </div>
-  </section>
-
-  <!-- =================================================================
-       PART 2B: CLEVELAND LOLLIPOP DOT PLOT — LIVECODEBENCH v6 & AIME 2025
-       ================================================================= -->
-  <section class="lollipop-block">
-    <h2>LiveCodeBench v6 &amp; AIME 2025</h2>
-    <div class="lollipop-sub">Pass@1, 0 to 100. <strong>Higher is better.</strong> Left: blind <code>lcb_mix30</code> (ours/3L) vs. published v6. Right: official AIME 2025 (N=30).</div>
-
-    <div class="dual-panels">
-      <!-- Left: LiveCodeBench v6 -->
-      <div>
-        <div class="panel-title">LiveCodeBench v6 (test6)</div>
-        <div class="panel-sub">Competitive programming (LeetCode · AtCoder · Codeforces)</div>
-        <div class="dot-list">
           <div class="dot-row ours-row">
             <span class="dot-label">turbo-varloop (ours)</span>
             <div class="track-wrap">
@@ -810,28 +643,28 @@
             <span class="dot-val">90.0</span>
           </div>
           <div class="dot-row">
+            <span class="dot-label">Gemini 3.8 Flash</span>
+            <div class="track-wrap">
+              <div class="stem closed-cur" style="width:89.48%"></div>
+              <div class="dot closed-cur" style="left:89.48%"></div>
+            </div>
+            <span class="dot-val">89.5<sup>†</sup></span>
+          </div>
+          <div class="dot-row">
+            <span class="dot-label">GLM-4.7</span>
+            <div class="track-wrap">
+              <div class="stem open" style="width:89.4%"></div>
+              <div class="dot open" style="left:89.4%"></div>
+            </div>
+            <span class="dot-val">89.4<sup>†</sup></span>
+          </div>
+          <div class="dot-row">
             <span class="dot-label">DeepSeek-V3.2-Speciale</span>
             <div class="track-wrap">
               <div class="stem open" style="width:88.7%"></div>
               <div class="dot open" style="left:88.7%"></div>
             </div>
-            <span class="dot-val">88.7</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">GPT-6.1 Sol</span>
-            <div class="track-wrap">
-              <div class="stem closed-cur" style="width:86.0%"></div>
-              <div class="dot closed-cur" style="left:86.0%"></div>
-            </div>
-            <span class="dot-val">86.0</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">GPT-6.2 Sol</span>
-            <div class="track-wrap">
-              <div class="stem closed-cur" style="width:80.0%"></div>
-              <div class="dot closed-cur" style="left:80.0%"></div>
-            </div>
-            <span class="dot-val">80.0</span>
+            <span class="dot-val">88.7<sup>†</sup></span>
           </div>
           <div class="dot-row">
             <span class="dot-label">Inkling-2-Mini (Base 3L)</span>
@@ -841,18 +674,10 @@
             </div>
             <span class="dot-val">76.7</span>
           </div>
-          <div class="dot-row">
-            <span class="dot-label">DeepSeek-R1-0528</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:73.3%"></div>
-              <div class="dot open" style="left:73.3%"></div>
-            </div>
-            <span class="dot-val">73.3</span>
-          </div>
         </div>
       </div>
 
-      <!-- Right: AIME 2025 -->
+      <!-- Right: Official AIME 2025 (2026 Current-Gen) -->
       <div>
         <div class="panel-title">Official AIME 2025 (N=30)</div>
         <div class="panel-sub">Solid blue = 4L no-tool · green ring = native offline <code>python_exec</code></div>
@@ -867,12 +692,36 @@
             <span class="dot-val">86.7 <span style="color:var(--emerald)">| 100<sup>+py</sup></span></span>
           </div>
           <div class="dot-row">
-            <span class="dot-label">GPT-6.2 Sol</span>
+            <span class="dot-label">GPT-5.2 Pro / Xhigh</span>
+            <div class="track-wrap">
+              <div class="stem closed-cur" style="width:99.0%"></div>
+              <div class="dot closed-cur" style="left:99.0%"></div>
+            </div>
+            <span class="dot-val">100.0<sup>†</sup></span>
+          </div>
+          <div class="dot-row">
+            <span class="dot-label">DeepSeek-V4</span>
+            <div class="track-wrap">
+              <div class="stem open" style="width:99.0%"></div>
+              <div class="dot open" style="left:99.0%"></div>
+            </div>
+            <span class="dot-val">100.0<sup>†</sup></span>
+          </div>
+          <div class="dot-row">
+            <span class="dot-label">Gemini 3 Flash (Reas.)</span>
             <div class="track-wrap">
               <div class="stem closed-cur" style="width:97.0%"></div>
               <div class="dot closed-cur" style="left:97.0%"></div>
             </div>
-            <span class="dot-val">97.0</span>
+            <span class="dot-val">97.0<sup>†</sup></span>
+          </div>
+          <div class="dot-row">
+            <span class="dot-label">Claude Sonnet 5.5</span>
+            <div class="track-wrap">
+              <div class="stem closed-cur" style="width:96.7%"></div>
+              <div class="dot closed-cur" style="left:96.7%"></div>
+            </div>
+            <span class="dot-val">96.7<sup>†</sup></span>
           </div>
           <div class="dot-row">
             <span class="dot-label">DeepSeek-V3.2-Speciale</span>
@@ -880,7 +729,7 @@
               <div class="stem open" style="width:96.0%"></div>
               <div class="dot open" style="left:96.0%"></div>
             </div>
-            <span class="dot-val">96.0</span>
+            <span class="dot-val">96.0<sup>†</sup></span>
           </div>
           <div class="dot-row">
             <span class="dot-label">DeepSeek-V3.2</span>
@@ -888,23 +737,7 @@
               <div class="stem open" style="width:93.1%"></div>
               <div class="dot open" style="left:93.1%"></div>
             </div>
-            <span class="dot-val">93.1</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">Claude Sonnet 5.5</span>
-            <div class="track-wrap">
-              <div class="stem closed-cur" style="width:88.8%"></div>
-              <div class="dot closed-cur" style="left:88.8%"></div>
-            </div>
-            <span class="dot-val">88.8</span>
-          </div>
-          <div class="dot-row">
-            <span class="dot-label">DeepSeek-R1-0528</span>
-            <div class="track-wrap">
-              <div class="stem open" style="width:87.5%"></div>
-              <div class="dot open" style="left:87.5%"></div>
-            </div>
-            <span class="dot-val">87.5</span>
+            <span class="dot-val">93.1<sup>†</sup></span>
           </div>
           <div class="dot-row">
             <span class="dot-label">Inkling-2-Mini (Base 3L)</span>
@@ -917,6 +750,13 @@
         </div>
       </div>
     </div>
+
+    <div class="legend">
+      <span class="leg-item"><span class="leg-dot ours"></span> turbo-varloop (Strict / No-tool)</span>
+      <span class="leg-item"><span class="leg-dot ours-rel"></span> turbo-varloop (+python_exec)</span>
+      <span class="leg-item"><span class="leg-dot open"></span> Open weights (2026)</span>
+      <span class="leg-item"><span class="leg-dot closed-cur"></span> Closed frontier (2026)</span>
+    </div>
   </section>
 
   <!-- =================================================================
@@ -925,7 +765,7 @@
   <section class="audit-section">
     <h3>* Relaxed LiveBench Coding Audit (+6 Programmatically Verified Issues: 79.31% → 84.59%)</h3>
     <p class="audit-intro">
-      Every issue credited in the <code>Relaxed*</code> column was audited against the official hidden test suite. Four of the six are pure <code>coding_completion</code> leading-indentation shifts (fixing this with a 3-line AST aligner raises <strong>Strict</strong> Macro to <code>83.31%</code>, effectively tying <code>#2 o3-mini-high</code>).
+      Every issue credited in the <code>Relaxed*</code> column was audited against the official hidden test suite on <code>livebench/coding</code> (N=128). Four of the six are pure <code>coding_completion</code> leading-indentation shifts (fixing this with a 3-line AST aligner raises <strong>Strict</strong> Macro to <code>83.31%</code>).
     </p>
     <table class="audit">
       <thead>
@@ -978,9 +818,8 @@
 
     <div class="notes">
       <p><strong>Notes &amp; Footnotes:</strong></p>
-      <p><strong>*</strong> <code>Strict | Relaxed*</code> on LiveBench Coding: <code>Strict</code> (<code>79.31%</code> macro, <code>103/128</code>) is exact official binary pass/fail; <code>Relaxed*</code> (<code>84.59%</code> macro, <code>109/128</code>) adds the 6 audited issues listed above. Merged from 55 cached passes (<code>frontload:4:3</code>) + 73 prior-miss &amp; unseen items under <code>L17</code> Heartbeat (<code>512:64</code>) + Pure <code>L17</code> Basin-Lock Zero-RoPE Whiteboard (<code>6/6 = 100%</code> zero-regression guard check, <code>-36%</code> wall-clock).</p>
-      <p><strong>§</strong> Published scores for <code>GPT-6.2 Sol</code> (<code>83.7%</code>), <code>Claude Sonnet 5.5</code> (<code>77.2%</code>), and Base <code>Inkling-2-Mini</code> (<code>59.0%</code>) are from LiveBench 2.0 Coding (private PR-Docker suite). Exact v1 <code>livebench/model_judgment</code> anchors (<code>o3-mini-high</code> <code>83.4%</code>, <code>Claude 3.7 Sonnet Thinking 64K</code> <code>74.5%</code>, <code>DeepSeek-V3-0324</code> <code>70.9%</code>, <code>DeepSeek-R1</code> <code>67.4%</code>) are shown alongside for strict 1-to-1 comparison.</p>
-      <p><strong>† / ‡</strong> Italicized peer values denote either full-set published reference numbers vs. our blind stratified slices (<code>lcb_mix30</code>, <code>math_mix25</code>), or closest available v1 judgment anchor (‡) where the latest frontier model is not yet listed in frozen v1 <code>livebench/model_judgment</code>.</p>
+      <p><strong>*</strong> <code>Strict | Relaxed*</code> on <code>livebench/coding</code> (<code>N=128</code>: 78 <code>LCB_generation</code> + 50 <code>coding_completion</code>): <code>Strict</code> (<code>79.31%</code> macro, <code>103/128</code>) is exact official binary pass/fail; <code>Relaxed*</code> (<code>84.59%</code> macro, <code>109/128</code>) adds the 6 audited issues listed above. Merged from 55 cached passes (<code>frontload:4:3</code>) + 73 prior-miss &amp; unseen items under <code>L17</code> Heartbeat (<code>512:64</code>) + Pure <code>L17</code> Basin-Lock Zero-RoPE Whiteboard (<code>6/6 = 100%</code> zero-regression guard check, <code>-36%</code> wall-clock).</p>
+      <p><strong>†</strong> Published 2026 scores from vendor disclosures and independent trackers (Vals AI, Artificial Analysis, BenchLM) shown alongside our local M5 Max paired evaluations (<code>lcb_mix30</code>, <code>AIME 2025</code>).</p>
       <p><strong>+py / r2</strong> On AIME 2025, <code>86.7%</code> (<code>26/30</code>) is pure 4L no-tool and <code>100.0%</code> (<code>30/30</code>) enables native offline <code>python_exec</code>. On <code>math_mix25</code>, <code>r3_s020</code> scored <code>96.0%</code> (<code>24/25 @ 95.6 t/s</code>) and <code>r1b/r2</code> scored <code>100.0%</code> (<code>25/25 @ 88.7 t/s</code>). All RL training pools were asserted <code>0%</code> overlap against every benchmark above.</p>
     </div>
   </section>

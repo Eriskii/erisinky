@@ -7,9 +7,9 @@ Extends `erisinky` (`v0.2.1`) to run **Thinking Machines' variable-looped MoE mo
 
 ![Inkling-2-Mini turbo-varloop Benchmark Card](varloop_benchmark_card.jpg)
 
-*Measured locally on **Apple M5 Max (48 GB)**, `Q4_K_M` (`16.3 GiB`, `3.4B` active), `effort=0.50, temp=1.0, ctx=32768`, `77.5–95.6 tok/s` (median solved LiveBench problem: `2,692` tokens / `35.0s`). On official `livebench/coding` (`N=128`: `78` `LCB_generation` + `50` `coding_completion`), `turbo-varloop` ranks **`#3 / 141` Strict (`79.31%` Macro, `103/128`)** and **`#2 / 141` Relaxed\* (`84.59%` Macro, `109/128`)** vs. all full-coverage models in `livebench/model_judgment`.*
+*Measured locally on **Apple M5 Max (48 GB)**, `Q4_K_M` (`16.3 GiB`, `3.4B` active), `effort=0.50, temp=1.0, ctx=32768`, `77.5–95.6 tok/s` (median solved LiveBench problem: `2,692` tokens / `35.0s`). Top table is 100% apples-to-apples local M5 Max vs. paired `Inkling-2-Mini Base (3L)` / `4L` control; bottom chart plots verified 2026 current-generation models only.*
 
-*\*Relaxed (`+6` programmatically verified items): `lb_003` (valid interactive binary encoding), `lb_020` (valid multi-answer `(a+b+1)%10`), and 4 `coding_completion` continuations (`lb_078`, `lb_084`, `lb_098`, `lb_105`) passing 100% of hidden tests after aligning an 8/12-space leading indent. `§` LiveBench 2.0 PR-Docker published anchors vs. exact v1 `model_judgment` anchors listed underneath. `+py` enables offline `python_exec` inside `<|content_thinking|>` (`30/30` AIME 2025).*
+*\*Relaxed (`+6` programmatically verified items on `livebench/coding`, `79.31% → 84.59%` macro, `103/128 → 109/128`): `lb_003` (valid interactive binary encoding), `lb_020` (valid multi-answer `(a+b+1)%10`), and 4 `coding_completion` continuations (`lb_078`, `lb_084`, `lb_098`, `lb_105`) passing 100% of hidden tests after aligning an 8/12-space leading indent. `+py` enables offline `python_exec` inside `<|content_thinking|>` (`30/30` AIME 2025). `†` Published 2026 scores from vendor disclosures & independent trackers (Vals AI, Artificial Analysis, BenchLM).*
 
 ---
 

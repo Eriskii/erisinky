@@ -161,20 +161,15 @@ Cold `2L` starts suffer from single-recurrent-pass overconfidence on edge cases 
   - Fixed `L17` signal (no heartbeat): `6/6` guards in `506.5s` (`-14%`, `wb=0`)
   - **`+l17_ctrl` Heartbeat (`512:64`) + Basin-Lock (`>=2048`):** **`6/6` guards in `376.5s` (`-36%` vs `FL43`, `-26%` vs no-HB, `wb=0` on all 6!)** — all passing guards stayed `max_bl <= 661`, while closed-loop spirals locked at `4,827–5,762` and cleanly fired `<1 ms` Zero-RoPE Whiteboard compaction with zero token-count heuristics.
 
-### C. Official `livebench/coding` (`N=128`) — Ranked 1-to-1 vs. `140` Full-Coverage Models
+### C. `livebench/coding` v1 (`N=128`) — Full Local Evaluation & Frozen Mar 2025 HF Reference
 Merged `55` cached passes (`frontload:4:3`) + `73` prior-miss & unseen items under `+l17_ctrl:0.0:0.0:0.985:4096:0:2:512:64` (`77.5 t/s`, `avgL=3.50`, median solved problem: `2,692` tokens / `35.0s`, `157` heartbeats returned to `3L` vs `74` promoted to `4L`, **`14/31 = 45.2%`** Whiteboard spiral rescue rate):
 
-| Rank (`141` total) | Model | Official Macro | `LCB_gen` (`78`) | `coding_comp` (`50`) | Micro (`128`) |
-|---:|---|---:|---:|---:|---:|
-| `#1` | `gemini-2.5-pro-exp-03-25` | `85.87%` | `89.7%` | `82.0%` | `86.7%` |
-| — | **`turbo-varloop` (`3.4B` active, `Q4_K_M`) `[Relaxed*]`** | **`84.59%` (`#2`)** | **`87.2%`** | **`82.0%`** | **`85.2%`** |
-| `#2` | `o3-mini-2025-01-31-high` | `83.38%` | `80.8%` | `86.0%` | `82.8%` |
-| **`#3`** | **`turbo-varloop` (`3.4B` active, `Q4_K_M`) `[Strict]`** | **`79.31%`** | **`84.6%`** | **`74.0%`** | **`80.5%`** |
-| `#4` | `gpt-4.5-preview-2025-02-27` | `75.18%` | `74.4%` | `76.0%` | `75.0%` |
-| `#5` | `claude-3-7-sonnet-20250219-thinking-64k` | `74.54%` | `73.1%` | `76.0%` | `74.2%` |
-| `#6` | `qwq-32b` | `72.23%` | `88.5%` | `56.0%` | `75.8%` |
-| `#8` | `deepseek-v3-0324` | `70.90%` | `71.8%` | `70.0%` | `71.1%` |
-| `#11` | `deepseek-r1` | `67.38%` | `80.8%` | `54.0%` | `70.3%` |
+| Configuration (`livebench/coding` v1, `N=128`) | Official Macro (50/50) | `LCB_gen` (`78`) | `coding_comp` (`50`) | Micro (`128`) | Median Solve |
+|---|---:|---:|---:|---:|---:|
+| **`turbo-varloop` (`3.4B` active, `Q4_K_M`) `[Strict]`** | **`79.31%`** | **`84.6%` (`66/78`)** | **`74.0%` (`37/50`)** | **`80.5%` (`103/128`)** | `2,692` tok / `35.0s` |
+| **`turbo-varloop` (`3.4B` active, `Q4_K_M`) `[Relaxed*]`** | **`84.59%`** | **`87.2%` (`68/78`)** | **`82.0%` (`41/50`)** | **`85.2%` (`109/128`)** | `2,692` tok / `35.0s` |
+
+*(Note: Public HuggingFace `livebench/model_judgment` for this v1 `N=128` suite froze in March 2025; against that historical 140-model snapshot, `79.31%` Strict / `84.59%` Relaxed\* places `#3` / `#2` respectively. See [`system_card.html`](system_card.html) for verified 2026 current-generation comparisons on LiveCodeBench v6 and AIME 2025.)*
 
 *\*Relaxed adds 6 programmatically verified items: `lb_003` (valid interactive binary encoding), `lb_020` (valid multi-answer `(a+b+1)%10`), and 4 `coding_completion` continuations (`lb_078`, `lb_084`, `lb_098`, `lb_105`) passing 100% of hidden tests after aligning an 8/12-space leading indent.*
 
