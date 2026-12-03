@@ -6,6 +6,7 @@
 #
 #   MODEL=~/.inkling/models/Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf REF=ref/haiku.ff1024-healed-q2k tools/gpu_test.sh
 #                                     # a compressed model, with its own reference tokens
+#   SKIP_BUILD=1 tools/gpu_test.sh    # use the binary that is already in target/release (a prebuilt one)
 #
 # Steps: build, backend self-test (no model), parity with llama.cpp on the token files in ref/
 # (decode and prefill), short benchmark. The stock model downloads on first use (16.3 GiB) to
@@ -20,7 +21,7 @@ LONG_REF=${LONG_REF:-}; [ -z "${MODEL:-}" ] && LONG_REF=${LONG_REF:-ref/long}
 step() { echo; echo "=== $* ==="; }
 
 step "build"
-cargo build --release 2>&1 | tail -3 || exit 1
+if [ -n "${SKIP_BUILD:-}" ]; then echo "skipped (SKIP_BUILD is set): using $BIN"; else cargo build --release 2>&1 | tail -3 || exit 1; fi
 
 step "gpu-selftest"
 $BIN gpu-selftest || fail=1
