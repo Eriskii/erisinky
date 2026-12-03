@@ -1907,7 +1907,12 @@ impl Engine {
     }
     fn realloc_act(&self, bytes: usize) {
         let nb = self.gpu.buffer(bytes);
-        unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        if !self.gpu.unified_memory() {
+            // (device to device: host pointers would move both buffers' pages to the host and back)
+            self.gpu.copy(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        }
         *self.act.borrow_mut() = nb;
     }
     /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the batch arena if allocated)
