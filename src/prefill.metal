@@ -1250,7 +1250,31 @@ kernel void k_tohalf(device float * A [[buffer(2)]], constant ToHalfArgs & a [[b
 // Q4_K fast path: the block header (d, dmin, 12 scale bytes) is loaded once per super-block and kept in registers, so a k-step
 // is one 16-byte load + unpack with no dependent loads in front of it: the staging latency stalls every simdgroup of the tile.
 struct WHead { float d, m; uint s0, s1, s2; };
+#ifdef INK_RT_H
+// Q2_K on CUDA / ROCm: the 16 weights of a sub-block take one of four values, q * dl - ml with q = 0..3. They are
+// computed once (the same expression as deq16_q2k, so the same bits) and each weight picks its value with its two bits,
+// instead of a conversion, a multiply-add and a rounding per weight. (Apple GPUs keep deq16_q2k: its vector
+// conversions are cheap there, and this path has not been timed on Metal.)
+inline void wstage_q2k(device const uchar * wr, uint k0, thread half4 * w) {
+    device const block_q2_K * b = (device const block_q2_K *) (wr + (ulong) (k0 / 256u) * 84ul);
+    const uint sb = (k0 % 256u) / 16u, n = sb >> 3, qsh = 2u * ((sb & 7u) >> 1), hp = sb & 1u;
+    const uchar sc = b->scales[sb];
+    const float dl = float(b->d) * float(sc & 0xFu), ml = float(b->dmin) * float(sc >> 4);
+    const ulong lut = as_type<ulong>(half4(fma(float4(0.0f, 1.0f, 2.0f, 3.0f), dl, -ml)));      // value q in bits 16 q .. 16 q + 15
+    device const uint * qp = (device const uint *) (b->qs + 32u * n + 16u * hp);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint u = (qp[i] >> qsh) & 0x03030303u;       // the four 2-bit weights of these 4 bytes
+        const ulong v = ((lut >> (16u * (u & 3u))) & 0xFFFFul) | (((lut >> (16u * ((u >> 8) & 3u))) & 0xFFFFul) << 16)
+                      | (((lut >> (16u * ((u >> 16) & 3u))) & 0xFFFFul) << 32) | ((lut >> (16u * (u >> 24))) << 48);
+        w[i] = as_type<half4>(v);
+    }
+}
+#endif
 inline void wstage(device const uchar * wr, uint wtype, uint k0, uint hp, thread WHead & h, thread half4 * w) {
+#ifdef INK_RT_H
+    if (wtype == 10) { wstage_q2k(wr, k0 + hp * 16, w); return; }
+#endif
     if (wtype != 12) { deq16(wr, wtype, k0 + hp * 16, (thread half *) w); return; }
     device const block_q4_K * b = (device const block_q4_K *) wr + k0 / 256;
     const uint j = (k0 % 256) / 32;
