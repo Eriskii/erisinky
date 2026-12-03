@@ -8,7 +8,8 @@ All numbers: Tesla T4 (16 GB, 2018, 70 W; NVIDIA lists 8.1 TFLOPS single precisi
 the tensor cores, 320 GB/s memory bandwidth), driver 620.73, CUDA 12.4 container, 8 CPU cores, model
 `Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (7.74 GiB, all experts on the GPU), prompt
 `ref/long_prompt.txt` (2,394 tokens), default settings unless a row says otherwise. The stock
-`Q4_K_M` model has the same kernels with other weight formats; expect the same picture.
+`Q4_K_M` model has the same kernels with other weight formats. Its numbers on the same card are in
+"The expert pool with the stock model" below.
 
 ## How to measure
 
@@ -73,9 +74,25 @@ Facts that explain the numbers:
 - `--fast` prefills in batches of about 240 tokens while the drafter follows. That is why the fast
   mode prefill is slower (36 tokens/s).
 
-Not measured yet: the same profile with `INK_KERNEL_FLAGS=-DINK_MATMUL_NOP` (the multiply returns at
-once). It shows how much of each batch kernel is the multiply and how much is weight unpacking and
-token grouping. T4 job `6b10c5a2219d723235d57b64` runs it; see `docs/HANDOFF.md`.
+The same profile with `INK_KERNEL_FLAGS=-DINK_MATMUL_NOP` (the multiply returns at once, the results are
+wrong) shows how much of each batch kernel is the multiply and how much is weight unpacking and token
+grouping. The prefill then takes 1.58 s in 3,453 launches instead of 44.8 s: the multiply is about 96% of
+the prefill time.
+
+| Kernel, multiply switched off | Launches | Total | One launch | One launch with the multiply |
+|---|---:|---:|---:|---:|
+| `k_moe_sg8` | 282 | 748 ms | 2.65 ms | 50 ms |
+| `k_gemm_sg8` | 570 | 290 ms | 0.51 ms | 20 ms |
+| `k_tohalf` | 144 | 87 ms | 0.61 ms | |
+| `k_attn_h` | 144 | 77 ms | 0.53 ms | 33 ms |
+| `k_postconv_b` | 288 | 69 ms | 0.24 ms | |
+| `k_ctrl_gf` | 144 | 61 ms | 0.42 ms | |
+| `k_kvcopy` | 200 | 36 ms | 0.18 ms | |
+
+Compare the times of one launch, not the totals: with wrong results the tokens go to other experts, so
+the launch counts differ from the table above (`k_moe_sg4` is not among the first seven rows here, and
+the job kept only those). Weight unpacking and token grouping are about 5% of a `k_moe_sg8` launch and
+about 3% of a `k_gemm_sg8` launch.
 
 ## Decode (exact path, 64 tokens)
 
@@ -125,12 +142,19 @@ yet. Two things to look at:
   and this run used a compressed one. Compare `E[L]` with the stock model on the same card, and on a
   Mac with the same compressed model, before changing code.
 
-Not measured yet: `bench --fast -n 128` on the T4 (same job), and fast mode with the stock model.
+With 128 generated tokens instead of 64 (`bench --fast -n 128`): 25.0 tokens/s, `E[L]=1.09`, 58.8% of the
+drafted tokens accepted, 75.6 ms per verify step. With 64 tokens 88.9% were accepted.
+
+Short prompt (23 tokens), `run` against `run --slow`, 48 tokens: Q2_K model 18.5 against 18.4 tokens/s
+(`E[L]=1.31`, 91.7% accepted); stock model 10.5 against 8.9 tokens/s (`E[L]=1.12`, 62.5% accepted).
+
+Not measured yet: `bench --fast` with the stock model.
 
 ## Where to work, in order
 
 1. **The tensor multiply in `ink_rt.h` (`matmul2d::run`, `ink_coop`).** 98.7% of prefill and the
-   verify step of the fast mode go through it. Write the hot shapes by hand instead of the generic
+   verify step of the fast mode go through it, and the multiply itself is about 96% of the prefill
+   time (see the profile with `INK_MATMUL_NOP` above). Write the hot shapes by hand instead of the generic
    loop: (16, 64, 32) with `execution_simdgroup` (GEMM and expert GEMM) and the attention shapes
    (`AQ`/`AK`/`HD` in `prefill.metal`, `execution_threadgroup`). Load each operand tile once per step
    (fp16 pairs as one 32-bit load, convert once), keep the accumulators in registers in the layout
@@ -159,9 +183,41 @@ Not measured yet: `bench --fast -n 128` on the T4 (same job), and fast mode with
    into units that compile in parallel threads. (b) The cold pool: when the pool holds every expert
    (all compressed models on a 12 GB card), load them at start in a background thread instead of
    on first use.
-8. **AMD.** Nothing here was timed on an AMD GPU. The same four prefill kernels will dominate. On
+8. **The expert pool when the model does not fit.** See the next section: with the Q2_K model a pool
+   that holds 55% of the experts halves the decode speed, and the stock model on a 16 GB card is in
+   that situation (78%).
+9. **AMD.** Nothing here was timed on an AMD GPU. The same four prefill kernels will dominate. On
    cards without HMM support the managed-memory buffers are the first thing to check (see Limits in
    the port document).
+
+## The expert pool with the stock model
+
+The stock `Q4_K_M` model (16.3 GiB) does not fit the card, so part of the experts load on demand. Same
+benchmark as above (`bench --slow`, 2,394-token prompt, 64 generated tokens); the pool numbers are for the
+whole benchmark, prefill and decode together.
+
+| Model and budget | Experts on the GPU | Prefill | Decode | Faults | Experts loaded | Load time | Replaced | Launches run again |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q2_K, default budget | 100% | 52.4 tokens/s | 28.0 tokens/s | 235 | 3,027 (6.5 GiB) | 2.7 s | 0 | 16,725 |
+| Q2_K, `--vram 6` | 55% | 46.2 tokens/s | 14.6 tokens/s | 1,310 | 11,945 (25.8 GiB) | 9.7 s | 10,251 | 343,352 |
+| Q3_K, `--vram 12` | 100% | 51.1 tokens/s | 26.7 tokens/s | 241 | 3,022 (8.6 GiB) | 3.6 s | 0 | 22,105 |
+| Stock, default budget | 78% | 40.0 tokens/s | 11.6 tokens/s | 725 | 8,329 (42.6 GiB) | 18.9 s | 5,919 | 180,865 |
+| Stock, `--vram 12` | 65% | 35.3 tokens/s | 8.3 tokens/s | 1,189 | 11,523 (57.4 GiB) | 30.3 s | 9,537 | 321,157 |
+
+What the rows show:
+
+- A long prompt uses almost every expert: the 2,394-token prompt touched 3,027 of the 3,072. So a pool
+  that holds 78% of the experts replaces experts all the time during prefill, and decode starts with
+  the experts that the end of the prompt left in the pool.
+- With the stock model and the default budget the pool loaded 2.8 times the size of all experts
+  (15.2 GiB) in one benchmark. The load rate is 1.9 to 2.7 GiB/s from the page cache.
+- After a fault the driver runs the rest of the command buffer again: 250 to 270 launches per fault in
+  the three rows where the pool is too small, 70 to 90 where it holds every expert.
+
+Places to look: which experts the pool keeps when the prefill ends (the clock policy has no notion of
+prefill and decode), the number of copies per fault round (the host loads a unit with two weight copies
+and two table writes, `repair` in `src/gpu/xpool.rs`), and the number of launches between a fault and
+the point where the host sees it.
 
 ## Other measurements
 
@@ -173,6 +229,7 @@ Not measured yet: `bench --fast -n 128` on the T4 (same job), and fast mode with
 | Short prompt (23 tokens), then 128 tokens | prefill 2.5 s, decode 24.2 tokens/s |
 | Decode with a cold pool, first 61 tokens | 12.7 tokens/s (1,156 faults, 4.8 GiB loaded in 1.9 s) |
 | Expert load rate (host page cache to GPU) | 2.5 GiB/s |
-
-Not measured yet (T4 job `6b10c5a7219d723235d57b69`): the Q3_K model with `--vram 12`, and the stock
-`Q4_K_M` model with the full card and with `--vram 12`.
+| Q3_K model, `--vram 12`, short prompt (23 tokens), 48 tokens, exact path | 16.9 tokens/s |
+| Stock model, default budget, short prompt (23 tokens), 48 tokens, exact path | 8.9 tokens/s |
+| Kernel compile at the first start: Q2_K geometry / stock geometry | 184 s / 172 s |
+| Second start of a model with the kernel cache (Q3_K) | 1.2 s |

@@ -141,34 +141,85 @@ outputs, so they can run again safely.
 
 ### Real GPU: NVIDIA Tesla T4 (16 GB), CUDA
 
-Model: `Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (7.74 GiB) from
-`jakemannix/Inkling-2-Mini-Compressed-GGUF`. Driver 620.73.04, 14.6 GiB free. The dense weights take
-1.09 GiB, the expert pool 6.67 GiB (all 3,072 experts), the reserve 1.23 GiB: about 9 GiB in total,
-so this model is fully resident on a 12 GB card.
+Driver 620.73.04, container `nvidia/cuda:12.4.1-devel-ubuntu22.04`, 14.7 GiB total, 14.6 GiB free. Each
+table is one run of `tools/gpu_test.sh`. "Parity" compares the argmax at every generated position with
+the reference tokens. The logit hash covers the bits of every logit of a run.
 
-| Test | Result |
-|---|---|
-| `gpu-selftest` | 12 of 12 pass |
-| Accumulator tests (`cargo test`) | 2 of 2 pass |
-| Decode, 61 tokens, cold pool | 4.8 s; 1,156 faults repaired; logit hash `8403c064a3b8860a` |
-| Same decode with `--vram 6` (pool 3.68 GiB, 55% of the experts, 613 evictions) | same logit hash |
-| Prefill of 40 tokens + decode (`INK_PF=40`) | completes; 19/21 agreement with the stock-model reference (a different model) |
-| Speculative verify path against decode (`INK_VT=8`, 32 positions) | argmax 32/32 |
-| `run --slow` / `run` (fast mode) | 19.7 / 18.9 tokens/s, coherent text |
-| `bench`, exact path, 2,394-token prompt | prefill 53 tokens/s, decode 28.4 tokens/s |
-| `bench --fast` | prefill 36 tokens/s, decode 25.5 tokens/s |
+#### Stock model: `Inkling-2-Mini-Q4_K_M.gguf` (16.3 GiB)
 
-The first 24 tokens of `run --slow` are the same text on the T4 and in the emulator. The emulator gives
-31/32 in the verify test where the T4 gives 32/32: at position 18 the two best tokens are 0.2 apart
-in the emulator, and the verify path and the decode path differ by up to 1.4 per logit (different
-kernels, different order of the sums). This explanation is not confirmed: the per-position output of
-the T4 was not compared yet (`docs/HANDOFF.md`).
+The card cannot hold all experts. The reference tokens are from llama.cpp.
+
+| Test | Default budget, 14.1 GiB (2,410 of 3,072 experts, 78%) | `--vram 12` (1,986 experts, 65%) |
+|---|---|---|
+| `gpu-selftest` | 12 of 12 pass | |
+| Decode parity (`ref/haiku`, 61 tokens) | 39/39 | 39/39, same logit hash |
+| Prefill of 40 tokens + decode (`INK_PF=40`) | 21/21 | 21/21, same logit hash |
+| Long prompt (`ref/long`: 2,379 tokens prefilled, 24 decoded) | 23/23 | 23/23, same logit hash |
+| Speculative verify path against decode (`INK_VT=8`, 32 positions) | argmax 32/32, largest top-1 logit difference 0.18 | the same |
+| `bench`, exact path, 2,394-token prompt | prefill 40.0 tokens/s, decode 11.6 tokens/s | prefill 35.3 tokens/s, decode 8.3 tokens/s |
+| `run --slow` / `run` (fast mode), 48 tokens | 8.9 / 10.5 tokens/s, coherent text | |
+
+Every step of the script passes. The long prompt check runs with `-c 4096`, which leaves room for 2,487
+and 2,063 experts. Logit hashes: decode `32ccfc93b79efdaa`, prefill `8af0b48f9135bfd4`, long
+prompt `f4392459102b706f`.
+
+The speeds include the expert loads. During the benchmark with the default budget the pool loaded 8,329
+experts (42.6 GiB) in 18.9 s and replaced 5,919 of them; with `--vram 12` it loaded 11,523 experts
+(57.4 GiB) in 30.3 s and replaced 9,537.
+
+#### Compressed models (`jakemannix/Inkling-2-Mini-Compressed-GGUF`)
+
+These models fit a 12 GB card with every expert on the GPU.
+
+`Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (7.74 GiB): dense weights 1.09 GiB, expert pool 6.67 GiB
+(all 3,072 experts), reserve 1.23 GiB, about 9 GiB in total. The reference tokens
+(`ref/haiku.ff1024-healed-q2k.tokens`) were written by the decode path of this engine in the emulator
+(`INK_REF_WRITE`), not by llama.cpp. So parity for this model means: the T4 produces the tokens that the
+emulator produces.
+
+| Test | Default budget (all experts) | `--vram 6` (1,694 experts, 55%) |
+|---|---|---|
+| `gpu-selftest` | 12 of 12 pass | |
+| Decode parity (61 tokens) | 39/39 | 39/39, same logit hash |
+| Prefill of 40 tokens + decode (`INK_PF=40`) | **20/21** (position 50 differs) | 20/21, same position, same logit hash |
+| Speculative verify path against decode (`INK_VT=8`, 32 positions) | argmax 32/32, largest top-1 logit difference 2.59 | the same |
+| `bench`, exact path, 2,394-token prompt | prefill 52.4 tokens/s, decode 28.0 tokens/s | prefill 46.2 tokens/s, decode 14.6 tokens/s |
+| `bench --fast -n 128` | prefill 35.6 tokens/s, decode 25.0 tokens/s | |
+| `run --slow` / `run` (fast mode), 48 tokens | 18.4 / 18.5 tokens/s, coherent text | |
+
+The script reports a failure for this model because of the prefill row. Logit hashes: decode
+`c05cd0e659d28a5a`, prefill `8516b37efb8d3746`.
+
+`Inkling-2-Mini-FF1024-ZS-imatrix-Q3_K.gguf` (9.8 GiB) with `--vram 12`: expert pool 8.72 GiB (all experts);
+`bench` gives prefill 51.1 tokens/s and decode 26.7 tokens/s; `run --slow` gives 16.9 tokens/s with coherent
+text. No parity check ran for this model: it has no reference tokens.
+
+#### Open: the batched kernels with the Q2_K model
+
+Single-token decode of the Q2_K model agrees with the emulator in every run above. The kernels that work on
+batches of tokens (prefill and the speculative verify step) give values that differ more than they do with
+the stock model:
+
+- Prefill check: after a prefill of 40 tokens, position 50 gives token 153247. Single-token decode gives
+  token 30 at that position. Both budgets give the same result, so the expert pool is not the cause.
+- Verify against decode on the T4: the argmax agrees at 32 of 32 positions, but the top-1 logit differs by up
+  to 2.59. With the stock model the largest difference is 0.18.
+- T4 against emulator, same model and same tokens: the decode logits agree within 0.003 at all 32 positions.
+  The verify logits differ by up to 2.2 (position 23: 46.22 on the T4, 48.40 in the emulator). At position 18
+  the verify path of the emulator prefers token 13 (30.28), where decode and the T4 prefer token 6 (30.07).
+  That is why the emulator reports 31/32 in the verify test and the T4 reports 32/32.
+
+The cause is not known. Two candidates: (a) the batched kernels keep intermediate values in fp16, and this
+model reacts more strongly to the rounding than the stock model does; then Metal shows the same spread with
+this model. (b) A defect in the Q2_K paths of the batched kernels, or in their translation. Checks that
+decide between them: `INK_PF=40 check-tokens` and `INK_VT=8 check-verify-tokens` with this model on Apple
+Silicon, and `INK_VDBG=prefill check-verify-tokens` (layer 0 of token 0: decode against a prefill of one
+token) on any backend.
 
 Where the time goes on the T4, and where to tune: [`cuda_tuning.md`](cuda_tuning.md).
 
-Not run on the T4 yet: the complete `tools/gpu_test.sh` with the compressed model reference
-(`MODEL=... REF=ref/haiku.ff1024-healed-q2k`), the Q3_K model with `--vram 12`, and the stock `Q4_K_M`
-model with a 12 GB budget. Two jobs for these were started; their results are not read.
+Not run on a real GPU yet: `bench --fast` with the stock model, and a card that has 12 GB (the 12 GB rows
+above are the 16 GB card with `--vram 12`).
 
 ### Emulator, compilers and mock drivers
 
@@ -199,7 +250,7 @@ run-time compilation with the vendor compiler, the kernel cache, staging, the la
 dispatch, fault repair and replay.
 
 Not tested: a run on a real AMD GPU (the HIP path is compile-tested with ROCm 7.2.4 and run against a
-mock runtime only), and the stock model on a real NVIDIA GPU. The
+mock runtime only). The
 changed Metal sources (the `INK_XW` macro, the new `selftest.metal`) were not compiled on a Mac. What
 the mock cannot show is how the real drivers behave (managed memory, asynchronous execution, memory
 limits). Start with `inkling gpu-selftest` on new hardware.
@@ -229,7 +280,21 @@ INK_BACKEND=hip INK_HIP=tools/mock_cuda/out/libmockcuda.so LD_LIBRARY_PATH=/opt/
 
 # a real GPU
 tools/gpu_test.sh                           # or: modal run tools/modal_gpu_test.py
+
+# a real GPU in a container (the T4 runs above): image nvidia/cuda:12.4.1-devel-ubuntu22.04
+apt-get update && apt-get install -y curl git build-essential ca-certificates
+curl -sSf https://sh.rustup.rs | sh -s -- -y && . $HOME/.cargo/env
+git clone --depth 1 REPOSITORY_URL /work && cd /work
+VRAM='0 12' tools/gpu_test.sh               # the stock model: downloads 16.3 GiB on first use
+# a compressed model with its own reference tokens:
+mkdir -p $HOME/.inkling/models
+curl -L -o $HOME/.inkling/models/M.gguf \
+  https://huggingface.co/jakemannix/Inkling-2-Mini-Compressed-GGUF/resolve/main/Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf
+MODEL=$HOME/.inkling/models/M.gguf REF=ref/haiku.ff1024-healed-q2k VRAM='0 6' tools/gpu_test.sh
 ```
+
+The first start of a model geometry compiles the kernels for 170 s to 240 s; later starts load the cache
+in about 1 s.
 
 ## Limits
 
