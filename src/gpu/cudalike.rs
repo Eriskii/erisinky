@@ -519,6 +519,73 @@ impl CudaDrv {
         check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(dev, src.as_ptr() as *const c_void, src.len(), self.stream) });
         check(self.vendor, "copy to the device (wait)", unsafe { (self.api.stream_sync)(self.stream) });
     }
+    /// Copy many host ranges to the device: (device address, host address, bytes) each. Several threads copy the
+    /// ranges into one of two page-locked buffers while the stream copies the other buffer to the device (the scheme
+    /// of antstanley/inky-lambda's weight loader). A copy from ordinary memory goes through the driver's own staging
+    /// with one thread: 5.6 GiB/s for the experts of the Q2_K model on an RTX 4070 Ti host. INK_UPLOAD_THREADS=N
+    /// (default 8; 0: the plain copies).
+    pub fn h2d_many(&self, segs: &[(u64, *const u8, usize)]) {
+        const CH: usize = 64 << 20;
+        let threads = std::env::var("INK_UPLOAD_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+        let total: usize = segs.iter().map(|s| s.2).sum();
+        let plain = |segs: &[(u64, *const u8, usize)]| for &(dev, p, n) in segs { self.h2d(dev, unsafe { std::slice::from_raw_parts(p, n) }); };
+        if threads == 0 || total < (16 << 20) { return plain(segs); }
+        let bufs = [self.host_ring(CH), self.host_ring(CH)];
+        let free = |b: &[(*mut u8, bool); 2]| for &(p, pinned) in b { if pinned { unsafe { (self.api.host_free)(p as *mut c_void); } } };
+        if !bufs[0].1 || !bufs[1].1 { free(&bufs); return plain(segs); }       // (no page-locked memory: nothing to gain)
+        // pieces of at most CH bytes
+        let mut pieces: Vec<(u64, usize, usize)> = Vec::with_capacity(segs.len());
+        for &(dev, p, n) in segs {
+            let mut o = 0;
+            while o < n { let k = (n - o).min(CH); pieces.push((dev + o as u64, p as usize + o, k)); o += k; }
+        }
+        // an event per buffer: its copies to the device are complete
+        let mut ev: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
+        let evs = self.api.events.filter(|(create, _, _)| unsafe { create(&mut ev[0], 2) == 0 && create(&mut ev[1], 2) == 0 });
+        let mut busy = [false; 2];
+        let (mut i, mut b) = (0usize, 0usize);
+        while i < pieces.len() {
+            let mut j = i;
+            let mut bytes = 0usize;
+            while j < pieces.len() && bytes + pieces[j].2 <= CH { bytes += pieces[j].2; j += 1; }
+            // this buffer's last copies must have left it
+            if busy[b] {
+                match evs { Some((_, _, wait)) => check(self.vendor, "event synchronize", unsafe { wait(ev[b]) }), None => self.stream_sync() }
+                busy[b] = false;
+            }
+            let base = bufs[b].0 as usize;
+            // host: pieces i..j into the buffer, back to back, by `threads` threads (each a run of pieces of about equal bytes)
+            let mut offs: Vec<usize> = Vec::with_capacity(j - i);
+            let mut o = 0usize;
+            for p in &pieces[i..j] { offs.push(o); o += p.2; }
+            let per = bytes.div_ceil(threads.max(1)).max(1);
+            std::thread::scope(|sc| {
+                let (mut k0, mut acc) = (0usize, 0usize);
+                for k in 0..(j - i) {
+                    acc += pieces[i + k].2;
+                    if acc >= per || k + 1 == j - i {
+                        let (run, run_offs) = (&pieces[i + k0..i + k + 1], &offs[k0..k + 1]);
+                        sc.spawn(move || for (p, &o) in run.iter().zip(run_offs) {
+                            unsafe { std::ptr::copy_nonoverlapping(p.1 as *const u8, (base + o) as *mut u8, p.2); }
+                        });
+                        k0 = k + 1;
+                        acc = 0;
+                    }
+                }
+            });
+            for (p, &o) in pieces[i..j].iter().zip(&offs) {
+                check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(p.0, (base + o) as *const c_void, p.2, self.stream) });
+            }
+            match evs {
+                Some((_, record, _)) => { check(self.vendor, "event record", unsafe { record(ev[b], self.stream) }); busy[b] = true; }
+                None => self.stream_sync(),
+            }
+            i = j;
+            b ^= 1;
+        }
+        self.stream_sync();
+        free(&bufs);
+    }
     /// copy inside device memory (both ranges on the device; after the queue has been waited for)
     pub fn d2d(&self, dst: u64, src: u64, len: usize) {
         if len == 0 { return; }

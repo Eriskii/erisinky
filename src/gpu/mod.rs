@@ -488,6 +488,18 @@ impl Gpu {
     }
 
     /// Copy `len` bytes from one buffer to another on the device (after all committed work).
+    /// `write` for many ranges of one buffer: (offset in the buffer, host address, bytes) each. On a GPU with memory
+    /// of its own several threads stage the ranges in page-locked memory (see `CudaDrv::h2d_many`).
+    pub fn write_many(&self, b: &Buf, segs: &[(usize, *const u8, usize)]) {
+        for s in segs { assert!(s.0 + s.2 <= b.len); }
+        self.sh.sync();
+        match &self.sh.drv {
+            Drv::Cuda(d) => { let v: Vec<(u64, *const u8, usize)> = segs.iter().map(|s| (b.dev + s.0 as u64, s.1, s.2)).collect(); d.h2d_many(&v); }
+            #[cfg(feature = "emu")]
+            _ => for s in segs { unsafe { std::ptr::copy_nonoverlapping(s.1, b.host.add(s.0), s.2) } },
+        }
+    }
+
     /// `read` without the wait for the queue: for bytes written by a command buffer that the caller has waited for,
     /// while command buffers committed after it (which do not write these bytes) may still run.
     pub fn read_done(&self, b: &Buf, off: usize, dst: &mut [u8]) {

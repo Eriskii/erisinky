@@ -280,9 +280,8 @@ impl XPool {
         hdr[16..20].copy_from_slice(&((plan.dense_end >> 8) as u32).to_le_bytes());
         gpu.write(&img, 0, &hdr);
         // dense tensors
-        for &(foff, n, ioff) in &plan.dense {
-            gpu.write(&img, ioff as usize, unsafe { std::slice::from_raw_parts(g.map.add(foff as usize), n as usize) });
-        }
+        let dense: Vec<(usize, *const u8, usize)> = plan.dense.iter().map(|&(foff, n, ioff)| (ioff as usize, unsafe { g.map.add(foff as usize) } as *const u8, n as usize)).collect();
+        gpu.write_many(&img, &dense);
         let st = Rc::new(RefCell::new(State {
             plan: plan.clone(), img_dev: img.dev_addr(), map: g.map, classes, layer_class, where_: vec![None; nl * NE],
             stats: XStats::default(), verbose: std::env::var("INK_XPOOL_LOG").is_ok(),
@@ -309,6 +308,8 @@ impl XPool {
         let st = &mut *guard;
         let plan = st.plan.clone();
         let mut tab = vec![0u8; XROWS * NE * 4];
+        // (image offset, address in the mapped file, bytes) of every part: copied together below
+        let mut segs: Vec<(usize, *const u8, usize)> = Vec::with_capacity(2 * plan.layers() * plan.nexp);
         for l in 0..plan.layers() {
             let c = st.layer_class[l];
             let (gu, dn) = (plan.xt[2 * l], plan.xt[2 * l + 1]);
@@ -317,8 +318,8 @@ impl XPool {
                 let off = st.classes[c].base + slot * st.classes[c].unit;
                 let dn_off = off + al(gu.ebytes + PAD, 256);
                 unsafe {
-                    gpu.write(&self.img, off, std::slice::from_raw_parts(st.map.add(gu.foff as usize + e * gu.ebytes), gu.ebytes));
-                    gpu.write(&self.img, dn_off, std::slice::from_raw_parts(st.map.add(dn.foff as usize + e * dn.ebytes), dn.ebytes));
+                    segs.push((off, st.map.add(gu.foff as usize + e * gu.ebytes), gu.ebytes));
+                    segs.push((dn_off, st.map.add(dn.foff as usize + e * dn.ebytes), dn.ebytes));
                 }
                 st.classes[c].slots[slot] = Some((l as u16, e as u16));
                 st.classes[c].refd[slot] = true;
@@ -329,6 +330,7 @@ impl XPool {
                 st.stats.load_bytes += (gu.ebytes + dn.ebytes) as u64;
             }
         }
+        gpu.write_many(&self.img, &segs);
         gpu.write(&self.img, XTAB_OFF, &tab);
         st.stats.load_ns += t0.elapsed().as_nanos() as u64;
         if st.verbose { eprintln!("[xpool] preload: {} units, {:.1?}", st.stats.loads, t0.elapsed()); }
