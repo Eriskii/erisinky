@@ -251,6 +251,63 @@ inline void dot_q3k(device const uchar * const * w, int nb, device const float *
 // quantized row dot products against x in threadgroup memory. NR rows, row pointers w[r].
 // all 32 lanes participate; returns per-lane partial sums in sumf[r] (caller simd_sums).
 
+#ifdef INK_RT_H
+// NVIDIA / AMD: every read of a block first (the 32 values of x, then per row the 2-byte words of the lane's weights, the
+// scale words, d and dmin), then the arithmetic of the other form, operation for operation (see dot_q2k).
+template <int NR>
+inline void dot_q4k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * y4 = x + ib * 256 + 64 * iq + 8 * ir;
+        float yl[16], yh[16];
+        #pragma unroll
+        for (short i = 0; i < 8; ++i) { yl[i + 0] = y4[i + 0]; yl[i + 8] = y4[i + 32]; yh[i + 0] = y4[i + 128]; yh[i + 8] = y4[i + 160]; }
+        ushort q1v[NR][4], q2v[NR][4], s0v[NR], s2v[NR], s4v[NR], dv[NR], mv[NR];
+        #pragma unroll
+        for (short row = 0; row < NR; ++row) {
+            device const block_q4_K * b = (device const block_q4_K *) w[row] + ib;
+            device const ushort * sc = (device const ushort *) b->scales + iq;
+            device const ushort * q1 = (device const ushort *) b->qs + 16 * iq + 4 * ir;
+            device const ushort * q2 = q1 + 32;
+            #pragma unroll
+            for (short i = 0; i < 4; ++i) { q1v[row][i] = q1[i]; q2v[row][i] = q2[i]; }
+            s0v[row] = sc[0]; s2v[row] = sc[2]; s4v[row] = sc[4];
+            dv[row] = *(device const ushort *) &b->d; mv[row] = *(device const ushort *) &b->dmin;
+        }
+        float4 sumy = 0.0f;
+        #pragma unroll
+        for (short i = 0; i < 8; ++i) { sumy[0] += yl[i + 0]; sumy[1] += yl[i + 8]; sumy[2] += yh[i + 0]; sumy[3] += yh[i + 8]; }
+        #pragma unroll
+        for (short row = 0; row < NR; ++row) {
+            ushort sc16[4];
+            sc16[0] = s0v[row] & 0x3f3f;
+            sc16[1] = s2v[row] & 0x3f3f;
+            sc16[2] = ((s4v[row] >> 0) & 0x0f0f) | ((s0v[row] & 0xc0c0) >> 2);
+            sc16[3] = ((s4v[row] >> 4) & 0x0f0f) | ((s2v[row] & 0xc0c0) >> 2);
+            // (the bytes of sc16, low byte first, as the other form reads them through a pointer)
+            const uint c0 = sc16[0] & 0xFFu, c1 = sc16[0] >> 8, c2 = sc16[1] & 0xFFu, c3 = sc16[1] >> 8;
+            const uint c4 = sc16[2] & 0xFFu, c5 = sc16[2] >> 8, c6 = sc16[3] & 0xFFu, c7 = sc16[3] >> 8;
+            float4 acc1 = 0.0f, acc2 = 0.0f;
+            #pragma unroll
+            for (short i = 0; i < 4; ++i) {
+                acc1[0] += yl[2 * i + 0] * (q1v[row][i] & 0x000F);
+                acc1[1] += yl[2 * i + 1] * (q1v[row][i] & 0x0F00);
+                acc1[2] += yl[2 * i + 8] * (q1v[row][i] & 0x00F0);
+                acc1[3] += yl[2 * i + 9] * (q1v[row][i] & 0xF000);
+                acc2[0] += yh[2 * i + 0] * (q2v[row][i] & 0x000F);
+                acc2[1] += yh[2 * i + 1] * (q2v[row][i] & 0x0F00);
+                acc2[2] += yh[2 * i + 8] * (q2v[row][i] & 0x00F0);
+                acc2[3] += yh[2 * i + 9] * (q2v[row][i] & 0xF000);
+            }
+            sumf[row] += ink_h2f(dv[row]) * ((acc1[0] + 1.f / 256.f * acc1[1]) * (uchar) c0 +
+                                             (acc1[2] + 1.f / 256.f * acc1[3]) * (uchar) c1 * 1.f / 16.f +
+                                             (acc2[0] + 1.f / 256.f * acc2[1]) * (uchar) c4 +
+                                             (acc2[2] + 1.f / 256.f * acc2[3]) * (uchar) c5 * 1.f / 16.f) -
+                         ink_h2f(mv[row]) * (sumy[0] * (uchar) c2 + sumy[1] * (uchar) c3 + sumy[2] * (uchar) c6 + sumy[3] * (uchar) c7);
+        }
+    }
+}
+#else
 template <int NR>
 inline void dot_q4k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
     const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
@@ -294,6 +351,7 @@ inline void dot_q4k(device const uchar * const * w, int nb, device const float *
         }
     }
 }
+#endif
 
 template <int NR>
 inline void dot_q6k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
