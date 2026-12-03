@@ -192,6 +192,7 @@ impl Dev {
         req(sup.shader_int64, "shaderInt64");
         req(sup.shader_int16, "shaderInt16");
         req(s11.storage_buffer16_bit_access, "storageBuffer16BitAccess");
+        req(s11.variable_pointers, "variablePointers");   // threadgroup pointers in the translated Metal kernels
         req(s12.buffer_device_address, "bufferDeviceAddress");
         req(s12.shader_int8, "shaderInt8");
         req(s12.shader_float16, "shaderFloat16");
@@ -203,6 +204,8 @@ impl Dev {
         let feats = vk::PhysicalDeviceFeatures::default().shader_int64(true).shader_int16(true);
         let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
             .storage_buffer16_bit_access(true)
+            .variable_pointers(true)
+            .variable_pointers_storage_buffer(s11.variable_pointers_storage_buffer != 0)
             .uniform_and_storage_buffer16_bit_access(s11.uniform_and_storage_buffer16_bit_access != 0);
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)

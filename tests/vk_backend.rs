@@ -71,7 +71,7 @@ fn reduce_atomics_subgroups() {
             assert!((s - want).abs() < 1e-3, "tg={tg} group {t}: {s} vs {want}");
         }
         assert_eq!(as_slice::<u32>(&cnt, 1)[0], n as u32, "atomic counter (tg={tg})");
-        assert_eq!(&as_slice::<u32>(&info, 3)[..], &[32, tg as u32, tg as u32 / 32], "subgroup info (tg={tg})");
+        assert_eq!(&as_slice::<u32>(&info, 4)[..], &[32, tg as u32, tg as u32 / 32, 0], "subgroup info / SIMD-group layout (tg={tg})");
     }
 }
 

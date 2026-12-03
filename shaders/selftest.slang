@@ -2,6 +2,17 @@
 // threadgroup reductions, atomics, indirect dispatch, >4 GiB addressing, cooperative matrices, read bandwidth.
 #include "_common.slang"
 
+// threadgroup-wide sum through module-global scratch (kernels.metal's tg_sum, without a threadgroup pointer)
+groupshared float st_red[32];
+float st_tg_sum(float v, uint sg, uint lane, uint nsg) {
+    v = WaveActiveSum(v);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) st_red[sg] = v;
+    GroupMemoryBarrierWithGroupSync();
+    float r = lane < nsg ? st_red[lane] : 0.0f;
+    return WaveActiveSum(r);
+}
+
 struct FillArgs { uint base; uint stride; };
 
 // y[gid] = base + gid * stride  (bytes ABI, TG spec constant, thread_position_in_grid)
@@ -18,10 +29,12 @@ struct PCReduce { float* x; float* out; uint* counter; uint* info; };
 [numthreads(TG, 1, 1)]
 void k_st_reduce(uniform PCReduce pc, uint3 tgid : SV_GroupID, uint tid : SV_GroupIndex, uint3 gid : SV_DispatchThreadID) {
     uint lane = WaveGetLaneIndex(), sg = tid / WaveGetLaneCount(), nsg = TG / WaveGetLaneCount();
-    float s = tg_sum(pc.x[gid.x], sg, lane, nsg);
+    float s = st_tg_sum(pc.x[gid.x], sg, lane, nsg);
     if (tid == 0) pc.out[tgid.x] = s;
     InterlockedAdd(*pc.counter, 1u);
     if (gid.x == 0) { pc.info[0] = WaveGetLaneCount(); pc.info[1] = TG; pc.info[2] = nsg; }
+    // SIMD-group layout: lane == tid % 32 and subgroup == tid / 32, as the translated Metal kernels assume
+    if (lane != tid % WaveGetLaneCount() || WaveReadLaneAt(tid, 0) != sg * WaveGetLaneCount()) InterlockedAdd(pc.info[3], 1u);
 }
 
 // info[tid] = subgroup size, with [WaveSize(16)]

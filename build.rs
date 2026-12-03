@@ -4,9 +4,11 @@
 //!
 //! - Every `[shader("compute")]` entry point is a kernel, named by its function name (the Metal kernel / `host_name`).
 //! - `[WaveSize(N)]` on an entry point requests subgroup size N (default 32, Metal's SIMD-group width).
-//! - Files starting with `_` are include-only (`#include "_common.slang"`).
-//! - A file that mentions `KV8` is also compiled with `-DKV8=1` as the `kv8` variant (the engine's `--kv8` cache).
-//! - `SLANGC` overrides the compiler path.
+//! - Files starting with `_` are include-only (`#include "_common.slang"`). `shaders/gen/` holds the Metal kernels
+//!   translated by tools/msl2slang.py; they compile like the hand-written ones.
+//! - A file that mentions `KV8` (itself or through its `#include`s) is also compiled with `-DKV8=1` as the `kv8`
+//!   variant (the engine's `--kv8` cache).
+//! - `SLANGC` overrides the compiler path. Modules compile in parallel.
 
 use std::env;
 use std::fmt::Write as _;
@@ -71,60 +73,84 @@ fn wave_sizes(src: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// does `f` (or anything it includes, resolved against `shaders/`) mention `word`?
+fn mentions(f: &Path, word: &str, seen: &mut Vec<PathBuf>) -> bool {
+    if seen.iter().any(|s| s == f) { return false; }
+    seen.push(f.to_path_buf());
+    let Ok(src) = fs::read_to_string(f) else { return false };
+    if src.contains(word) { return true; }
+    src.lines().filter_map(|l| l.trim().strip_prefix("#include \"").and_then(|r| r.split('"').next()))
+        .any(|inc| mentions(&Path::new("shaders").join(inc), word, seen))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" { return; }
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=shaders/gen");
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let slangc = env::var("SLANGC").unwrap_or_else(|_| "slangc".into());
-    let mut files: Vec<PathBuf> = fs::read_dir("shaders")
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+    let mut files: Vec<PathBuf> = ["shaders", "shaders/gen"].iter()
+        .flat_map(|d| fs::read_dir(d).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default())
+        .collect();
     files.retain(|p| p.extension().is_some_and(|e| e == "slang"));
     files.sort();
     for f in &files { println!("cargo:rerun-if-changed={}", f.display()); }
     files.retain(|p| !p.file_name().unwrap().to_string_lossy().starts_with('_'));
 
+    // (file, variant, define, output)
+    let mut jobs: Vec<(PathBuf, &str, Option<&str>, PathBuf)> = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix("shaders").unwrap().with_extension("");
+        let stem = rel.to_string_lossy().replace('/', "_");
+        jobs.push((f.clone(), "", None, out.join(format!("{stem}.spv"))));
+        if mentions(f, "KV8", &mut Vec::new()) { jobs.push((f.clone(), "kv8", Some("-DKV8=1"), out.join(format!("{stem}.kv8.spv")))); }
+    }
+    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let hs: Vec<_> = jobs.iter().map(|(f, variant, define, spv)| {
+            let slangc = &slangc;
+            s.spawn(move || {
+                let mut cmd = Command::new(slangc);
+                cmd.arg(f).args(["-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name", "-O2"])
+                    // "profile implicitly upgraded" (capabilities are enabled at device creation), "implicit conversion
+                    // not recommended" (the translated MSL relies on C conversions)
+                    .args(["-warnings-disable", "41012,30081"])
+                    .arg("-I").arg("shaders").arg("-o").arg(spv);
+                if let Some(d) = define { cmd.arg(d); }
+                let res = cmd.output().unwrap_or_else(|e| {
+                    panic!("failed to run `{slangc}` ({e}); the Vulkan backend needs the Slang compiler (it's in `nix develop`)")
+                });
+                if res.status.success() { Ok(()) } else {
+                    Err(format!("slangc failed on {} [{variant}]:\n{}{}", f.display(),
+                        String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)))
+                }
+            })
+        }).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let errs: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
+    if !errs.is_empty() { panic!("{}", errs.join("\n")); }
+
     let mut modules = String::new();
     let mut kernels = String::new();
     let mut seen: Vec<(String, String, String)> = Vec::new(); // (variant, kernel, file)
-    let mut nmod = 0usize;
-    for f in &files {
+    for (nmod, (f, variant, _, spv)) in jobs.iter().enumerate() {
         let src = fs::read_to_string(f).unwrap();
-        let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
         let waves = wave_sizes(&src);
-        let mut variants = vec![("", None)];
-        if src.contains("KV8") { variants.push(("kv8", Some("-DKV8=1"))); }
-        for (variant, define) in variants {
-            let spv = out.join(if variant.is_empty() { format!("{stem}.spv") } else { format!("{stem}.{variant}.spv") });
-            let mut cmd = Command::new(&slangc);
-            cmd.arg(f).args(["-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name", "-O2"])
-                .args(["-warnings-disable", "41012"]) // "profile implicitly upgraded" (capabilities are enabled at device creation)
-                .arg("-I").arg("shaders").arg("-o").arg(&spv);
-            if let Some(d) = define { cmd.arg(d); }
-            let res = cmd.output().unwrap_or_else(|e| {
-                panic!("failed to run `{slangc}` ({e}); the Vulkan backend needs the Slang compiler (it's in `nix develop`)")
-            });
-            if !res.status.success() {
-                panic!("slangc failed on {} [{variant}]:\n{}{}", f.display(),
-                    String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
+        let bytes = fs::read(spv).unwrap();
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        writeln!(modules, "    include_bytes!({:?}),", spv.display().to_string()).unwrap();
+        for e in parse_spirv(&words) {
+            if let Some(prev) = seen.iter().find(|s| s.0 == *variant && s.1 == e.name) {
+                panic!("kernel `{}` defined in both {} and {}", e.name, prev.2, f.display());
             }
-            let bytes = fs::read(&spv).unwrap();
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            writeln!(modules, "    include_bytes!({:?}),", spv.display().to_string()).unwrap();
-            for e in parse_spirv(&words) {
-                if let Some(prev) = seen.iter().find(|s| s.0 == variant && s.1 == e.name) {
-                    panic!("kernel `{}` defined in both {} and {}", e.name, prev.2, f.display());
-                }
-                seen.push((variant.to_string(), e.name.clone(), f.display().to_string()));
-                let sg = waves.iter().find(|w| w.0 == e.name).map_or(32, |w| w.1);
-                let ls = if e.spec_local_size { [0, 0, 0] } else { e.local_size };
-                writeln!(kernels, "    KernelDesc {{ variant: {variant:?}, name: {:?}, module: {nmod}, local_size: {ls:?}, subgroup: {sg} }},",
-                    e.name).unwrap();
-            }
-            nmod += 1;
+            seen.push((variant.to_string(), e.name.clone(), f.display().to_string()));
+            let sg = waves.iter().find(|w| w.0 == e.name).map_or(32, |w| w.1);
+            let ls = if e.spec_local_size { [0, 0, 0] } else { e.local_size };
+            writeln!(kernels, "    KernelDesc {{ variant: {variant:?}, name: {:?}, module: {nmod}, local_size: {ls:?}, subgroup: {sg} }},",
+                e.name).unwrap();
         }
     }
     let gen = format!(
