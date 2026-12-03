@@ -156,6 +156,46 @@ kernel void st_mm_sg(device const half * X [[buffer(0)]], device const half * Wd
     }
 }
 
+// 7b. timing kernel (`inkling bench-mm`): the fp16 GEMM loop of prefill (k_gemm_sg8 in prefill.metal) without the weight
+//     unpacking. A threadgroup of 8 simdgroups stages a 64-row x 32-k tile of half weights per k-step (double-buffered) and
+//     every simdgroup runs the tensor multiply on its own 16 tokens. Y[T][R] = X[T][K] * W[R][K]^T, grid (T / 128, R / 64).
+struct StBenchArgs { uint K, T, R, pad; };
+kernel void st_mm_bench(device const half * X [[buffer(0)]], device const half * Wd [[buffer(1)]], device float * O [[buffer(2)]],
+                        constant StBenchArgs & a [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sa[2][ST_M * ST_K];
+    const uint K = a.K, T = a.T, t0 = (tgq.x * 8 + sg) * 16, r0 = tgq.y * ST_M;
+    const bool on = t0 < T;
+    const int nt = on ? min(16, (int) (T - t0)) : 0;
+    auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(ST_K, ST_M));
+    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(ST_K, ST_M));
+    auto tX = tensor(X + (ulong) (on ? t0 : 0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, ST_M, ST_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
+    const bool wact = tid < 128;                 // 128 threads stage 16 weights each: row widx / 32, k offset widx % 32
+    const uint widx = tid * 16;
+    device const half * wr = Wd + (ulong) (r0 + widx / ST_K) * K + (widx % ST_K);
+    half wv[16];
+    if (wact) for (int i = 0; i < 16; i++) sa[0][widx + i] = wr[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint buf = 0;
+    for (uint k0 = 0; k0 < K; k0 += ST_K) {
+        const bool more = k0 + ST_K < K;
+        if (more && wact) for (int i = 0; i < 16; i++) wv[i] = wr[k0 + ST_K + i];
+        if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
+        if (more && wact) for (int i = 0; i < 16; i++) sa[buf ^ 1][widx + i] = wv[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1;
+    }
+    if (!on) return;
+    for (short q = 0; q < 8; ++q) {
+        const auto ix = cT.get_multidimensional_index(4 * q);
+        const uint r = r0 + ix[0], t = t0 + ix[1];
+        if (t < T) for (int e = 0; e < 4; e++) O[(ulong) t * a.R + r + e] = cT[4 * q + e];
+    }
+}
+
 // 8. tensor matmul, 4 simdgroups, result stored to threadgroup memory: P[32 q][64 keys] = Q[32][128] * K[64][128]^T (mode multiply),
 //    then O[32 q][128 d] += P[32][64] * V[64 keys][128] (no transpose), as prefill attention does
 kernel void st_mm_tg(device const half * Q [[buffer(0)]], device const half * Kd [[buffer(1)]], device const half * V [[buffer(2)]],

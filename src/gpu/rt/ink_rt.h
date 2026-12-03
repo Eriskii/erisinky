@@ -613,6 +613,43 @@ template <class V, int M, int N, int P> struct ink_coop {
     }
 };
 
+// ---- the hot shape of the fp16 GEMMs (prefill.metal, SGOP): 16 tokens x 64 rows x 32 k per simdgroup, accumulate.
+// Thread p holds token p / 2 and the rows nb .. nb + 15 and 32 + nb .. 32 + nb + 15 (nb = 16 * (p & 1)); element i
+// is row (i / 16) * 32 + nb + i % 16. The arithmetic per element is that of the generic loop in matmul2d::run (a sum
+// of 32 products that starts at zero and runs in k order, then one add to the accumulator), so the results are the
+// same bits. What differs is the order of the work: the 32 inputs of the token are converted once and stay in
+// registers, the row addresses are constants of the loop, and INK_MM_R rows advance together, so that the sum of
+// one row does not wait for the sum of another.
+//   INK_MM_VARIANT 0: the generic loop for every shape.  1 (default): this function for the hot shape.
+//   INK_MM_R: rows that advance together (1, 2, 4, 8 or 16).
+#ifndef INK_MM_VARIANT
+#define INK_MM_VARIANT 1
+#endif
+#ifndef INK_MM_R
+#define INK_MM_R 4
+#endif
+template <class TA, class TB, class V>
+INK_FN void ink_mm_sg_16x64x32(const TA * xp, const TB * wp, V * acc, uint p) {
+    float x[32];
+    for (int k = 0; k < 32; k++) x[k] = (float) xp[k];
+    const TB * w0 = wp + (p & 1u) * (16u * 32u);
+    for (int hf = 0; hf < 2; hf++) {
+        const TB * wb = w0 + hf * (32 * 32);
+        V * a = acc + hf * 16;
+        for (int g = 0; g < 16; g += INK_MM_R) {
+            float s[INK_MM_R];
+            for (int j = 0; j < INK_MM_R; j++) s[j] = 0.0f;
+            for (int k = 0; k < 32; k++)
+#if INK_MM_VARIANT == 2      // (measurement: a fused multiply-add written out, to see what the compiler does with the line below)
+                for (int j = 0; j < INK_MM_R; j++) s[j] = fmaf(x[k], (float) wb[(g + j) * 32 + k], s[j]);
+#else
+                for (int j = 0; j < INK_MM_R; j++) s[j] += x[k] * (float) wb[(g + j) * 32 + k];
+#endif
+            for (int j = 0; j < INK_MM_R; j++) a[g + j] = V((float) a[g + j] + s[j]);
+        }
+    }
+}
+
 namespace mpp { namespace tensor_ops {
 struct matmul2d_descriptor { enum mode { multiply = 0, multiply_accumulate = 1 }; };
 template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> struct matmul2d {
@@ -627,6 +664,15 @@ template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> st
         // timing experiment only (wrong results): INK_KERNEL_FLAGS=-DINK_MATMUL_NOP shows what a kernel costs
         // without its multiply (weight staging, barriers, epilogue)
         return;
+#endif
+#if INK_MM_VARIANT
+        // the hot shape, with full extents in k and in the rows (a shorter last k-step or tile takes the generic loop)
+        if (M == 16 && N == 64 && K == 32 && !TL && TR && MODE == 1 && (int) EX::threads == 32
+            && l.s0 == 1 && r.s0 == 1 && r.s1 == 32 && l.n0 >= 32 && r.n0 >= 32 && r.n1 >= 64) {
+            const uint p = c.me();
+            if ((int) (p >> 1) < l.n1) ink_mm_sg_16x64x32(l.p + (long long) (p >> 1) * l.s1, r.p, c.v, p);
+            return;
+        }
 #endif
         // extents that exist: tokens / rows past the end of a tensor are not read
         const int lm = TL ? l.n0 : l.n1, lk = TL ? l.n1 : l.n0;

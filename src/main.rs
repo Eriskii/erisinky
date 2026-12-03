@@ -38,6 +38,7 @@ commands:
   check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
   check-verify-tokens  the speculative verify path against single-token decode on a token file (-n N; INK_VT=1..8 batch)
   gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
+  bench-mm          time the fp16 GEMM loop of prefill on its own (no model file needed)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -1217,7 +1218,7 @@ fn main() {
         return;
     }
     // (commands that need no model file must not start the 16 GiB download)
-    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "dump-kernels") {
+    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "bench-mm" | "dump-kernels") {
         o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
     }
@@ -1226,6 +1227,7 @@ fn main() {
         "check-tokens" => check_tokens(&o),
         "check-verify-tokens" => check_verify_tokens(&o),
         "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
+        "bench-mm" => { if !inkling::selftest::bench_mm() { std::process::exit(1); } }
         #[cfg(not(target_os = "macos"))]
         "dump-kernels" => {
             // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR

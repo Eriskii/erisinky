@@ -345,6 +345,59 @@ pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     }).collect()
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StBenchArgs { k: u32, t: u32, r: u32, pad: u32 }
+
+/// `inkling bench-mm`: time the fp16 GEMM loop of prefill on its own (kernel `st_mm_bench`). No model file.
+/// Prints the rate in multiply-adds per second and a hash over the bits of the result: two builds of the tensor
+/// multiply that print the same hash compute the same bits. `INK_BENCH_T`, `INK_BENCH_R`, `INK_BENCH_K`: tokens,
+/// rows, inputs (defaults 1024, 2048, 2304: the size of one expert projection for a prefill batch).
+pub fn bench_mm() -> bool {
+    let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (nt, nr, nk) = (env("INK_BENCH_T", 1024), env("INK_BENCH_R", 2048) / 64 * 64, env("INK_BENCH_K", 2304) / 32 * 32);
+    let reps = env("INK_BENCH_REPS", 10);
+    let gpu = Gpu::new(src(), &[]);
+    let t = T { gpu: &gpu };
+    // values on a grid of 1/64 in [-2, 2): exact in fp16, and sums of products of them are exact in fp32 for this size
+    let mut seed = 0x2545_f491u32;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; ((seed >> 8) % 256) as f32 / 64.0 - 2.0 };
+    let x: Vec<f32> = (0..nt * nk).map(|_| rnd()).collect();
+    let w: Vec<f32> = (0..nr * nk).map(|_| rnd()).collect();
+    let (xb, wb) = (t.u16s(&x.iter().map(|&v| f16_bits(v)).collect::<Vec<_>>()), t.u16s(&w.iter().map(|&v| f16_bits(v)).collect::<Vec<_>>()));
+    let o = t.zeros(nt * nr * 4);
+    let args = StBenchArgs { k: nk as u32, t: nt as u32, r: nr as u32, pad: 0 };
+    let run = || {
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&gpu.pso("st_mm_bench"));
+        e.buf(&xb, 0, 0); e.buf(&wb, 0, 1); e.buf(&o, 0, 2);
+        e.bytes(&args, 5);
+        e.dispatch((nt.div_ceil(128), nr / 64, 1), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    };
+    run();      // first launch: the pages of the buffers move to the GPU
+    let t0 = std::time::Instant::now();
+    for _ in 0..reps { run(); }
+    let dt = t0.elapsed().as_secs_f64() / reps as f64;
+    let v: Vec<f32> = t.rd(&o, nt * nr);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for f in &v { hash = (hash ^ f.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3); }
+    // spot check against the CPU: 64 elements spread over the result
+    let mut bad = 0;
+    for i in 0..64 {
+        let (tok, row) = ((i * 131) % nt, (i * 977) % nr);
+        let want: f32 = (0..nk).map(|q| x[tok * nk + q] * w[row * nk + q]).sum();
+        if !close(v[tok * nr + row], want) { bad += 1; if bad == 1 { println!("mismatch: Y[{tok}][{row}] = {}, CPU {want}", v[tok * nr + row]); } }
+    }
+    let fma = (nt * nr * nk) as f64;
+    println!("bench-mm on {}: {nt} tokens x {nr} rows x {nk} inputs: {:.2} ms per launch, {:.1} G multiply-adds/s ({:.2} TFLOPS), result hash {hash:016x}, CPU check {}",
+             gpu.device_name(), dt * 1e3, fma / dt / 1e9, 2.0 * fma / dt / 1e12, if bad == 0 { "ok".to_string() } else { format!("{bad}/64 WRONG") });
+    bad == 0
+}
+
 /// `inkling gpu-selftest`: print the results, return true if all passed.
 pub fn main() -> bool {
     let gpu = Gpu::new(src(), &[]);
