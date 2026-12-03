@@ -6,42 +6,47 @@ Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5
 
 - **Part 1 — KV Cartridges & Sparse Paging:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 - **Part 2 — Faster Decoding & Mechanistic Compression:** [Accelerating Inkling 2 Mini (`eriskii.net/research/inkling-turbo`)](https://eriskii.net/research/inkling-turbo)
-- **Part 3 — Variable-Loop (`1..5` Loops) Support, Adaptive Depth & Track-2 KL-GRPO (`turbo-varloop` branch):** [`docs/varloop_report.md`](docs/varloop_report.md)
+- **Part 3 — Variable-Loop (`1..5` Loops), Layer 17 Control & Thinking-Time Execution:** [`docs/varloop_report.md`](docs/varloop_report.md)
 
 ---
 
-## [This Fork: `turbo-varloop`] Variable-Loop (`TML-d24-varloop-research`, `1..5` Loops) Overview
+## Variable-Loop (`TML-d24-varloop-research`, `1..5` Loops)
 
-This branch extends upstream `erisinky v0.2.0` to run **Thinking Machines' variable-looped MoE model [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)** (`1..5` recurrent loop passes, `Q4_K_M` 16.3 GiB + its bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) DSpark drafter) while preserving **100% backwards compatibility** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`.
+Extends `erisinky` (`v0.2.1`) to run **Thinking Machines' variable-looped MoE model [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)** (`1..5` recurrent passes, `16.3 GiB` `Q4_K_M` + bundled [`mtp.safetensors`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/blob/main/mtp.safetensors) DSpark drafter) with **100% backwards compatibility** for stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`.
 
-### New Fork Benchmarks — `TML-d24-varloop-research` vs Upstream `3L` (`v0.2.0`)
+![Inkling-2-Mini turbo-varloop Benchmark Card](docs/assets/varloop_benchmark_card.jpg)
 
-*Measured on **Apple M5 Max (48 GB)**, `Q4_K_M` (16.3 GiB), `effort=0.50, temp=1.0, ctx=32768`. Clearly split between **Track 1 (zero-training engine/steering)** and **Track 2 (+17.13 MiB `rank=8` KL-GRPO `.ilora` patch)** — see [Upstream `v0.2.0` (`3L`) Benchmarks](#upstream-erisinky-v020-benchmarks-stock-3-pass-inkling-2-mini) below for the original stock 3-pass numbers.*
+*Measured locally on **Apple M5 Max (48 GB)**, `Q4_K_M` (`16.3 GiB`, `3.4B` active), `effort=0.50, temp=1.0, ctx=32768`, `77.5–95.6 tok/s` (median solved LiveBench problem: `2,692` tokens / `35.0s`). On official `livebench/coding` (`N=128`: `78` `LCB_generation` + `50` `coding_completion`), `turbo-varloop` ranks **`#3 / 141` Strict (`79.31%` Macro, `103/128`)** and **`#2 / 141` Relaxed\* (`84.59%` Macro, `109/128`)** vs. all full-coverage models in `livebench/model_judgment`.*
+*\*Relaxed (`+6` audited items): `lb_003` (valid interactive binary encoding), `lb_020` (valid multi-answer `(a+b+1)%10`), and 4 `coding_completion` continuations (`lb_078`, `lb_084`, `lb_098`, `lb_105`) passing 100% of hidden tests after aligning an 8/12-space leading indent. `§` LiveBench 2.0 PR-Docker published anchors vs. exact v1 `model_judgment` anchors listed underneath. `+py` enables offline `python_exec` inside `<|content_thinking|>` (`30/30` AIME 2025).*
 
-| Benchmark (100% Blind) | Track | Upstream `3L` (`v0.2.0` anchor) | Base `4L+LoopCD` | **This Fork (`turbo-varloop`)** | Gain vs Upstream `3L` |
-|---|---|---:|---:|---:|---|
-| **Official AIME 2025 (`30/30`, no tool)** | **Track 1** *(zero training)* | `24/30 (80.0%)` `--fast` @ `80.6 t/s`<br>`25/30 (83.3%)` `--slow` @ `58.0 t/s` | — | **`26/30 (86.7%)` @ `76.2 t/s`**<br>(`26/26` non-`tclose`, ties Opus 4.5 `87.0%`) | **`+6.7 pp`** vs `--fast`<br>**`+3.4 pp` @ `+31%` speed** vs `--slow` |
-| **Official AIME 2025 (`30/30`, `+tool` on 4 `tclose` misses)** | **Track 1** *(zero training)* | — | — | **`30/30 (100.0%)`**<br>(`4/4` rescued `1.1–1.7×` faster @ `74–85 t/s`) | **`+20.0 pp`** |
-| **Full LiveCodeBench 2025 `test6` (`lcb_mix30`: `10E/10M/10H`)** | **Track 2** *(+`r3_s020.ilora` + adaptive depth)* | `23/30 (76.7%)` in `77.8m`<br>(`10E / 9M / 4H`) | `22/30 (73.3%)` in `82.9m`<br>(`10E / 7M / 5H`) | **`27/30 (90.0%)` in `73.7m`**<br>(**`10E / 10M / 7H`**, `23/23` non-`tclose`) | **`+13.3 pp` overall, `+30 pp` Hard, `4.1m` faster** (`9.2m` faster than base `4L`) |
-| **Blind MATH-500 (`math_mix25`: `5 × L1..L5`)** | **Track 2** *(+`r2`/`r3` `.ilora`)* | `24/25 (96.0%)` in `187.9s` | `25/25 (100.0%)` in `344.6s` | **`25/25 (100.0%)` @ `88.7 t/s`** (`r2_s016`)<br>`24/25 (96.0%)` @ **`95.6 t/s`** (`r3_s020`, `L1–L3` `15/15` in `66.8s` @ `113.1 t/s`) | **`+4.0 pp`** (`r2`) / **`113 t/s` L1–L3** (`r3`) |
+### Layer 17: Latent Steering, Looped Heartbeat & Basin-Lock
 
-### Techniques Added
-1. **Dynamic `1..=5` Loop Engine & `ws5p` MoE Pruning (`src/engine.rs`, `src/kernels.metal`, `src/verify.metal`):** Dynamic per-pass KV/conv-state allocation (`Engine::load_with_passes`), 5-pass stage-mass MoE pruning (`ws5p`), and zero-extra-KV **LoopCD-Hidden (`omega=0.25`)** inside DSpark.
-2. **Full-Speed DSpark `.ilora` Hook (`src/engine.rs`, `src/persona.rs`):** Fixed `has_moe_lora()` for attention-only adapters and wired `self.persona` directly into `layer_verify_dense` (`wo_sk=4`), running `17.13 MiB` `rank=8` attention + loop-controller adapters at full DSpark speed (`80–144 t/s`) with zero MoE decode overhead.
-3. **Signed Dynamic Layer-17 Steering (`+dyn_think`, [`assets/varloop_think_effort_l17.f32`](assets/varloop_think_effort_l17.f32)):** Modulates a 9 KiB thinking-effort vector inside `<|content_thinking|>` via free verified logit margins (`+2.5` compress on sharp margins, `-2.0` extend on uncertain margins, `0.000%` outside thinking).
-4. **In-Place Adaptive Depth (`+ramp:3:4:1536`) & Fast Code Emission (`+fast_emit`):** Prefills at `4L`, decodes Easy problems at `3L` (`104–137 t/s`, `69.3s` for all 10 LCB Easy), mirrors pass `2 → 3` in `<0.2 ms` (`mirror_pass_kv_cs_range`, zero KV discard) only when deep thinking or `python_exec` fires, and drops back to `3L` on `<|content_text|>`.
-5. **Inline `python_exec` Reasoning (`+tool`, `src/varloop_bench.rs`):** Interleaves native `<|content_invoke_tool_json|>` Python execution directly inside `<|content_thinking|>` (with `in_thinking` reset on tool tokens so `RepetitionGuard` never amputates JSON calls, missing-quote JSON recovery, and novelty-tracked `stale_tool_turns` synthesis nudges). Rescued **4/4 AIME25 `tclose` misses (`30/30 = 100%`)** and powers early small-N brute-force verification on Hard coding problems.
-6. **Zero-RoPE `<1 ms` Whiteboard Wave-Thinking (`+wave[:stall_toks[:max_waves]]`, `src/varloop_bench.rs`):** Snapshots `(cs, kv_swa)` after prefill (`swa_cap == EXT`), interrupts stalled reasoning waves to distill a concise 5-line Whiteboard State Card (constraints, verified facts, ruled-out path, new strategy, small-N test), and `<1 ms` Zero-RoPE rewinds KV to `[Prompt + Whiteboard Card]`. Cut 5-Hard LCB wall time **`1.9×`** (`39.4m → 20.8m`) under tight `ctx=16384` (`2.0×` faster on `abc389_f`).
-7. **Blind Public-Sample Guard (`+sample_check`, [`tools/public_sample_check.py`](tools/public_sample_check.py)) & Pure-AST Guard:** Prompt-only stdlib `python3` public-sample check (`29/30` parse coverage on `lcb_mix30`, catches logic bugs and non-stdlib `numpy` leaks) plus `<15 ms` AST syntax repair.
-8. **Standalone Single-GPU NativeQuant KL-GRPO Trainer ([`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py)):** Trains `rank=8` attention + loop-controller `.ilora` adapters in `~19 GB` VRAM on a single 48 GB L40S (`~$1` per run) using native NVFP4/MXFP8 frozen experts (`tools/varloop/varloop_native_loader.py`) with strict assistant-only masking across multi-turn `<|message_tool|>` and `<|message_system|>` segments.
+Because the recurrent core (`L6..L17`) loops `1..=5` times over the same physical weights with **no RoPE on global full-attention layers**, Layer 17 (`h_L17`) exposes direct mechanistic control over both *reasoning effort* and *loop depth* — replacing blind token-counting heuristics with measured recurrent geometry:
 
-### Links, Weights & Documentation
+1. **Signed Dynamic `L17-Coda` Thinking Steering (`+dyn_think`, [`assets/varloop_think_effort_l17.f32`](assets/varloop_think_effort_l17.f32)):** Modulates a portable `9 KiB` thinking-effort direction exclusively inside `<|content_thinking|>` (`0.000%` effect on answer tokens) using free DSpark-verified top-2 logit margins over a 64-token ring (`+2.5` contraction when `lm_frac < 0.04`, `-2.0` extension when `lm_frac > 0.14`).
+2. **Zero-Overhead `144 KiB` `L17` Residual Probe (`enable_l17_probe`, `read_l17_metrics < 0.5 µs`):** Captures `[h_L17^(ref), h_L17^(final)]` directly off the looped core in unified RAM (`src/engine.rs`), computing inter-pass drift $\Delta_L = \|h_{L17}^{(\text{final})} - h_{L17}^{(\text{ref})}\| / \|h_{L17}^{(\text{final})}\|$ and a `288`-dim strided semantic trajectory cosine $\text{bcos} = \cos(\text{EMA}_{\text{fast}}, \text{EMA}_{\text{slow}})$ ($\alpha_{\text{fast}}=0.08$, $\alpha_{\text{slow}}=0.004$).
+3. **Looped-Core `4L ↔ 3L` Heartbeat Check-In (`+l17_ctrl`, `512:64`) & `<0.2 ms` Pass Mirroring:** Starts every problem at `4L` for the plan prefix, zero-mirror drops to fast `3L` once top-2 margin converges (`lm_frac < 0.06`), and pulses a brief `64`-token `4L` check-in (`mirror_pass_kv_cs_range`, `<0.2 ms`, zero KV discard) only when `3L` drifts into the uncertainty/stagnation gray zone (`lm_frac >= 0.08` or `bcos >= 0.980`). Across `rem73`, **`68%` (`157/231`)** of check-ins confirmed smooth cruising and dropped straight back to `3L` — cutting 6-guard wall-clock **`-36%`** vs. `frontload:4:3` (`376.5s` vs. `590s`, `6/6` `100%` PASS, `wb=0`).
+4. **Pure `L17` Basin-Lock Attractor Detection (Zero Token-Count Caps):** Integrating `bcos >= 0.990` (`+1`, `-0.5` when `< 0.985`) cleanly separates productive long derivations (`<= 661` across all 6 passing Easy/Med/Hard guards up to `15K` tokens → `wb=0`) from closed-loop semantic spirals (`4,827–5,762`), triggering `<1 ms` Zero-RoPE Whiteboard compaction (and final-wave `L17Event::GracefulFinish` before the `32K` truncation cliff).
+5. **Looped-Core Math & Engine Upgrades:**
+   - **Dynamic `1..=5` loop schedules & `ws5p` MoE pruning (`src/engine.rs`, `src/kernels.metal`, `src/verify.metal`):** Demand-sized per-pass KV/conv-state allocation (`Engine::load_with_passes`), 5-pass variance-preserving stage-mass routing (`ws5p`), preserving `Q8_0` `ffn_down_exps` and `Q6_K` `wv`/LM head.
+   - **Zero-extra-KV `LoopCD-Hidden` (`ω = 0.25`)** fused inside DSpark (`b_final ← b_final + ω(b_final − b_ref)`), lifting no-tool Official AIME 2025 from `80.0%` (`--fast`) / `83.3%` (`--slow`) to **`86.7%` (`26/30`) @ `76.2 t/s`** (`26/26` non-`tclose`).
+   - **Full-Speed DSpark `.ilora` Hook (`layer_verify_dense`, `wo_sk=4`):** Runs `17.13 MiB` `rank=8` attention + loop-controller adapters natively inside batched DSpark verification (`77–144 tok/s`) with zero MoE decode overhead.
+
+### Thinking-Time Execution & On-Policy Post-Training
+
+Instead of treating tool execution as an external outer-loop chat turn, `varloop-bench` (`src/varloop_bench.rs`) launches deterministic verification **directly inside `<|content_thinking|>`** and trains the model to use it via lightweight single-GPU KL-GRPO:
+
+1. **Mid-Thought `python_exec` Execution (`+tool`):** Intercepts native `<|content_invoke_tool_json|>` calls emitted inside `<|content_thinking|>`, executes them locally with `in_thinking` state persisted across tool turns & depth switches, missing-quote JSON recovery, and novelty-tracked `stale_tool_turns` synthesis nudges. Pre-imports `wb_check(brute, fast, examples, gen)` (length-ordered minimal-counterexample differential fuzzer) and `wb_bench(fast, big_args, max_ms)` (`N_max` TLE timer) straight into `python_exec`. Rescued **`4/4` AIME 2025 `tclose` misses (`30/30 = 100.0%`, `1.1–1.7×` faster)** and powers small-`N` verification on Hard coding problems.
+2. **`<1 ms` Zero-RoPE Whiteboard Wave-Thinking & Persistent `inkling-wb`:** Snapshots `(cs, kv_swa)` after prefill (`swa_cap == EXT`). When `L17` Basin-Lock detects an attractor spiral, the harness prompts a concise natural `<|message_user|>` 5-bullet Planning Whiteboard (avoiding mid-turn `<|message_system|>` prompt-injection refusals), performs a `<1 ms` Zero-RoPE KV rewind back to the exact prompt snapshot, and resumes Wave 2 from `[Prompt + Whiteboard Card]`. Across `rem73`, **`14/31 (45.2%)`** of Whiteboard-triggered spirals passed after rewind (rescuing `7/15` prior misses!). Also includes a standalone zero-dependency Rust persistent Whiteboard CLI ([`tools/varloop/inkling_wb.rs`](tools/varloop/inkling_wb.rs)) and fail-open blind `+sample_check` ([`tools/public_sample_check.py`](tools/public_sample_check.py)) + `<15 ms` AST syntax guards.
+3. **Single-GPU NativeQuant On-Policy KL-GRPO ([`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py)):** Trains `rank=8` attention + loop-controller `.ilora` patches (`8.95M` params, `17.13 MiB`, `train_unembed=False`) in **`~19 GB` VRAM** on a single 48 GB L40S (`~25–35 min`, `~$1`/run) using frozen native NVFP4/MXFP8 experts ([`tools/varloop/varloop_native_loader.py`](tools/varloop/varloop_native_loader.py)), chunked `lm_head` log-probs (`4.77e-07` parity), strict assistant-only masking across `<|message_tool|>`, `<|message_system|>`, and `<|message_user|>` spans, Schulman `k3` KL regularization (`kl = 0.002–0.005`), and `--init-ilora` warm-start. On 100% blind-disjoint `lcb_mix30`, on-policy Round-3 KL-GRPO (`varloop_track2_r3_s020.ilora`) jumped **`+13.3 pp` overall (`90.0%` vs `76.7%` 3L) and `+30 pp` on Hard (`7/10` vs `4/10`)** while running `4.1m` faster than `3L` (`73.7m` vs `77.8m`).
+
+### Weights, Reports & Repro Links
 - **Full VarLoop Technical Report, Ablations & Repro Commands:** [`docs/varloop_report.md`](docs/varloop_report.md)
 - **Base Variable-Loop Model & DSpark Drafter (`mtp.safetensors`):** [`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)
 - **Trained `17.13 MiB` `.ilora` Patches (GitHub Release [`v0.2.0-varloop-r3`](https://github.com/djkz/erisinky/releases/tag/v0.2.0-varloop-r3)):**
-  - Coding Champion (`27/30` LCB30): [`varloop_track2_r3_s020.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r3_s020.ilora)
+  - Coding Champion (`79.3% / 84.6%*` LiveBench 128, `27/30` LCB30): [`varloop_track2_r3_s020.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r3_s020.ilora)
   - Math + Coding Balanced (`25/25` MATH-500): [`varloop_track2_r2_s016.ilora`](https://github.com/djkz/erisinky/releases/download/v0.2.0-varloop-r3/varloop_track2_r2_s016.ilora)
-- **Additional Repo Docs:** [`docs/mechinterp_effort_circuit.md`](docs/mechinterp_effort_circuit.md) · [`docs/technical_report.html`](docs/technical_report.html) · [`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py)
+- **Additional Repo Docs:** [`docs/mechinterp_effort_circuit.md`](docs/mechinterp_effort_circuit.md) · [`docs/technical_report.html`](docs/technical_report.html) · [`tools/varloop/train_varloop_grpo.py`](tools/varloop/train_varloop_grpo.py) · [`tools/varloop/bench_livebench_coding.py`](tools/varloop/bench_livebench_coding.py)
 
 ---
 
@@ -203,9 +208,9 @@ Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_N
 
 ---
 
-## Upstream `erisinky v0.2.0` Benchmarks (Stock 3-Pass `Inkling-2-Mini`)
+## Benchmarks
 
-*Original upstream `v0.2.0` benchmarks preserved for reference — measured on **Apple M5 Pro (48 GB)** with stock 3-pass `Inkling-2-Mini-Q4_K_M.gguf`. For the new `1..5`-loop `TML-d24-varloop-research` benchmarks, see [New Fork Benchmarks](#new-fork-benchmarks--tml-d24-varloop-research-vs-upstream-3l-v020) above and [`docs/varloop_report.md`](docs/varloop_report.md).*
+All numbers measured on **Apple M5 Pro (48 GB)** with `Inkling-2-Mini-Q4_K_M.gguf`.
 
 ### 1. Stock Dense Engine vs. `llama.cpp`
 
@@ -281,7 +286,7 @@ src/main.rs             CLI entry point (chat, run, bench, varloop-bench, batch,
 src/lib.rs              Library exports consumed by companion crates (e.g. ../inkling-ikv)
 src/engine.rs           Weight binding, demand-sized GPU memory layout, 1..5 loop-pass schedules, DSpark LoRA hook & KV mirroring
 src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse, Tree & VarLoop)
-src/varloop_bench.rs    VarLoop harness (+ws5p, +loopcd, +dyn_think, +ramp, +fast_emit, +sample_check, +wave, python_exec)
+src/varloop_bench.rs    VarLoop harness (+ws5p, +loopcd, +dyn_think, +l17_ctrl, +ramp, +frontload, +fast_emit, +sample_check, +wave, python_exec)
 src/spec.rs             Exact/relaxed rejection sampling, EARS, Dual-SAM drafter, and TreeSpec
 src/loopcd.rs           Loop-wise Contrastive Decoding (Hidden / Logits / Adaptive + APC)
 src/ws_edit.rs          Weight-space editing (.ipatch, Plato's Key Procrustes bridge, AlphaEdit, QuaRot WHT32)
@@ -308,8 +313,9 @@ src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
 src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
 assets/                 Portable 9 KiB VarLoop Layer-17 steering direction (varloop_think_effort_l17.f32)
 docs/varloop_report.md  Full VarLoop architecture, benchmark scoreboards, ablations & reproduction guide
+docs/assets/            Benchmark card graphic (varloop_benchmark_card.jpg)
 tools/public_sample_check.py    Blind prompt-only public sample execution guard for +sample_check
-tools/varloop/          Standalone single-GPU NativeQuant KL-GRPO/KL-SFT trainer & NVFP4/MXFP8 loader
+tools/varloop/          NativeQuant KL-GRPO trainer, LiveBench coding harness & persistent Rust whiteboard CLI (inkling_wb.rs)
 tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
 ```
 

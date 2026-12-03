@@ -42,22 +42,26 @@ N_PHYS = 24
 LOOP_START = 6
 LOOP_END = 18
 
-# Match tool-response OR harness-injected system messages (NOT model-generated!)
-TOOL_RESP_RE = re.compile(r"(<\|(?:message_tool|message_system)\|>.*?<\|end_message\|>)", flags=re.DOTALL)
+# Match tool-response OR harness-injected system/user messages (NOT model-generated!)
+TOOL_RESP_RE = re.compile(r"(<\|(?:message_tool|message_system|message_user)\|>.*?<\|end_message\|>)", flags=re.DOTALL)
 
 
 def split_assistant_segments(completion_text: str) -> list[tuple[str, bool]]:
     """Split raw completion into `(segment_text, is_model_generated)` spans.
 
-    Any `<|message_tool|>...<|end_message|>` or `<|message_system|>...<|end_message|>`
-    span is environment/harness output (`False`). Everything else emitted by the model is `True`.
+    Any `<|message_tool|>`, `<|message_system|>`, or `<|message_user|>` span
+    is environment/harness output (`False`). Everything else emitted by the model is `True`.
     """
     parts = TOOL_RESP_RE.split(completion_text)
     segs: list[tuple[str, bool]] = []
     for p in parts:
         if not p:
             continue
-        is_env = (p.startswith("<|message_tool|>") or p.startswith("<|message_system|>")) and p.endswith("<|end_message|>")
+        is_env = (
+            p.startswith("<|message_tool|>")
+            or p.startswith("<|message_system|>")
+            or p.startswith("<|message_user|>")
+        ) and p.endswith("<|end_message|>")
         segs.append((p, not is_env))
     return segs
 
@@ -197,6 +201,89 @@ def write_ilora(out_path: Path, name: str, linear_scale: float, tensors: list[tu
             f.write(c)
 
 
+def read_ilora(path: Path) -> tuple[dict, dict[str, np.ndarray]]:
+    """Read an erisinky ILOR0001 `.ilora` binary into `(header, {name: ndarray})`."""
+    raw = path.read_bytes()
+    if raw[:8] != MAGIC:
+        raise ValueError(f"{path}: bad ILORA magic {raw[:8]!r}")
+    hlen = struct.unpack("<I", raw[8:12])[0]
+    hdr = json.loads(raw[12 : 12 + hlen].decode("utf-8"))
+    data_start = 12 + hlen
+    out: dict[str, np.ndarray] = {}
+    for t in hdr["tensors"]:
+        off = data_start + int(t["offset"])
+        nbytes = int(t["nbytes"])
+        dt = np.float16 if t["dtype"] == "f16" else np.float32
+        arr = np.frombuffer(raw[off : off + nbytes], dtype=dt).reshape(tuple(t["shape"])).copy()
+        out[t["name"]] = arr
+    return hdr, out
+
+
+def load_ilora_into_peft(model: nn.Module, ilora_path: Path, lora_r: int, lora_alpha: float) -> int:
+    """Warm-start PEFT LoRA weights directly from a saved `.ilora` checkpoint."""
+    hdr, tensors = read_ilora(ilora_path)
+    il_scale = float(hdr.get("linear_scale", 2.0))
+    peft_scale = float(lora_alpha) / float(lora_r)
+    b_mult = il_scale / peft_scale if abs(peft_scale) > 1e-8 else 1.0
+
+    attn_map = [
+        ("self_attn.q_proj.linear", "wq"),
+        ("self_attn.k_proj.linear", "wk"),
+        ("self_attn.v_proj.linear", "wv"),
+        ("self_attn.o_proj.linear", "wo"),
+        ("self_attn.o_proj.gate_proj", "gate_attn"),
+        ("self_attn.relative_position_bias.linear", "wr"),
+        ("self_attn.sink_proj", "attn_sink_proj"),
+        ("mlp.router.gate", "router"),
+    ]
+    ctrl_map = [
+        ("q_message_gate", "ctrl_q"),
+        ("k_message_gate", "ctrl_k"),
+        ("v_message_gate", "ctrl_v"),
+        ("mlp_message_gate", "ctrl_mlp"),
+    ]
+    ctrl_sub = [
+        ("down_proj", "down"),
+        ("message_gate_proj", "gain"),
+        ("forget_gate_proj", "forget"),
+    ]
+    params = dict(model.named_parameters())
+
+    def set_pair(substr: str, a_key: str, b_key: str) -> int:
+        if a_key not in tensors or b_key not in tensors:
+            return 0
+        loaded = 0
+        for k, p in params.items():
+            if substr in k:
+                if ".lora_A." in k:
+                    t = torch.from_numpy(tensors[a_key]).to(device=p.device, dtype=p.dtype)
+                    if t.shape == p.shape:
+                        p.data.copy_(t)
+                        loaded += 1
+                elif ".lora_B." in k:
+                    t = torch.from_numpy(tensors[b_key]).to(device=p.device, dtype=p.dtype) * b_mult
+                    if t.shape == p.shape:
+                        p.data.copy_(t)
+                        loaded += 1
+        return loaded
+
+    n_loaded = 0
+    for i in range(N_PHYS):
+        layer_tag = f".layers.{i}."
+        for hf_sub, il_sub in attn_map:
+            n_loaded += set_pair(f"{layer_tag}{hf_sub}.", f"layers.{i}.{il_sub}.lora_a", f"layers.{i}.{il_sub}.lora_b")
+        if LOOP_START <= i < LOOP_END:
+            for hf_gate, il_gate in ctrl_map:
+                for hf_proj, il_proj in ctrl_sub:
+                    n_loaded += set_pair(
+                        f"{layer_tag}{hf_gate}.{hf_proj}.",
+                        f"layers.{i}.{il_gate}.{il_proj}.lora_a",
+                        f"layers.{i}.{il_gate}.{il_proj}.lora_b",
+                    )
+    print(f"[init-ilora] loaded {n_loaded}/{len(tensors)} tensors from {ilora_path} (b_mult={b_mult:.3f})", flush=True)
+    return n_loaded
+
+
 def export_peft_to_ilora(model: nn.Module, out_path: Path, name: str, lora_r: int, lora_alpha: float) -> None:
     """Export PEFT LoRA weights directly to erisinky native ILOR0001 `.ilora`."""
     scale = float(lora_alpha) / float(lora_r)
@@ -320,6 +407,7 @@ def main() -> None:
     ap.add_argument("--model", default="thinkingmachines/TML-d24-varloop-research")
     ap.add_argument("--mode", choices=["grpo", "kl-sft"], default="grpo")
     ap.add_argument("--data", type=Path, default=None, help="grpo_examples.jsonl or kl-sft jsonl")
+    ap.add_argument("--init-ilora", type=Path, default=None, help="Optional .ilora checkpoint to warm-start PEFT LoRA weights")
     ap.add_argument("--out-dir", type=Path, default=Path("./out_varloop_grpo"))
     ap.add_argument("--name", default="varloop_grpo_v1")
     ap.add_argument("--num-loops", type=int, default=4)
@@ -344,11 +432,12 @@ def main() -> None:
     if args.data is None or not args.data.exists():
         raise SystemExit("--data path to grpo_examples.jsonl is required")
 
-    # Import standalone NativeQuant loader from sibling tools/varloop/
-    script_dir = Path(__file__).resolve().parent
-    if str(script_dir) not in sys.path:
-        sys.path.insert(0, str(script_dir))
-    from varloop_native_loader import load_varloop_native_quant  # type: ignore
+    # Import our proven NativeQuant loader from erisinky-floodgates or sibling dir
+    floodgates_dir = Path("/Users/tima/erisinky/experiments/erisinky-floodgates")
+    for cand in (Path(__file__).resolve().parent, floodgates_dir):
+        if (cand / "train_mixed_kv_lora.py").exists() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+    from train_mixed_kv_lora import load_varloop_native_quant  # type: ignore
 
     from peft import LoraConfig, get_peft_model
 
@@ -388,6 +477,10 @@ def main() -> None:
         target_modules=target_modules,
     )
     model = get_peft_model(model, lcfg)
+    if args.init_ilora is not None:
+        n_ld = load_ilora_into_peft(model, args.init_ilora, args.lora_r, args.lora_alpha)
+        if n_ld == 0:
+            raise RuntimeError(f"Failed to load any tensors from --init-ilora {args.init_ilora}")
 
     text_model = None
     for mod in model.modules():

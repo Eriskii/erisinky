@@ -331,6 +331,77 @@ for idx, item in enumerate(samples, start=1):
     return None
 
 
+def check_doctests(code: str, prompt: str):
+    """Run any explicit `>>> call` / expected-output doctests already present in `prompt`."""
+    lines = prompt.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tests = []
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith(">>> "):
+            expr = s[4:].strip()
+            if i + 1 < len(lines):
+                nxt = lines[i + 1].strip()
+                if nxt and not nxt.startswith((">>>", '"""', "'''", "```", "#")):
+                    try:
+                        exp = ast.literal_eval(_py_literal_norm(nxt))
+                        tests.append((expr, exp))
+                    except Exception:
+                        pass
+        i += 1
+    if not tests:
+        return None
+    runner = (
+        "import json, math, sys\n"
+        + code + "\n\n"
+        "_TESTS = json.loads(sys.stdin.read())\n"
+        "for _i, _t in enumerate(_TESTS):\n"
+        "    _got = eval(_t['expr'], globals())\n"
+        "    _exp = _t['exp']\n"
+        "    if isinstance(_got, float) and isinstance(_exp, (int, float)):\n"
+        "        ok = abs(_got - float(_exp)) <= 1e-4 * max(1.0, abs(float(_exp)))\n"
+        "    elif isinstance(_got, tuple) and isinstance(_exp, list):\n"
+        "        ok = list(_got) == _exp\n"
+        "    else:\n"
+        "        ok = (_got == _exp)\n"
+        "    if not ok:\n"
+        "        print(f'Doctest {_i+1} (`{_t[\"expr\"]}`) wrong output: got `{repr(_got)[:80]}` expected `{repr(_exp)[:80]}`')\n"
+        "        sys.exit(1)\n"
+    )
+    payload = []
+    for expr, exp in tests[:6]:
+        try:
+            json.dumps({"expr": expr, "exp": exp})
+            payload.append({"expr": expr, "exp": exp})
+        except TypeError:
+            continue
+    if not payload:
+        return None
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(runner)
+        tmp_path = tf.name
+    try:
+        try:
+            proc = subprocess.run(
+                [sys.executable, tmp_path],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+        except subprocess.TimeoutExpired:
+            return "Public doctest timed out (>3s)"
+        if proc.returncode != 0:
+            msg = proc.stdout.strip() or (proc.stderr.strip().splitlines() or ["RuntimeError"])[-1]
+            return msg[:220]
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    return None
+
+
 def main():
     raw = sys.stdin.read()
     try:
@@ -342,6 +413,14 @@ def main():
     if not code.strip():
         print("Empty Python code block")
         sys.exit(1)
+    # Handle LiveBench coding_completion prompts where the model only emits the missing suffix
+    if "Only write the missing portion" in prompt:
+        if re.search(r"^\s*class\s+Solution\b", code, re.M):
+            print("Repeated `class Solution` header; emit ONLY the missing continuation lines to append after the partial code")
+            sys.exit(1)
+        m_pre = re.findall(r"```python[ \t]*\r?\n(.*?)```", prompt, re.S)
+        if m_pre:
+            code = m_pre[-1].rstrip("\r\n") + "\n" + code
     try:
         ast.parse(code)
     except SyntaxError as e:
@@ -356,6 +435,8 @@ def main():
         if not samples:
             sys.exit(0)
         err = check_functional(code, samples, multi_ok)
+    elif ">>> " in prompt and re.search(r"^\s*def\s+\w+\s*\(", code, re.M):
+        err = check_doctests(code, prompt)
     else:
         samples = parse_stdin_samples(prompt)
         if not samples:
