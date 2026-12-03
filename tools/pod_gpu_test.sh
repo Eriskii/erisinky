@@ -10,6 +10,10 @@
 #                unset: install Rust, clone INK_REF of INK_REPO and build here
 #   TEST_B64     base64 of a shell script to run in the source directory instead of the default checks
 #                (the Q2_K model is at $M/q2k.gguf, the binary at $B)
+#   DEV          set: after the set-up, stay up and run jobs. A job is a shell script sent as job-N.sh (N = 0, 1, ..)
+#                through the same PUT address; its output is /logs/job-N.log and /logs/job-N.done holds the exit code.
+#                Other files a job needs (a new archive) are sent first, under any name, and are in /in.
+#                The pod terminates itself after IDLE_MIN minutes without a job (default 40) or after MAX_MIN.
 #   MAX_MIN      minutes until the watchdog terminates  (default 80)
 #   RUN_STOCK    1: also the stock model (16.3 GiB)     (default 1)
 #   VRAM_Q2K, VRAM_STOCK   budgets for tools/gpu_test.sh (defaults '0' and '0 12')
@@ -97,6 +101,21 @@ fi
 step "gpu-selftest (no model)"
 $B gpu-selftest
 wait $DL; ls -la "$M"
+
+if [ -n "${DEV:-}" ]; then
+  step "dev mode: waiting for jobs (job-N.sh)"
+  n=0; idle=0
+  while true; do
+    if [ -e /in/job-$n.sh ]; then
+      idle=0; echo "job $n: start [$(date -u +%H:%M:%S)]"
+      ( cd /work && bash /in/job-$n.sh ) > /logs/job-$n.log 2>&1; echo $? > /logs/job-$n.done
+      echo "job $n: exit $(cat /logs/job-$n.done) [$(date -u +%H:%M:%S)]"; n=$((n + 1))
+    else
+      sleep 2; idle=$((idle + 2))
+      if [ $idle -ge $(( ${IDLE_MIN:-40} * 60 )) ]; then echo "idle for ${IDLE_MIN:-40} minutes"; terminate; sleep 120; fi
+    fi
+  done
+fi
 
 if [ -n "${TEST_B64:-}" ]; then
   step "custom checks"
