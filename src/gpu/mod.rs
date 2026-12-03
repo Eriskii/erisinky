@@ -55,7 +55,21 @@ pub const GRID_YZ_MAX: u32 = 65535;
 /// `ink_bind_t`: the buffer table one kernel launch sees.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct Bind { pub buf: [u64; NBUF], pub goy: u32, pub goz: u32, pub gy: u32, pub gz: u32, pub seq: u64, pub ctx: u64 }
+pub struct Bind { pub buf: [u64; NBUF], pub goy: u32, pub goz: u32, pub gy: u32, pub gz: u32, pub seq: u64, pub ctx: u64, pub pk_t: u32, pub pk_gx: u32 }
+
+/// Kernels whose threadgroups the CUDA driver can pack into larger device blocks, with the threads of one of their
+/// threadgroups. OFF unless `INK_PACK=1`: measured on an RTX 4090 it makes decode slower (86 tokens/s against 91).
+/// The idea came from `inkling bench-dot`, where a copy of the expert gate/up kernel takes 32 us as 2,048 threadgroups
+/// of 128 threads and 26 us as 512 blocks of 512, because starting a block costs time. In the engine the same kernel
+/// went from about 48 us to 63 us per launch. Not explained yet; the register count of the real kernel (which limits
+/// how many blocks of 512 threads a processor of the GPU holds at once) is the first thing to look at.
+/// A packed kernel must have no threadgroup memory and no barriers: its threadgroups then do not notice that they
+/// share a block. `k_mv` has both, but only in its top-k epilogue; a dispatch that uses the epilogue says so with
+/// `Enc::unpacked`. The packed form is a second compilation of the kernel (INK_PK_T in the runtime header).
+const PACKED: &[(&str, u32)] = &[("k_mv", 128), ("k_moe_gu", 128), ("k_moe_gu_q2k", 128), ("k_moe_gu_q3k", 128),
+                                 ("k_moe_down", 64), ("k_moe_down_q2k", 64), ("k_moe_down_q3k", 64), ("k_moe_down_hcs", 64)];
+/// threads of a packed block
+const PACK_THREADS: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BufKind {
@@ -130,7 +144,40 @@ impl Drop for BufInner {
     }
 }
 
-pub struct PsoInner { pub name: String, f: Option<u64> }
+/// A kernel of a library. Its device function is looked up at the first use: a driver that compiles one kernel at a
+/// time (CUDA) compiles it then, so a run compiles the kernels it launches and no others.
+pub struct PsoInner { pub name: String, lib: u64, sh: Arc<Shared>, f: std::sync::OnceLock<Option<u64>>,
+                      /// threads per threadgroup if the driver packs this kernel (see PACKED), else 0; the packed form
+                      pack_t: u32, fp: std::sync::OnceLock<Option<u64>> }
+impl PsoInner {
+    /// None: this backend does not have the kernel (Apple-only or not built)
+    fn func(&self) -> Option<u64> {
+        *self.f.get_or_init(|| match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.find(self.lib, &self.name),
+            Drv::Cuda(d) => d.find(self.lib, &self.name),
+        })
+    }
+    /// the packed form of the kernel (only on a driver that compiles one kernel at a time)
+    fn func_packed(&self) -> Option<u64> {
+        *self.fp.get_or_init(|| match &self.sh.drv {
+            Drv::Cuda(d) if d.is_lazy() && self.pack_t > 0 => d.find_one(self.lib, &self.name, true, self.pack_t).flatten(),
+            _ => None,
+        })
+    }
+    /// Look the kernel up now if that needs no compiler run (it is in the cache on disk, or the library is compiled).
+    fn preload(&self) {
+        match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(_) => { self.func(); }
+            Drv::Cuda(d) => {
+                if !d.is_lazy() { self.func(); return; }
+                if self.f.get().is_none() { if let Some(f) = d.find_one(self.lib, &self.name, false, 0) { let _ = self.f.set(f); } }
+                if self.pack_t > 0 && self.fp.get().is_none() { if let Some(f) = d.find_one(self.lib, &self.name, false, self.pack_t) { let _ = self.fp.set(f); } }
+            }
+        }
+    }
+}
 pub type Pso = Arc<PsoInner>;
 
 /// State that buffers, command buffers and the `Gpu` share.
@@ -175,6 +222,8 @@ pub(crate) struct Launch {
     rel: u32,
     grid: Grid,
     tg: u32,
+    /// threadgroups of the kernel per device block (1: not packed)
+    pack: u32,
 }
 
 #[derive(Default)]
@@ -206,7 +255,7 @@ impl MTLCommandBuffer for CmdInner {
             Drv::Emu(d) => {
                 let base = blob.as_ptr() as u64;
                 for l in &launches {
-                    let mut b = Bind { buf: l.bind, goy: 0, goz: 0, gy: 0, gz: 0, seq: 0, ctx: d.ctx_addr() };
+                    let mut b = Bind { buf: l.bind, goy: 0, goz: 0, gy: 0, gz: 0, seq: 0, ctx: d.ctx_addr(), pk_t: 0, pk_gx: 0 };
                     for i in 0..NBUF { if l.rel & (1 << i) != 0 { b.buf[i] = base + l.bind[i]; } }
                     let (gx, gy, gz) = match l.grid {
                         Grid::Fixed(x, y, z) => (x, y, z),
@@ -214,7 +263,7 @@ impl MTLCommandBuffer for CmdInner {
                     };
                     b.gy = gy;
                     b.gz = gz;
-                    let f = l.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", l.f.name));
+                    let f = l.f.func().unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", l.f.name));
                     loop {
                         d.launch(f, &b, (gx, gy, gz), l.tg);
                         // a kernel reported a missing weight: repair and run this launch again (the same protocol as on a GPU)
@@ -250,12 +299,15 @@ impl MTLCommandBuffer for CmdInner {
 pub fn cmd_completed(_cb: &CmdBuf) -> bool { true }
 
 #[allow(dead_code)]
-pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32 }
+pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32,
+                                   /// threadgroups of the kernel per device block (1: not packed)
+                                   pub pack: u32 }
 impl Launch {
     pub(crate) fn view(&self) -> LaunchView<'_> {
-        let f = self.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", self.f.name));
+        let packed = if self.pack > 1 { self.f.func_packed() } else { None };
+        let f = packed.or_else(|| self.f.func()).unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", self.f.name));
         let (grid, ind) = match self.grid { Grid::Fixed(x, y, z) => (Some((x, y, z)), 0), Grid::Indirect(a, _) => (None, a) };
-        LaunchView { f, name: &self.f.name, bind: &self.bind, rel: self.rel, grid, ind, tg: self.tg }
+        LaunchView { f, name: &self.f.name, bind: &self.bind, rel: self.rel, grid, ind, tg: self.tg, pack: if packed.is_some() { self.pack } else { 1 } }
     }
 }
 
@@ -310,7 +362,8 @@ impl Gpu {
         let lib = Self::load(&sh, &format!("{prefix}{src}"));
         // (the prefix says how many consecutive rows a thread holds in a tensor accumulator: 4, or 2 on tensor cores)
         let g = Gpu { sh, accumulator_width: if prefix.contains("INK_ACC_WIDTH 2") { 2 } else { 4 }, metal4: true, lib, psos: Default::default() };
-        for k in kernels { g.pso(k); }
+        // kernels that an earlier run compiled are loaded now; the others when they are first launched
+        for k in kernels { g.pso(k).preload(); }
         g
     }
 
@@ -332,12 +385,9 @@ impl Gpu {
     }
 
     fn resolve(&self, lib: u64, name: &str) -> Pso {
-        let f = match &self.sh.drv {
-            #[cfg(feature = "emu")]
-            Drv::Emu(d) => d.find(lib, name),
-            Drv::Cuda(d) => d.find(lib, name),
-        };
-        Arc::new(PsoInner { name: name.to_string(), f })
+        let lazy = match &self.sh.drv { Drv::Cuda(d) => d.is_lazy(), #[cfg(feature = "emu")] _ => false };
+        let pack_t = if lazy && std::env::var("INK_PACK").is_ok_and(|v| v == "1") { PACKED.iter().find(|p| p.0 == name).map_or(0, |p| p.1) } else { 0 };
+        Arc::new(PsoInner { name: name.to_string(), lib, sh: self.sh.clone(), f: std::sync::OnceLock::new(), pack_t, fp: std::sync::OnceLock::new() })
     }
 
     /// Compile an auxiliary library on this device and return its kernels.
@@ -355,7 +405,7 @@ impl Gpu {
     }
 
     /// true if the main library has kernel `name`
-    pub fn has_kernel(&self, name: &str) -> bool { self.pso(name).f.is_some() }
+    pub fn has_kernel(&self, name: &str) -> bool { self.pso(name).func().is_some() }
 
     fn make(&self, len: usize, kind: BufKind) -> Buf {
         let len = len.max(16);
@@ -444,6 +494,20 @@ impl Gpu {
         self.sh.sync();
         self.sh.pending.lock().unwrap().fault = h;
     }
+    /// true on a device that runs a threadgroup on one of many processors (NVIDIA, AMD): a kernel that does its work in
+    /// a few large threadgroups uses a small part of such a GPU, and the engine spreads that work where it can.
+    pub fn spreads_threadgroups(&self) -> bool { matches!(&self.sh.drv, Drv::Cuda(_)) }
+
+    /// Kernels this process has compiled so far (CUDA compiles a kernel at its first launch; a later run reads it from
+    /// the cache). A timed section during which this number grows includes compiler time.
+    pub fn kernels_compiled(&self) -> u32 {
+        match &self.sh.drv {
+            Drv::Cuda(d) => d.lazy_counts()[0],
+            #[cfg(feature = "emu")]
+            _ => 0,
+        }
+    }
+
     /// `INK_GPU_PROF=1` (CUDA / ROCm): print the time per kernel since the last mark; an empty label only starts a
     /// new interval. Does nothing without the switch.
     pub fn prof_mark(&self, label: &str) {
@@ -464,12 +528,12 @@ impl Gpu {
     }
 }
 
-struct EncState { pso: Option<Pso>, bind: [u64; NBUF], rel: u32 }
+struct EncState { pso: Option<Pso>, bind: [u64; NBUF], rel: u32, nopack: bool }
 
 pub struct Enc { cb: CmdBuf, st: std::cell::RefCell<EncState> }
 
 impl Enc {
-    pub fn new(cb: &CmdBuf) -> Enc { Enc { cb: cb.clone(), st: std::cell::RefCell::new(EncState { pso: None, bind: [0; NBUF], rel: 0 }) } }
+    pub fn new(cb: &CmdBuf) -> Enc { Enc { cb: cb.clone(), st: std::cell::RefCell::new(EncState { pso: None, bind: [0; NBUF], rel: 0, nopack: false }) } }
     #[inline] pub fn pso(&self, p: &Pso) { self.st.borrow_mut().pso = Some(p.clone()); }
     #[inline] pub fn buf(&self, b: &Buf, off: usize, idx: usize) {
         let mut s = self.st.borrow_mut();
@@ -493,10 +557,12 @@ impl Enc {
     #[inline] pub fn bytes<T>(&self, v: &T, idx: usize) { self.push_bytes(v as *const T as *const u8, std::mem::size_of::<T>(), idx); }
     #[inline] pub fn bytes_slice<T>(&self, v: &[T], idx: usize) { self.push_bytes(v.as_ptr() as *const u8, std::mem::size_of_val(v), idx); }
     fn push(&self, grid: Grid, tg: usize) {
-        let s = self.st.borrow();
+        let mut s = self.st.borrow_mut();
         let f = s.pso.clone().expect("dispatch without a pipeline state");
         assert!(tg >= 1 && tg <= 1024, "threadgroup size {tg}");
-        self.cb.st.lock().unwrap().launches.push(Launch { f, bind: s.bind, rel: s.rel, grid, tg: tg as u32 });
+        let pack = if f.pack_t == tg as u32 && !s.nopack && matches!(grid, Grid::Fixed(..)) { PACK_THREADS / f.pack_t } else { 1 };
+        s.nopack = false;
+        self.cb.st.lock().unwrap().launches.push(Launch { f, bind: s.bind, rel: s.rel, grid, tg: tg as u32, pack });
     }
     #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
@@ -507,6 +573,8 @@ impl Enc {
         let host = if b.host.is_null() { std::ptr::null() } else { unsafe { b.host.add(off) as *const u32 } };
         self.push(Grid::Indirect(b.dev + off as u64, host), tg);
     }
+    /// The next dispatch uses threadgroup memory or barriers of a kernel that is otherwise packed (see PACKED).
+    #[inline] pub fn unpacked(&self) { self.st.borrow_mut().nopack = true; }
     #[inline] pub fn barrier(&self) {}
     pub fn end(self) {}
 }

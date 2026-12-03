@@ -157,6 +157,37 @@ kernel void st_mm_sg(device const half * X [[buffer(0)]], device const half * Wd
     }
 }
 
+// 7a. tensor matmul, simdgroup scope, the small-batch shape of the speculative verify step:
+//     Y[8 tok][16 rows] = X[8][K] * W[16][K]^T in k-steps of 64. a.n tokens exist, a.a = K, a.b = offset of X in halves
+//     (an odd offset: token rows that are only 2-byte aligned).
+#define ST_VM 16
+#define ST_VK 64
+kernel void st_mm_v8(device const half * X [[buffer(0)]], device const half * Wd [[buffer(1)]], device float * O [[buffer(2)]],
+                     constant StArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[ST_VM * ST_VK];
+    const int nt = (int) a.n;
+    const uint K = a.a;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(ST_VK, ST_VM));
+    auto tX = tensor(X + a.b, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(8, ST_VM, ST_VK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA), float>();
+    for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    for (uint k0 = 0; k0 < K; k0 += ST_VK) {
+        for (uint i = tid; i < ST_VM * ST_VK; i += 32) sa[i] = Wd[(i / ST_VK) * K + k0 + (i % ST_VK)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { auto sx = tX.slice(k0, 0); mm.run(sx, tA, cT); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            const auto ix = cT.get_multidimensional_index(i);
+            const uint r = ix[0], t = ix[1];
+            if (t < a.n) O[t * ST_VM + r] = cT[i];
+        }
+    }
+}
+
 // 7b. timing kernel (`inkling bench-mm`): the fp16 GEMM loop of prefill (k_gemm_sg8 in prefill.metal) without the weight
 //     unpacking. A threadgroup of 8 simdgroups stages a 64-row x 32-k tile of half weights per k-step (double-buffered) and
 //     every simdgroup runs the tensor multiply on its own 16 tokens. Y[T][R] = X[T][K] * W[R][K]^T, grid (T / 128, R / 64).

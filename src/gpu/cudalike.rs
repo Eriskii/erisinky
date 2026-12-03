@@ -105,6 +105,15 @@ pub struct CudaDrv {
     stream: *mut c_void,
     /// compiled libraries: id -> module handle
     mods: RefCell<HashMap<u64, *mut c_void>>,
+    /// Kernels are compiled one at a time, when they are first used (CUDA; INK_KERNEL_WHOLE=1 compiles a library as one
+    /// unit, as HIP does). id -> the source of a library up to the entry of a kernel, and the cache key of that source.
+    lazy: bool,
+    lazy_libs: RefCell<HashMap<u64, (String, u64)>>,
+    /// (library, kernel name, threads per threadgroup of the packed form or 0) -> handle (None: the library has no such kernel)
+    lazy_fns: RefCell<HashMap<(u64, String, u32), Option<u64>>>,
+    /// [kernels compiled in this process, kernels read from the cache]
+    lazy_stat: Cell<[u32; 2]>,
+    probe_fn: Cell<Option<u64>>,
     /// kernel handle -> name (for error messages)
     names: RefCell<HashMap<u64, String>>,
     /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
@@ -113,7 +122,9 @@ pub struct CudaDrv {
     /// compute capability of the device (CUDA; (0, 0) if unknown)
     pub cc: (u32, u32),
     prof: bool,
-    prof_tab: RefCell<HashMap<u64, (u64, f64, u64)>>,
+    /// (kernel, threads of the launch when INK_GPU_PROF=2, else 0) -> (launches, seconds, threads)
+    prof_tab: RefCell<HashMap<(u64, u64), (u64, f64, u64)>>,
+    prof_split: bool,
     prof_t0: Cell<Option<std::time::Instant>>,
     /// INK_GPU_HOST=1: where the host thread spends its time. [launch calls, waits for the queue, staging copies, read-backs] in ns,
     /// then the launch count and the wait count at the last mark
@@ -336,7 +347,10 @@ impl CudaDrv {
     fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
+            lazy: vendor == Vendor::Cuda && std::env::var("INK_KERNEL_WHOLE").is_err(), lazy_libs: Default::default(), lazy_fns: Default::default(),
+            lazy_stat: Default::default(), probe_fn: Cell::new(None),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
+            prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
             host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
@@ -456,6 +470,20 @@ impl CudaDrv {
         Ok(s)
     }
 
+    /// The source of a library up to the entry of one kernel: `INK_ENTRY(name)` and `INK_RT_END` follow (see INK_ONE in the
+    /// runtime header).
+    fn lazy_head(vendor: Vendor, msl: &str) -> Result<String, String> {
+        let body = crate::msl2c::translate(msl)?;
+        let mut s = String::with_capacity(body.len() + 65536);
+        s += if vendor == Vendor::Cuda { "#define INK_CUDA 1\n" } else { "#define INK_HIP 1\n" };
+        s += "#define INK_ONE 1\n";
+        s += include_str!("rt/ink_rt.h");
+        s += "\n";
+        s += &body;
+        s += "\n";
+        Ok(s)
+    }
+
     /// The prefill GEMMs run on tensor cores: an NVIDIA device of compute capability 8.0 or newer, unless `INK_TC=0`.
     pub fn tensor_cores(&self) -> bool {
         self.vendor == Vendor::Cuda && self.cc.0 >= 8 && std::env::var("INK_TC").map_or(true, |v| v != "0")
@@ -488,6 +516,14 @@ impl CudaDrv {
     }
 
     fn compile(&self, src: &str) -> Vec<u8> {
+        self.try_compile(src).unwrap_or_else(|log| {
+            let shown: String = log.lines().filter(|l| l.contains("error")).take(40).collect::<Vec<_>>().join("\n");
+            panic!("kernel compilation failed:\n{}", if shown.is_empty() { log } else { shown })
+        })
+    }
+
+    /// Ok: the compiled code. Err: the log of the compiler.
+    fn try_compile(&self, src: &str) -> Result<Vec<u8>, String> {
         let v = self.vendor;
         let csrc = CString::new(src).expect("kernel source contains a NUL byte");
         let cname = CString::new("inkling_kernels").unwrap();
@@ -501,21 +537,29 @@ impl CudaDrv {
             unsafe { (self.api.rtc_log_size)(prog, &mut n); }
             let mut log = vec![0u8; n.max(1)];
             unsafe { (self.api.rtc_log)(prog, log.as_mut_ptr() as *mut c_char); }
-            let log = String::from_utf8_lossy(&log);
-            let shown: String = log.lines().filter(|l| l.contains("error")).take(40).collect::<Vec<_>>().join("\n");
-            panic!("kernel compilation failed (error {rc}):\n{}", if shown.is_empty() { log.to_string() } else { shown });
+            unsafe { (self.api.rtc_destroy)(&mut prog); }
+            return Err(format!("(error {rc})\n{}", String::from_utf8_lossy(&log).trim_end_matches('\0')));
         }
         let mut n = 0usize;
         check(v, "rtcGetCodeSize", unsafe { (self.api.rtc_code_size)(prog, &mut n) });
         let mut code = vec![0u8; n];
         check(v, "rtcGetCode", unsafe { (self.api.rtc_code)(prog, code.as_mut_ptr() as *mut c_char) });
         unsafe { (self.api.rtc_destroy)(&mut prog); }
-        code
+        Ok(code)
     }
 
     /// Compile (or load from the cache) the library for `msl`; returns its id.
     pub fn load(&self, msl: &str) -> u64 {
         let lib = crate::msl2c::fnv1a(msl);
+        if self.lazy {
+            if !self.lazy_libs.borrow().contains_key(&lib) {
+                let head = Self::lazy_head(self.vendor, msl).unwrap_or_else(|e| panic!("kernel translation failed: {e}"));
+                // the cache key covers the translated source (translator + runtime header changes), the options and the device
+                let key = crate::msl2c::fnv1a(&format!("{head}\u{0}{:?}\u{0}{}", self.options(), self.name));
+                self.lazy_libs.borrow_mut().insert(lib, (head, key));
+            }
+            return lib;
+        }
         if self.mods.borrow().contains_key(&lib) { return lib; }
         let src = Self::full_source(self.vendor, msl).unwrap_or_else(|e| panic!("kernel translation failed: {e}"));
         // the cache key covers the translated source (translator + runtime header changes), the options and the device
@@ -544,7 +588,63 @@ impl CudaDrv {
         lib
     }
 
+    /// A kernel of a library that is compiled one kernel at a time: from memory, from the cache on disk or, with
+    /// `compile`, from the compiler. Outer None: it is in neither and `compile` is false. Inner None: no such kernel.
+    /// `pk_t` > 0: the packed form of the kernel, for threadgroups of `pk_t` threads (see INK_PK_T in the runtime header).
+    pub fn find_one(&self, lib: u64, name: &str, compile: bool, pk_t: u32) -> Option<Option<u64>> {
+        if let Some(f) = self.lazy_fns.borrow().get(&(lib, name.to_string(), pk_t)) { return Some(*f); }
+        let libs = self.lazy_libs.borrow();
+        let (head, lkey) = libs.get(&lib)?;
+        let path = self.cache_path(crate::msl2c::fnv1a(&format!("{lkey:016x}\u{0}{name}\u{0}{pk_t}")));
+        let mut code = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        let mut st = self.lazy_stat.get();
+        if code.is_empty() {
+            if !compile { return None; }
+            if st[0] == 0 { eprintln!("[inkling] compiling CUDA kernels as they are first used (about a second each, once per device) ..."); }
+            let pk = if pk_t > 0 { format!("#define INK_PK_T {pk_t}u\n") } else { String::new() };
+            match self.try_compile(&format!("{pk}{head}INK_ENTRY({name})\nINK_RT_END\n")) {
+                Ok(c) => code = c,
+                Err(log) => {
+                    // A kernel that this backend does not have (Apple-only: the translator leaves those out) shows as an
+                    // unknown `ink_k_NAME`. Any other error is an error in the kernel.
+                    let errs: Vec<&str> = log.lines().filter(|l| l.contains("error")).collect();
+                    let known = head.contains(&format!("INK_KERNEL({name})"));
+                    if !known && !errs.is_empty() && errs.iter().all(|l| l.contains(&format!("ink_k_{name}"))) {
+                        self.lazy_fns.borrow_mut().insert((lib, name.to_string(), pk_t), None);
+                        return Some(None);
+                    }
+                    panic!("compilation of kernel `{name}` failed {}", if errs.is_empty() { log } else { errs.iter().take(40).cloned().collect::<Vec<_>>().join("\n") });
+                }
+            }
+            st[0] += 1;
+            if let Some(p) = &path {
+                let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+                if std::fs::write(&tmp, &code).is_ok() { let _ = std::fs::rename(&tmp, p); }
+            }
+        } else { st[1] += 1; }
+        self.lazy_stat.set(st);
+        if code.last() != Some(&0) { code.push(0); }      // PTX is a C string
+        let mut m: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) };
+        if rc != 0 {
+            if let Some(p) = &path { let _ = std::fs::remove_file(p); }
+            panic!("loading the compiled kernel `{name}` failed (error {rc})");
+        }
+        let c = CString::new(name).unwrap();
+        let mut f: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.mod_get_fn)(&mut f, m, c.as_ptr()) };
+        if rc != 0 || f.is_null() { panic!("the compiled module of kernel `{name}` does not have it (error {rc})"); }
+        self.names.borrow_mut().insert(f as u64, name.to_string());
+        self.lazy_fns.borrow_mut().insert((lib, name.to_string(), pk_t), Some(f as u64));
+        Some(Some(f as u64))
+    }
+
+    pub fn is_lazy(&self) -> bool { self.lazy }
+    /// [kernels compiled by this process, kernels read from the cache on disk] (libraries compiled one kernel at a time)
+    pub fn lazy_counts(&self) -> [u32; 2] { self.lazy_stat.get() }
+
     pub fn find(&self, lib: u64, name: &str) -> Option<u64> {
+        if self.lazy { return self.find_one(lib, name, true, 0).flatten(); }
         let m = *self.mods.borrow().get(&lib)?;
         let c = CString::new(name).unwrap();
         let mut f: *mut c_void = std::ptr::null_mut();
@@ -570,6 +670,7 @@ impl CudaDrv {
     }
 
     /// INK_GPU_PROF=1: print the time per kernel since the last mark (an empty label only starts a new interval).
+    /// INK_GPU_PROF=2: one row per kernel and grid size (a kernel that serves small and large matrices shows both).
     /// Each launch is timed from the call to the end of the kernel, so a kernel with many short launches shows the
     /// cost of a launch (see the `avg` column), not only GPU work.
     pub fn prof_mark(&self, label: &str) {
@@ -592,7 +693,7 @@ impl CudaDrv {
         let tab = std::mem::take(&mut *self.prof_tab.borrow_mut());
         if label.is_empty() { return; }
         let names = self.names.borrow();
-        let mut rows: Vec<(&str, u64, f64, u64)> = tab.iter().map(|(f, &(n, t, th))| (names.get(f).map_or("?", |s| s.as_str()), n, t, th)).collect();
+        let mut rows: Vec<(&str, u64, f64, u64)> = tab.iter().map(|((f, _), &(n, t, th))| (names.get(f).map_or("?", |s| s.as_str()), n, t, th)).collect();
         rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
         let total: f64 = rows.iter().map(|r| r.2).sum();
         let launches: u64 = rows.iter().map(|r| r.1).sum();
@@ -611,6 +712,18 @@ impl CudaDrv {
     }
 
     /// Debug mode, before a launch: check that every bound address is in a live allocation, let the device read the
+    /// the probe kernel of debug mode as a module of its own (libraries compiled one kernel at a time)
+    fn lazy_probe(&self) -> Option<*mut c_void> {
+        if let Some(f) = self.probe_fn.get() { return Some(f as *mut c_void); }
+        let mut code = self.try_compile("extern \"C\" __global__ void ink_probe(const unsigned char * p, unsigned long long n, unsigned int * out) { out[0] = (unsigned int) p[0] + (unsigned int) p[n - 1]; }\n").ok()?;
+        if code.last() != Some(&0) { code.push(0); }
+        let (mut m, mut pf): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) } != 0 { return None; }
+        if unsafe { (self.api.mod_get_fn)(&mut pf, m, c"ink_probe".as_ptr()) } != 0 || pf.is_null() { return None; }
+        self.probe_fn.set(Some(pf as u64));
+        Some(pf)
+    }
+
     /// first and the last byte of each allocation (once), and keep a description of the launch for the error message.
     fn debug_check(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
         let name = self.names.borrow().get(&f).cloned().unwrap_or_else(|| "?".into());
@@ -619,11 +732,13 @@ impl CudaDrv {
         self.d2h(bind, &mut b);
         let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         let mut note = format!("kernel `{name}` grid {grid:?}, {tg} threads per group, launch {} | ctx {:#x}", w[NBUF + 2], w[NBUF + 3]);
-        let probe = self.mods.borrow().values().find_map(|&m| {
-            let mut pf: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { (self.api.mod_get_fn)(&mut pf, m, c"ink_probe".as_ptr()) };
-            (rc == 0 && !pf.is_null()).then_some(pf)
-        });
+        let probe = if self.lazy { self.lazy_probe() } else {
+            self.mods.borrow().values().find_map(|&m| {
+                let mut pf: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { (self.api.mod_get_fn)(&mut pf, m, c"ink_probe".as_ptr()) };
+                (rc == 0 && !pf.is_null()).then_some(pf)
+            })
+        };
         if self.probe_out.get() == 0 {
             let mut p: u64 = 0;
             check(self.vendor, "allocate", unsafe { (self.api.alloc)(&mut p, 64) });
@@ -665,11 +780,12 @@ impl CudaDrv {
             check(self.vendor, "kernel launch", rc);
             self.stream_sync();
             let dt = t0.elapsed().as_secs_f64();
+            let threads = grid.0 as u64 * grid.1 as u64 * grid.2 as u64 * tg as u64;
             let mut tab = self.prof_tab.borrow_mut();
-            let e = tab.entry(f).or_insert((0, 0.0, 0));
+            let e = tab.entry((f, if self.prof_split { threads } else { 0 })).or_insert((0, 0.0, 0));
             e.0 += 1;
             e.1 += dt;
-            e.2 += grid.0 as u64 * grid.1 as u64 * grid.2 as u64 * tg as u64;
+            e.2 += threads;
             return;
         }
         let mut arg: u64 = bind;
@@ -692,7 +808,7 @@ impl CudaDrv {
     pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) {
         if launches.is_empty() { return; }
         const MAX: u32 = super::GRID_YZ_MAX;
-        const BIND_BYTES: usize = (NBUF + 4) * 8;
+        const BIND_BYTES: usize = (NBUF + 5) * 8;
         // CUDA limits a grid to 65535 in y and z: a larger dispatch becomes several launches, each with the offset of its
         // part in its bind block (the kernels add it to their threadgroup position)
         let parts = |g: Option<(u32, u32, u32)>| -> (u32, u32) { match g { Some((_, gy, gz)) => (gy.div_ceil(MAX).max(1), gz.div_ceil(MAX).max(1)), None => (1, 1) } };
@@ -730,6 +846,8 @@ impl CudaDrv {
                 stage.push(gy as u64 | (gz as u64) << 32);                     // gy, gz of the whole dispatch
                 stage.push(seq0 + nb);
                 stage.push(self.ctx);
+                // several threadgroups of the kernel per block: (threads of a threadgroup, threadgroups in x), else 0
+                stage.push(match v.grid { Some(g) if v.pack > 1 => v.tg as u64 | (g.0 as u64) << 32, _ => 0 });
                 nb += 1;
             } }
         }
@@ -773,10 +891,12 @@ impl CudaDrv {
                 continue;
             }
             let (py, pz) = parts(Some(grid));
+            // what the device runs: with packing, blocks of `pack` threadgroups
+            let (bx, bt) = if v.pack > 1 { (grid.0.div_ceil(v.pack), v.tg * v.pack) } else { (grid.0, v.tg) };
             for cz in 0..pz { for cy in 0..py {
-                let part = (grid.0, (grid.1 - cy * MAX).min(MAX), (grid.2 - cz * MAX).min(MAX));
-                log.push(LogEntry { f: v.f, bind, grid: part, tg: v.tg });
-                self.launch_raw(v.f, bind, part, v.tg);
+                let part = (bx, (grid.1 - cy * MAX).min(MAX), (grid.2 - cz * MAX).min(MAX));
+                log.push(LogEntry { f: v.f, bind, grid: part, tg: bt });
+                self.launch_raw(v.f, bind, part, bt);
                 st.launches += 1;
                 bind += BIND_BYTES as u64;
             } }

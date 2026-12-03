@@ -1949,6 +1949,7 @@ struct QuestScoreArgs {
     uint qp_off, sink_off;
     uint seq_nfar_off, sum_pt_off, sum_pt_stride, sum_base_off;
     uint scores_off, topk_off, topk_cnt_off, ret_mask_off, head_mask_off, pin_mask_off;
+    uint stage, nsplit;       // k_score_pages_wht2 only: scores and selection as two launches (see there); 0, 0 otherwise
 };
 
 kernel void k_score_pages_quest(device const float * A [[buffer(2)]], constant QuestScoreArgs & a [[buffer(5)]],
@@ -2128,7 +2129,7 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
                                device const uint * META [[buffer(7)]],
                                device const KvPageWht2 * SUM2 [[buffer(8)]],
                                device uint * AUX [[buffer(9)]],
-                               uint2 tgp [[threadgroup_position_in_grid]],
+                               uint3 tgp [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
@@ -2145,14 +2146,17 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
     const uint nfar = min(META[a.seq_nfar_off + b], a.max_pages);
     const uint K_ret = min(a.top_k, 128u);
 
+    // a.stage 0: scores and selection in this launch (grid (NKV, B, 1)). 1: scores only, on the grid (NKV, B, nsplit):
+    // threadgroup z has every nsplit-th block of 8 pages. 2: selection only, from the scores a stage 1 launch wrote.
+    const uint stage = a.stage;
     device uint * rmask = AUX + a.ret_mask_off + (ulong) bg * a.mask_words;
-    for (uint i = tid; i < a.mask_words; i += 256u) rmask[i] = 0u;
+    if (stage != 1u) { for (uint i = tid; i < a.mask_words; i += 256u) rmask[i] = 0u; }
 
     const uint hbit = a.slot_idx * NKV + g;
     const bool is_ret = ((AUX[a.head_mask_off + (hbit >> 5)] >> (hbit & 31u)) & 1u) != 0u;
 
     if (!is_ret || nfar == 0u || K_ret == 0u) {
-        if (tid == 0) AUX[a.topk_cnt_off + bg] = 0u;
+        if (stage != 1u && tid == 0) AUX[a.topk_cnt_off + bg] = 0u;
         return;
     }
 
@@ -2160,6 +2164,7 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
 
     device uint * topk_out = AUX + a.topk_off + (ulong) bg * a.topk_stride;
     if (nfar <= K_ret) {
+        if (stage == 1u) return;
         for (uint p = tid; p < nfar; p += 256u) {
             topk_out[p] = p;
             atomic_fetch_or_explicit((device atomic_uint *) (rmask + (p >> 5)), 1u << (p & 31u), memory_order_relaxed);
@@ -2185,7 +2190,8 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
 
     const ushort sb = lane >> 2;  // 0..7 sub-block within page
     const ushort pp = lane & 3u;  // 0..3 quarter of 128 dims (32 dims)
-    for (uint p = sg; p < nfar; p += 8u) {
+    const uint p_first = (stage == 1u ? tgp.z * 8u : 0u) + sg, p_step = (stage == 1u ? max(a.nsplit, 1u) : 1u) * 8u;
+    for (uint p = (stage == 2u ? nfar : p_first); p < nfar; p += p_step) {
         const uint spid = a.use_sum_pt ? sum_pt[p] : (sum_base + p);
         device const KvPageWht2 * sm = SUM2 + (slot_sum_base + (ulong) spid) * NKV + g;
         const float sc = float(sm->sc_sk[sb]);
@@ -2220,6 +2226,7 @@ kernel void k_score_pages_wht2(device const float * A [[buffer(2)]], constant Qu
             sc_buf[p] = final_s;
         }
     }
+    if (stage == 1u) return;
     threadgroup_barrier(mem_flags::mem_device);
 
     // Stage 2: Exact Top-K_ret selection via 2-pass 8-bit radix histogram + 256-entry bitonic sort
@@ -2531,7 +2538,7 @@ kernel void k_score_chunk_pages_wht2(device const float * A [[buffer(2)]], const
 //   (2) Top-K_ret retrieved far pages from Hot RAM KV4/K3V2/KV3/KV2 pool (seamless centroid fallback on cold miss),
 //   (3) Non-retrieved far pages' (k_mean, v_mean, ln(count)) centroids from KvPageWht2 (sum_format==1) or KvPageSummary (sum_format==0),
 //   (4) Exact single inverse WHT-128 + Rademacher D per head * sigmoid(gate) -> half out!
-// Grid: (NKV, B, 1), TG = 128 (4 simdgroups).
+// Grid: (NKV, B, 1), TG = 128 (4 simdgroups). Split form: grid (NKV, B, nsplit), then k_attn_combine_wht_b.
 struct SparseWhtAttnArgs {
     uint B, pool_cap, slot_idx, layer_slot;
     uint page_toks, kv_bits, sum_pool_cap, use_sum_pt;
@@ -2540,14 +2547,15 @@ struct SparseWhtAttnArgs {
     uint qp_off, rp_off, sink_off, gate_off, out_off, relbias_w;
     uint seq_pos_off, seq_nfar_off, local_pt_off, far_pt_off, sum_pt_off, sum_base_off;
     uint topk_off, topk_cnt_off, ret_mask_off, head_mask_off;
-    uint sum_format, pad1; // sum_format: 0 = KvPageSummary (528 B), 1 = KvPageWht2 (416 B)
+    uint sum_format, nsplit; // sum_format: 0 = KvPageSummary (528 B), 1 = KvPageWht2 (416 B); nsplit > 1: split form
+    uint part_off, pad2;     // split form: where the parts go (see k_attn_combine_wht_b)
 };
 
 kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                 device const uint * KV_COMP [[buffer(3)]], constant SparseWhtAttnArgs & a [[buffer(5)]],
                                 device const half * KV_SCALES [[buffer(6)]], device const uint * META [[buffer(7)]],
                                 device const uchar * SUM_RAW [[buffer(8)]], device const uint * AUX [[buffer(9)]],
-                                uint2 tgp [[threadgroup_position_in_grid]],
+                                uint3 tgp [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
@@ -2559,6 +2567,9 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
 
     const uint g = tgp.x, b = tgp.y;
     if (b >= a.B) return;
+    // split form (a.nsplit > 1, grid (NKV, B, nsplit)): this threadgroup has the simdgroups vsg .. vsg + 3 of nvs
+    const uint nsp = max(a.nsplit, 1u), sp = tgp.z;
+    const uint vsg = sp * 4u + sg, nvs = nsp * 4u;
 
     const uint bg = b * NKV + g;
     const uint pos = META[a.seq_pos_off + b];
@@ -2606,7 +2617,7 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
     for (int h = 0; h < 3; h++) rl[h] = *(threadgroup const float4 *) (&rs[h][pp * 4]);
 
     // ---- Pass 1: Local Window [local_p0 .. pos] with relative bias ----
-    for (uint jb = sg * 8u; jb < n_local; jb += 32u) {
+    for (uint jb = vsg * 8u; jb < n_local; jb += nvs * 8u) {
         const uint j = jb + kk;
         const bool valid = j < n_local;
         const uint p = local_p0 + min(j, max(n_local, 1u) - 1u);
@@ -2656,7 +2667,7 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
 
     // ---- Pass 2: Top-K_ret Retrieved Far Pages (token-level WHT KV4/K3V2/KV3/KV2, NO rel_bias since d >= EXT) ----
     if (is_ret && nfar > 0u && topk_cnt > 0u) {
-        for (uint ri = 0u; ri < topk_cnt; ri++) {
+        for (uint ri = sp; ri < topk_cnt; ri += nsp) {
             const uint lp = topk_idx[ri];
             const uint pid = far_pt[lp];
             if (pid == 0xFFFFFFFFu) continue; // cold page -> Pass 3 seamlessly falls back to its centroid
@@ -2700,7 +2711,7 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
 
     // ---- Pass 3: Non-Retrieved Far Pages' (k_mean, v_mean, ln(count)) Background Centroids ----
     if (a.use_centroids != 0u && nfar > 0u) {
-        for (uint lb = sg * 8u; lb < nfar; lb += 32u) {
+        for (uint lb = vsg * 8u; lb < nfar; lb += nvs * 8u) {
             const uint lp = lb + kk;
             bool valid = (lp < nfar);
             if (valid && is_ret) {
@@ -2783,6 +2794,25 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
     for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (a.nsplit > 1u) {
+        // the part of this threadgroup per head, in the layout of k_attn_combine_b: (M, L, O[HD]); no sink term yet
+        for (int h = 0; h < 3; h++) {
+            float M = SPARSE_NEG_INF;
+            for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][h] > SPARSE_NEG_THR) M = max(M, ms_[s2][h]);
+            float L = 0.0f, O = 0.0f;
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][h] > SPARSE_NEG_THR) {
+                    const float w = exp(ms_[s2][h] - M);
+                    L += w * ls_[s2][h];
+                    O += w * ((threadgroup const float *) os_[s2][h])[tid];
+                }
+            }
+            device float * P = A + a.part_off + ((ulong) (b * NH + g * 3u + (uint) h) * a.nsplit + sp) * (HD + 2);
+            if (tid == 0) { P[0] = M; P[1] = L; }
+            P[2 + tid] = O;
+        }
+        return;
+    }
     device half * out = (device half *) (A + a.out_off);
     device const half * gate = (device const half *) (A + a.gate_off);
     const float sign = rademacher_sign(a.layer_slot, g, tid);
@@ -2800,6 +2830,42 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
         }
         const float o_rot = O / L;
         // Exact inverse transform: D * H_128 * (H_128 * D * sum p_j v_j) = sum p_j v_j
+        const float o_unrot = sign * wht128_tg(o_rot, tid, sg, lane, wht_sh);
+        const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
+        out[oi] = half(o_unrot * sigm(float(gate[oi])));
+    }
+}
+
+// ---- 4b. k_attn_combine_wht_b: the second half of k_attn_sparse_wht_b in its split form. A device that runs a
+// threadgroup on a small part of the GPU (NVIDIA, AMD) gets the keys of one head group spread over nsplit threadgroups;
+// this kernel merges their parts, adds the sink, and applies the inverse WHT-128, the Rademacher signs and the gate.
+// Grid: (NKV, B, 1), TG = 128.
+kernel void k_attn_combine_wht_b(device float * A [[buffer(2)]], constant SparseWhtAttnArgs & a [[buffer(5)]],
+                                 uint2 tgp [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float wht_sh[128];
+    const uint g = tgp.x, b = tgp.y;
+    if (b >= a.B) return;
+    device half * out = (device half *) (A + a.out_off);
+    device const half * gate = (device const half *) (A + a.gate_off);
+    const float sign = rademacher_sign(a.layer_slot, g, tid);
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        device const float * P = A + a.part_off + (ulong) (b * NH + H) * a.nsplit * (HD + 2);
+        float M = 0.0f; // sink token relative logit = 0.0f
+        for (uint s2 = 0; s2 < a.nsplit; s2++) { const float ms = P[s2 * (HD + 2)]; if (ms > SPARSE_NEG_THR) M = max(M, ms); }
+        float L = exp(-M), O = 0.0f;
+        for (uint s2 = 0; s2 < a.nsplit; s2++) {
+            const float ms = P[s2 * (HD + 2)];
+            if (ms > SPARSE_NEG_THR) {
+                const float w = exp(ms - M);
+                L += w * P[s2 * (HD + 2) + 1];
+                O += w * P[s2 * (HD + 2) + 2 + tid];
+            }
+        }
+        const float o_rot = O / L;
         const float o_unrot = sign * wht128_tg(o_rot, tid, sg, lane, wht_sh);
         const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
         out[oi] = half(o_unrot * sigm(float(gate[oi])));
@@ -3217,9 +3283,9 @@ struct TieredSwaAttnArgs {
     uint inner_fp16, layer_slot, max_batch, pad0;
     uint seq_pos_off, seq_cs_off, inner_pt_off, outer_pt_off;
     uint q_off, k_off, v_off, r_off;
-    uint sink_off, gate_off, out_off, pad1;
+    uint sink_off, gate_off, out_off, nsplit;     // nsplit > 1: split form, grid (NKV, B, nsplit), then k_attn_combine_swa_tiered_b
     uint kconv_t_w, vconv_t_w, qclip_w, relclip_w;
-    uint relbias_w, pad2, pad3, pad4;
+    uint relbias_w, part_off, pad3, pad4;         // part_off: where the parts of the split form go
 };
 
 kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
@@ -3228,7 +3294,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
                                 device half * SWA_INNER_SC [[buffer(6)]], device const uint * META [[buffer(7)]],
                                 device const uint * SWA_OUTER_COMP [[buffer(8)]],
                                 device const half * SWA_OUTER_SC [[buffer(9)]],
-                                uint2 tgp [[threadgroup_position_in_grid]],
+                                uint3 tgp [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
@@ -3244,6 +3310,13 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
 
     const uint g = tgp.x, b = tgp.y;
     if (b >= a.B) return;
+    // split form (a.nsplit > 1, grid (NKV, B, nsplit)): this threadgroup has the simdgroups vsg .. vsg + 3 of nvs.
+    // Threadgroup 0 owns the current token: it alone writes the conv state and the ring, and it has the newest keys
+    // (the keys are taken newest first). The others compute the same K/V from a conv state that threadgroup 0 may be
+    // rewriting, and never use them.
+    const uint nsp = max(a.nsplit, 1u), sp = tgp.z;
+    const uint vsg = sp * 4u + sg, nvs = nsp * 4u;
+    const bool split = a.nsplit > 1u, own = sp == 0u;
 
     const uint pos = META[a.seq_pos_off + b];
     const uint seq_cs = META[a.seq_cs_off + b];
@@ -3283,7 +3356,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
             const float h1 = float(hb[(ulong) tap1 * dim + c]);
             const float h2 = float(hb[(ulong) tap2 * dim + c]);
             const float acc = w[0 * dim + c] * h0 + w[1 * dim + c] * h1 + w[2 * dim + c] * h2 + w[3 * dim + c] * x;
-            hb[(ulong) tap0 * dim + c] = half(x);
+            if (own) hb[(ulong) tap0 * dim + c] = half(x);
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     }
@@ -3323,8 +3396,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
         if (a.inner_fp16 != 0u) {
             kc[tid] = k; vc[tid] = v;
             device half * dst = (device half *) SWA_INNER;
-            dst[ivk * HD + tid] = half(k);
-            dst[ivv * HD + tid] = half(v);
+            if (own) { dst[ivk * HD + tid] = half(k); dst[ivv * HD + tid] = half(v); }
         } else {
             const float amk = max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf;
             const float amv = max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf;
@@ -3335,9 +3407,8 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
             kc[tid] = float(qk) * sck;
             vc[tid] = float(qv) * scv;
             device char * dst = (device char *) SWA_INNER;
-            dst[ivk * HD + tid] = (char) qk;
-            dst[ivv * HD + tid] = (char) qv;
-            if (tid == 0) { SWA_INNER_SC[ivk] = half(sck); SWA_INNER_SC[ivv] = half(scv); }
+            if (own) { dst[ivk * HD + tid] = (char) qk; dst[ivv * HD + tid] = (char) qv; }
+            if (own && tid == 0) { SWA_INNER_SC[ivk] = half(sck); SWA_INNER_SC[ivv] = half(scv); }
         }
     }
 
@@ -3354,10 +3425,10 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
     float m[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
     float l[3] = {0.0f, 0.0f, 0.0f};
     float4 o[3] = {0.0f, 0.0f, 0.0f};
-    for (uint jb = sg * 8u; jb < n_inner; jb += 32u) {
+    for (uint jb = vsg * 8u; jb < n_inner; jb += nvs * 8u) {
         const uint j = jb + kk;
         const bool valid = j < n_inner;
-        const uint p = inner_p0 + min(j, n_inner - 1u);
+        const uint p = split ? (pos - min(j, n_inner - 1u)) : (inner_p0 + min(j, n_inner - 1u));
         const uint pid = inner_pt[(p / KV_BLK) % SWA_INNER_BLKS];
         const uint boff = p % KV_BLK;
         float acc[3] = {0.0f, 0.0f, 0.0f};
@@ -3416,7 +3487,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
         for (ushort q2 = 0; q2 < 8; q2++) {
             const uint jq = jb + q2;
             if (jq >= n_inner) break;
-            const uint pq = inner_p0 + jq;
+            const uint pq = split ? (pos - jq) : (inner_p0 + jq);
             float4 v;
             if (pq == pos) {
                 v = *(threadgroup const float4 *) (&vc[lane * 4]);
@@ -3458,6 +3529,17 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // split form: the inner part of this threadgroup per head (slot 2 sp of the head), and an empty outer part if
+    // there is no outer ring yet
+    if (split) {
+        for (int h = 0; h < 3; h++) {
+            device float * P = A + a.part_off + ((ulong) (b * NH + g * 3u + (uint) h) * (2u * a.nsplit) + 2u * sp) * (HD + 2);
+            if (tid == 0) { P[0] = m_in_tot[h]; P[1] = l_in_tot[h]; }
+            P[2 + tid] = o_in[h][tid];
+            if (n_outer == 0u) { if (tid == 0) { P[HD + 2] = SPARSE_NEG_INF; P[HD + 3] = 0.0f; } P[HD + 4 + tid] = 0.0f; }
+        }
+        if (n_outer == 0u) return;
+    }
     device half * out = (device half *) (A + a.out_off);
     device const half * gate = (device const half *) (A + a.gate_off);
 
@@ -3486,7 +3568,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int h = 0; h < 3; h++) { m[h] = SPARSE_NEG_INF; l[h] = 0.0f; o[h] = 0.0f; }
-    for (uint jb = sg * 8u; jb < n_outer; jb += 32u) {
+    for (uint jb = vsg * 8u; jb < n_outer; jb += nvs * 8u) {
         const uint j = jb + kk;
         const bool valid = j < n_outer;
         const uint p = first_pos + min(j, n_outer - 1u);
@@ -3551,6 +3633,13 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
                 }
             }
         }
+        if (split) {
+            // the outer part of this threadgroup, still in WHT space (slot 2 sp + 1 of the head)
+            device float * P = A + a.part_off + ((ulong) (b * NH + H) * (2u * a.nsplit) + 2u * sp + 1u) * (HD + 2);
+            if (tid == 0) { P[0] = Mo; P[1] = Lo; }
+            P[2 + tid] = Oo_rot;
+            continue;
+        }
         // Unconditional WHT inverse (zero barrier divergence!) -> unrotated outer partial
         const float Oo_unrot = sign * wht128_tg(Oo_rot, tid, sg, lane, wht_sh);
         const float Mi = m_in_tot[h];
@@ -3561,6 +3650,50 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
         const float wo = (Mo > SPARSE_NEG_THR) ? exp(Mo - M) : 0.0f;
         const float L = exp(-M) + wi * l_in_tot[h] + wo * Lo;
         const float O = wi * o_in[h][tid] + wo * Oo_unrot;
+        const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
+        out[oi] = half((O / L) * sigm(float(gate[oi])));
+    }
+}
+
+// ---- 6C-b. k_attn_combine_swa_tiered_b: the second half of k_attn_swa_tiered_b in its split form (see there and
+// k_attn_combine_wht_b). Per head it merges the inner parts and the outer parts of the nsplit threadgroups, applies the
+// inverse WHT-128 and the Rademacher signs to the outer sum, and merges both with the sink; then the gate.
+// Grid: (NKV, B, 1), TG = 128.
+kernel void k_attn_combine_swa_tiered_b(device float * A [[buffer(2)]], constant TieredSwaAttnArgs & a [[buffer(5)]],
+                                        uint2 tgp [[threadgroup_position_in_grid]],
+                                        ushort tid [[thread_index_in_threadgroup]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float wht_sh[128];
+    const uint g = tgp.x, b = tgp.y;
+    if (b >= a.B) return;
+    device half * out = (device half *) (A + a.out_off);
+    device const half * gate = (device const half *) (A + a.gate_off);
+    const float sign = rademacher_sign(100u + a.slot_idx, g, tid);
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        device const float * P = A + a.part_off + (ulong) (b * NH + H) * (2u * a.nsplit) * (HD + 2);
+        float Mi = SPARSE_NEG_INF, Mo = SPARSE_NEG_INF;
+        for (uint s2 = 0; s2 < a.nsplit; s2++) {
+            const float mi = P[(2u * s2) * (HD + 2)], mo = P[(2u * s2 + 1u) * (HD + 2)];
+            if (mi > SPARSE_NEG_THR) Mi = max(Mi, mi);
+            if (mo > SPARSE_NEG_THR) Mo = max(Mo, mo);
+        }
+        float Li = 0.0f, Oi = 0.0f, Lo = 0.0f, Oo_rot = 0.0f;
+        for (uint s2 = 0; s2 < a.nsplit; s2++) {
+            device const float * Pi = P + (2u * s2) * (HD + 2);
+            device const float * Po = Pi + (HD + 2);
+            if (Pi[0] > SPARSE_NEG_THR) { const float w = exp(Pi[0] - Mi); Li += w * Pi[1]; Oi += w * Pi[2 + tid]; }
+            if (Po[0] > SPARSE_NEG_THR) { const float w = exp(Po[0] - Mo); Lo += w * Po[1]; Oo_rot += w * Po[2 + tid]; }
+        }
+        const float Oo_unrot = sign * wht128_tg(Oo_rot, tid, sg, lane, wht_sh);
+        float M = 0.0f; // sink at relative logit 0.0
+        if (Mi > SPARSE_NEG_THR) M = max(M, Mi);
+        if (Mo > SPARSE_NEG_THR) M = max(M, Mo);
+        const float wi = (Mi > SPARSE_NEG_THR) ? exp(Mi - M) : 0.0f;
+        const float wo = (Mo > SPARSE_NEG_THR) ? exp(Mo - M) : 0.0f;
+        const float L = exp(-M) + wi * Li + wo * Lo;
+        const float O = wi * Oi + wo * Oo_unrot;
         const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
         out[oi] = half((O / L) * sigm(float(gate[oi])));
     }

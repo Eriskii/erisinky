@@ -233,6 +233,27 @@ fn t_mm_sg(t: &T) -> Result<String, String> {
     Ok(format!("strided + inline tensors, slice, partial tokens, accumulator layout (runs of {})", t.gpu.accumulator_width))
 }
 
+/// the small-batch product of the speculative verify step: 8 tokens x 16 rows, k-steps of 64
+fn t_mm_v8(t: &T) -> Result<String, String> {
+    let (m, k) = (16usize, 128usize);
+    for &(nt, off) in &[(8usize, 0usize), (5, 1), (1, 3)] {
+        let x: Vec<f32> = (0..8 * k).map(|i| ((i * 13) % 7) as f32 - 3.0).collect();
+        let w: Vec<f32> = (0..m * k).map(|i| ((i * 11) % 5) as f32 - 2.0).collect();
+        let mut xh: Vec<u16> = vec![f16_bits(9.0); off];                    // what lies before the tensor must not be read
+        xh.extend(x.iter().map(|&v| f16_bits(v)));
+        let wh: Vec<u16> = w.iter().map(|&v| f16_bits(v)).collect();
+        let (xb, wb) = (t.u16s(&xh), t.u16s(&wh));
+        let o = t.f32s(&vec![-777.0f32; 8 * m]);
+        t.run("st_mm_v8", &[(&xb, 0), (&wb, 1), (&o, 2)], Some(&StArgs { n: nt as u32, a: k as u32, b: off as u32, c: 0 }), (1, 1, 1), 32);
+        let v: Vec<f32> = t.rd(&o, 8 * m);
+        for tok in 0..8 { for r in 0..m {
+            let want = if tok < nt { (0..k).map(|q| x[tok * k + q] * w[r * k + q]).sum::<f32>() } else { -777.0 };
+            if v[tok * m + r] != want { return Err(format!("{nt} tokens, offset {off}: Y[token {tok}][row {r}]: got {}, want {want}", v[tok * m + r])); }
+        } }
+    }
+    Ok("8 tokens x 16 rows, partial tokens, token rows at odd offsets".to_string())
+}
+
 fn t_mm_tg(t: &T) -> Result<String, String> {
     let q: Vec<f32> = (0..32 * 128).map(|i| ((i * 7) % 3) as f32 - 1.0).collect();
     let k: Vec<f32> = (0..64 * 128).map(|i| ((i * 5 + 1) % 3) as f32 - 1.0).collect();
@@ -364,7 +385,7 @@ pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     let mut tests: Vec<(&'static str, fn(&T) -> Result<String, String>)> = vec![
         ("thread coordinates", t_ids), ("grid larger than 65535", t_bigy), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
         ("fp16", t_half), ("simdgroup matrices", t_sgm), ("tensor matmul (simdgroup)", t_mm_sg), ("tensor matmul (threadgroup)", t_mm_tg),
-        ("tensor matmul (attention)", t_mm_tg8),
+        ("tensor matmul (attention)", t_mm_tg8), ("tensor matmul (verify batch)", t_mm_v8),
         ("indirect dispatch", t_indirect),
     ];
     #[cfg(not(target_os = "macos"))]
@@ -471,6 +492,78 @@ pub fn bench_launch() -> bool {
         println!("  {tgs:>12} {tg:>8} {:>9} {work:>14} {:>12.1} | {:>14.2} {:>14.2}", tgs * tg, per_launch as f64 * 4.0 / 1e6, dt * 1e6, dt * 1e9 / tgs as f64);
     }
     true
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BdArgs { e0: u32, x_off: u32, act_off: u32, nsg: u32 }
+
+/// `inkling bench-dot`: the Q2_K gate/up product of decode in several forms (src/bench_dot.metal) on synthetic weights.
+/// A launch does the work of one decode layer (8 experts, 12.4 MB of weights) on experts that move through a buffer
+/// larger than the cache of the device. Every form is checked against the first one.
+pub fn bench_dot() -> bool {
+    let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, nexp) = (env("INK_BENCH_N", 400), env("INK_BENCH_EXPERTS", 256).max(16));
+    const E: usize = 2304; const FF: usize = 1024; const ROW: usize = 756; const EXPERT: usize = 2 * FF * ROW;
+    let gpu = Gpu::new(include_str!("bench_dot.metal"), &[]);
+    let t = T { gpu: &gpu };
+    // random blocks: any bytes are valid scales and 2-bit fields; d and dmin are small halves
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut w = vec![0u8; nexp * EXPERT];
+    for c in w.chunks_exact_mut(8) { c.copy_from_slice(&rnd().to_le_bytes()); }
+    for b in w.chunks_exact_mut(84) { b[80..82].copy_from_slice(&0x2400u16.to_le_bytes()); b[82..84].copy_from_slice(&0x2800u16.to_le_bytes()); }   // 2^-6, 2^-5
+    // device memory (a shared buffer would move to the device page by page during the first launches)
+    let wb = gpu.buffer_dev(w.len());
+    gpu.write(&wb, 0, &w);
+    drop(w);
+    const ACT: usize = 4096;
+    let mut a0 = vec![0.0f32; ACT + 8 * FF];
+    for v in a0[..E].iter_mut() { *v = (rnd() % 2001) as f32 / 1000.0 - 1.0; }
+    let ab = t.f32s(&a0);
+    println!("bench-dot on {}: {n} launches per form, 8 experts of {nexp} per launch ({:.1} MB of weights), one wait", gpu.device_name(), 8.0 * EXPERT as f64 / 1e6);
+    println!("  {:<10} {:>14} {:>10} | {:>14} {:>8} | {}", "kernel", "threadgroups", "threads", "us per launch", "GB/s", "against bd_base");
+    // (kernel, row pairs per simdgroup, simdgroups per threadgroup)
+    let forms: &[(&str, usize, usize)] = &[
+        ("bd_base", 1, 4), ("bd_nox", 1, 4), ("bd_nomath", 1, 4), ("bd_base", 1, 8), ("bd_base", 1, 16), ("bd_base", 1, 32),
+        ("bd_nox", 1, 16), ("bd_nomath", 1, 16),
+        ("bd_basep", 1, 4), ("bd_basep", 1, 16),
+        // (four pairs per simdgroup need more registers per thread than a threadgroup of 1,024 threads can have)
+        ("bd_r4", 4, 4), ("bd_r4", 4, 16), ("bd_r4w", 4, 4), ("bd_r4w", 4, 16), ("bd_r4s", 4, 4), ("bd_r4s", 4, 16), ("bd_r4p", 4, 4), ("bd_r4p", 4, 16),
+    ];
+    let mut reference: Vec<f32> = Vec::new();
+    let mut ok = true;
+    for &(name, pairs, nsg) in forms {
+        let grid = (FF / pairs / nsg, 8, 1);
+        let run = |count: usize, fixed: bool| {
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.pso(&gpu.pso(name));
+            e.buf(&wb, 0, 0); e.buf(&ab, 0, 2);
+            for i in 0..count {
+                let args = BdArgs { e0: if fixed { 0 } else { ((i * 8) % (nexp - 7)) as u32 }, x_off: 0, act_off: ACT as u32, nsg: nsg as u32 };
+                e.bytes(&args, 5); e.dispatch(grid, 32 * nsg); e.barrier();
+            }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+        };
+        run(1, true);
+        let out: Vec<f32> = t.rd::<f32>(&ab, ACT + 8 * FF)[ACT..].to_vec();
+        let note = if name == "bd_nox" || name == "bd_nomath" { "(measurement only)".to_string() }
+            else if reference.is_empty() { reference = out; "reference".to_string() }
+            else {
+                let worst = out.iter().zip(&reference).map(|(a, b)| ((a - b).abs() / (b.abs() + 1e-3)) as f64).fold(0.0, f64::max);
+                if worst > 1e-3 { ok = false; }
+                format!("largest relative difference {worst:.1e}{}", if worst > 1e-3 { "  WRONG" } else { "" })
+            };
+        run(20, false);
+        let t0 = std::time::Instant::now();
+        run(n, false);
+        let dt = t0.elapsed().as_secs_f64() / n as f64;
+        println!("  {name:<10} {:>14} {:>10} | {:>14.2} {:>8.0} | {note}", grid.0 * grid.1, grid.0 * grid.1 * 32 * nsg, dt * 1e6, 8.0 * EXPERT as f64 / dt / 1e9);
+    }
+    ok
 }
 
 /// `inkling gpu-selftest`: print the results, return true if all passed.

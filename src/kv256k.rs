@@ -332,6 +332,8 @@ struct QuestScoreArgs {
     qp_off: u32, sink_off: u32,
     seq_nfar_off: u32, sum_pt_off: u32, sum_pt_stride: u32, sum_base_off: u32,
     scores_off: u32, topk_off: u32, topk_cnt_off: u32, ret_mask_off: u32, head_mask_off: u32, pin_mask_off: u32,
+    /// `k_score_pages_wht2`: 0 = scores and selection in one launch; 1 = scores only on the grid (NKV, B, nsplit); 2 = selection only
+    stage: u32, nsplit: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -343,7 +345,9 @@ struct SparseWhtAttnArgs {
     qp_off: u32, rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32,
     seq_pos_off: u32, seq_nfar_off: u32, local_pt_off: u32, far_pt_off: u32, sum_pt_off: u32, sum_base_off: u32,
     topk_off: u32, topk_cnt_off: u32, ret_mask_off: u32, head_mask_off: u32,
-    sum_format: u32, pad1: u32,
+    /// nsplit > 1: the split form (grid (NKV, B, nsplit), parts at part_off, then `k_attn_combine_wht_b`)
+    sum_format: u32, nsplit: u32,
+    part_off: u32, pad2: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -385,9 +389,11 @@ struct TieredSwaAttnArgs {
     inner_fp16: u32, layer_slot: u32, max_batch: u32, pad0: u32,
     seq_pos_off: u32, seq_cs_off: u32, inner_pt_off: u32, outer_pt_off: u32,
     q_off: u32, k_off: u32, v_off: u32, r_off: u32,
-    sink_off: u32, gate_off: u32, out_off: u32, pad1: u32,
+    /// nsplit > 1: the split form (grid (NKV, B, nsplit), two parts per threadgroup and head at part_off, then
+    /// `k_attn_combine_swa_tiered_b`)
+    sink_off: u32, gate_off: u32, out_off: u32, nsplit: u32,
     kconv_t_w: u32, vconv_t_w: u32, qclip_w: u32, relclip_w: u32,
-    relbias_w: u32, pad2: u32, pad3: u32, pad4: u32,
+    relbias_w: u32, part_off: u32, pad3: u32, pad4: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -802,6 +808,7 @@ fn enc_mv_post(eng: &Engine, e: &Enc, skip: u32, cls: u32, segs: &[Seg], post: M
         a.seg[i].tg_start = tg;
         tg += s.nrows.div_ceil(8);
     }
+    if a.post != 0 { e.unpacked(); }       // the top-k epilogue uses threadgroup memory and barriers
     enc_go(eng, e, skip, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
 }
 
@@ -2520,6 +2527,20 @@ impl<'a> Kv256kPool<'a> {
         let outer_sc = SWA_OUTER_BLKS * N_SWA * 2 * NKV * KV_BLK * 2;
         inner_payload + inner_sc + outer_payload + outer_sc
     }
+
+    /// Threadgroups that the sparse attention and the page scoring of one head group are spread over. 1 on Apple GPUs.
+    /// A CUDA / ROCm device runs a threadgroup on one of its many processors, so the work of a head group goes to as
+    /// many threadgroups as give about 128 in all, at most 16 (`INK_SPARSE_SPLIT=N` sets the number, 1 switches the
+    /// split off). `parts`: parts a threadgroup writes per head; they must fit into the arena's `part` region.
+    fn split_n(&self, var: &str, b_len: usize, parts: usize) -> usize {
+        if !self.eng.gpu.spreads_threadgroups() { return 1; }
+        let b = b_len.max(1);
+        let n = std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128 / (NKV * b));
+        n.clamp(1, 16).min((self.da.max_split * self.da.cap / (b * parts)).max(1))
+    }
+    fn sparse_split(&self, b_len: usize) -> usize { self.split_n("INK_SPARSE_SPLIT", b_len, 1) }
+    /// The same for the tiered sliding-window attention (`INK_SWA_SPLIT=N`): two parts per head (inner and outer ring).
+    fn swa_split(&self, b_len: usize) -> usize { self.split_n("INK_SWA_SPLIT", b_len, 2) }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
         if !eng.hgemm {
@@ -5559,6 +5580,7 @@ impl<'a> Kv256kPool<'a> {
                     e.buf(&self.swa_inner_sc, 0, 6);
                     e.buf(&self.swa_outer_comp, 0, 8);
                     e.buf(&self.swa_outer_sc, 0, 9);
+                    let nsw = self.swa_split(b_len);
                     let ta = TieredSwaAttnArgs {
                         b: b_len as u32,
                         inner_cap: self.swa_inner_cap as u32,
@@ -5573,11 +5595,16 @@ impl<'a> Kv256kPool<'a> {
                         inner_pt_off: ml.swa_inner_pt,
                         outer_pt_off: ml.swa_outer_pt,
                         q_off: da.q, k_off: da.k, v_off: da.v, r_off: da.rel,
-                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, pad1: 0,
+                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, nsplit: if nsw > 1 { nsw as u32 } else { 0 },
                         kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
-                        relbias_w: l.rel_bias, pad2: 0, pad3: 0, pad4: 0,
+                        relbias_w: l.rel_bias, part_off: da.part, pad3: 0, pad4: 0,
                     };
-                    enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    if nsw > 1 {
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, nsw), 128);
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_combine_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    } else {
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    }
                 } else {
                     e.buf(&self.swa_pool, 0, 3);
                     let _ = (max_pos + 1).min(EXT);
@@ -5634,10 +5661,17 @@ impl<'a> Kv256kPool<'a> {
                     seq_nfar_off: ml.seq_nfar, sum_pt_off: ml.sum_pt, sum_pt_stride: ml.far_pt_stride as u32, sum_base_off: ml.sum_base,
                     scores_off: self.al.scores_off, topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off, pin_mask_off: ml.pin_mask,
+                    stage: 0, nsplit: 0,
                 };
                 let score_k = if use_wht2 { "k_score_pages_wht2" } else { "k_score_pages_quest" };
                 // C_FFNPOST is unused in fused decode -> gives 100% isolated scorer timing across all 8 full layers!
-                enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &qs, (NKV, b_len, 1), 256);
+                let nsp = self.sparse_split(b_len);
+                if use_wht2 && nsp > 1 {
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 1, nsplit: nsp as u32, ..qs }, (NKV, b_len, nsp), 256);
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 2, ..qs }, (NKV, b_len, 1), 256);
+                } else {
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &qs, (NKV, b_len, 1), 256);
+                }
 
                 let sa = SparseWhtAttnArgs {
                     b: b_len as u32, pool_cap: self.lru.hot_cap as u32, slot_idx: slot_idx as u32, layer_slot: slot as u32,
@@ -5650,10 +5684,15 @@ impl<'a> Kv256kPool<'a> {
                     local_pt_off: ml.local_pt, far_pt_off: ml.far_pt, sum_pt_off: ml.sum_pt, sum_base_off: ml.sum_base,
                     topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off,
-                    sum_format: use_wht2 as u32, pad1: 0,
+                    sum_format: use_wht2 as u32, nsplit: if nsp > 1 { nsp as u32 } else { 0 }, part_off: da.part, pad2: 0,
                 };
                 // C_WOPOST is unused in fused decode -> gives 100% isolated 8-full-layer sparse WHT attention timing!
-                enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, 1), 128);
+                if nsp > 1 {
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, nsp), 128);
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_combine_wht_b", &sa, (NKV, b_len, 1), 128);
+                } else {
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, 1), 128);
+                }
             }
 
             // 4. wo + FP16 CS post-conv + residual
@@ -5874,6 +5913,7 @@ impl<'a> Kv256kPool<'a> {
                     e.buf(&self.swa_inner_sc, 0, 6);
                     e.buf(&self.swa_outer_comp, 0, 8);
                     e.buf(&self.swa_outer_sc, 0, 9);
+                    let nsw = self.swa_split(1);
                     let ta = TieredSwaAttnArgs {
                         b: 1,
                         inner_cap: self.swa_inner_cap as u32,
@@ -5888,11 +5928,16 @@ impl<'a> Kv256kPool<'a> {
                         inner_pt_off: ml.swa_inner_pt,
                         outer_pt_off: ml.swa_outer_pt,
                         q_off: da.q, k_off: da.k, v_off: da.v, r_off: da.rel,
-                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, pad1: 0,
+                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, nsplit: if nsw > 1 { nsw as u32 } else { 0 },
                         kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
-                        relbias_w: l.rel_bias, pad2: 0, pad3: 0, pad4: 0,
+                        relbias_w: l.rel_bias, part_off: da.part, pad3: 0, pad4: 0,
                     };
-                    enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    if nsw > 1 {
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, nsw), 128);
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_combine_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    } else {
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    }
                 } else {
                     e.buf(&self.swa_pool, 0, 3);
                     let nsplit = 64usize.div_ceil(NKV).min(da.max_split).max(1);
@@ -5948,9 +5993,16 @@ impl<'a> Kv256kPool<'a> {
                     seq_nfar_off: ml.seq_nfar, sum_pt_off: ml.sum_pt, sum_pt_stride: ml.far_pt_stride as u32, sum_base_off: ml.sum_base,
                     scores_off: self.al.scores_off, topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off, pin_mask_off: ml.pin_mask,
+                    stage: 0, nsplit: 0,
                 };
                 let score_k = if use_wht2 { "k_score_pages_wht2" } else { "k_score_pages_quest" };
-                enc_go(self.eng, e, skip, C_FFNPOST, score_k, &qs, (NKV, 1, 1), 256);
+                let nsp = self.sparse_split(1);
+                if use_wht2 && nsp > 1 {
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 1, nsplit: nsp as u32, ..qs }, (NKV, 1, nsp), 256);
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 2, ..qs }, (NKV, 1, 1), 256);
+                } else {
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &qs, (NKV, 1, 1), 256);
+                }
 
                 let sa = SparseWhtAttnArgs {
                     b: 1, pool_cap: self.lru.hot_cap as u32, slot_idx: slot_idx as u32, layer_slot: slot as u32,
@@ -5963,9 +6015,14 @@ impl<'a> Kv256kPool<'a> {
                     local_pt_off: ml.local_pt, far_pt_off: ml.far_pt, sum_pt_off: ml.sum_pt, sum_base_off: ml.sum_base,
                     topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off,
-                    sum_format: use_wht2 as u32, pad1: 0,
+                    sum_format: use_wht2 as u32, nsplit: if nsp > 1 { nsp as u32 } else { 0 }, part_off: da.part, pad2: 0,
                 };
-                enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, 1), 128);
+                if nsp > 1 {
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, nsp), 128);
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_combine_wht_b", &sa, (NKV, 1, 1), 128);
+                } else {
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, 1), 128);
+                }
             }
 
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
@@ -6711,6 +6768,7 @@ pub fn run_bench_256k(
             qp_off, sink_off, seq_nfar_off: 0, sum_pt_off: 0, sum_pt_stride: 0, sum_base_off: 16,
             scores_off: al.scores_off, topk_off: al.topk_off, topk_cnt_off: al.topk_cnt_off,
             ret_mask_off: al.ret_mask_off, head_mask_off: al.head_mask_off, pin_mask_off: u32::MAX,
+            stage: 0, nsplit: 0,
         };
         let bench_scorer = |label: &str, kname: &str, buf: &Buf, mib: f64| {
             let mut times = Vec::new();

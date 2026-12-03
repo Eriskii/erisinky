@@ -142,6 +142,10 @@ impl Gpu {
     pub fn has_kernel(&self, name: &str) -> bool { self.lib.newFunctionWithName(&NSString::from_str(name)).is_some() }
     /// wait for all committed work (Metal: callers wait on their command buffers)
     pub fn sync(&self) {}
+    /// (see the CUDA / ROCm driver: there a threadgroup runs on one of many processors)
+    pub fn spreads_threadgroups(&self) -> bool { false }
+    /// kernels compiled at their first launch (the CUDA driver does that); none on Metal
+    pub fn kernels_compiled(&self) -> u32 { 0 }
     /// per-kernel timing of the CUDA / ROCm driver; nothing to do on Metal (use Instruments)
     pub fn prof_mark(&self, _label: &str) {}
 }
@@ -173,6 +177,8 @@ impl Enc {
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         unsafe { self.e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(b, off, MTLSize { width: tg, height: 1, depth: 1 }); }
     }
+    /// (the CUDA / ROCm driver packs the threadgroups of some kernels into larger blocks; nothing to do on Metal)
+    #[inline] pub fn unpacked(&self) {}
     #[inline] pub fn barrier(&self) { self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
     pub fn end(self) { self.e.endEncoding(); }
 }

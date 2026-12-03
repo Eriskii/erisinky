@@ -161,7 +161,7 @@ pub const KERNELS: &[&str] = &[
     "k_wo_mv_hcs", "k_moe_down_hcs",
     "k_attn_paged_b_hcs", "k_postconv_hcs_chunk", "k_state_upd_hcs",
     "k_kvprep_wht_write", "k_fp16_to_wht_compress", "k_page_summarize_kv",
-    "k_score_pages_quest", "k_attn_sparse_wht_b", "k_attn_wht_chunk",
+    "k_score_pages_quest", "k_attn_sparse_wht_b", "k_attn_combine_wht_b", "k_attn_combine_swa_tiered_b", "k_attn_wht_chunk",
     "k_compute_k_dc_mean", "k_page_summarize_wht2", "k_score_pages_wht2", "k_score_chunk_pages_wht2",
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
@@ -3046,6 +3046,7 @@ impl Engine {
             a.seg[i].tg_start = tg;
             tg += s.nrows.div_ceil(8);
         }
+        if a.post != 0 { e.unpacked(); }       // the top-k epilogue uses threadgroup memory and barriers
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
     fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_t(e, cls, jobs, 1); }

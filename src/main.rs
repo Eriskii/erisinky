@@ -40,6 +40,7 @@ commands:
   gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
   bench-mm          time the fp16 GEMM loop of prefill on its own (no model file needed)
   bench-launch      time kernel launches of several sizes on their own (no model file needed)
+  bench-dot         time the Q2_K expert product of decode in several forms on synthetic weights (no model file needed)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -786,11 +787,16 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    let compiled0 = eng.gpu.kernels_compiled();
     eng.gpu.prof_mark("");
     let first = sess.prefill(&toks);
     eng.gpu.prof_mark("prefill");
     sess.generate(first, n, &mut sampler, |_| true);
     eng.gpu.prof_mark("decode");
+    if eng.gpu.kernels_compiled() > compiled0 {
+        eprintln!("[inkling] note: {} kernels were compiled during the timed part (first use on this device): run again for times without the compiler",
+                  eng.gpu.kernels_compiled() - compiled0);
+    }
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
@@ -1219,7 +1225,7 @@ fn main() {
         return;
     }
     // (commands that need no model file must not start the 16 GiB download)
-    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "bench-mm" | "bench-launch" | "dump-kernels") {
+    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "bench-mm" | "bench-launch" | "bench-dot" | "dump-kernels") {
         o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
     }
@@ -1230,6 +1236,7 @@ fn main() {
         "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
         "bench-mm" => { if !inkling::selftest::bench_mm() { std::process::exit(1); } }
         "bench-launch" => { inkling::selftest::bench_launch(); }
+        "bench-dot" => { if !inkling::selftest::bench_dot() { std::process::exit(1); } }
         #[cfg(not(target_os = "macos"))]
         "dump-kernels" => {
             // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR

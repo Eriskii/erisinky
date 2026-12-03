@@ -25,7 +25,7 @@
 // goy / goz are the offsets of this launch, gy / gz the size of the whole dispatch); the number of the launch in the
 // host log; and the context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2] = number + 1 of the
 // last launch that started with the flag clear, ctx[4..] = the records.
-struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; };
+struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; unsigned int pk_t, pk_gx; };
 
 #if defined(INK_EMU)
   #include <cmath>
@@ -66,6 +66,14 @@ struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long
   #ifndef INK_NS
   #define INK_NS ink_emu_lib
   #endif
+#elif defined(INK_ONE)
+  // One kernel per translation unit (gpu/cudalike.rs, the default on CUDA): every kernel of the library is a template
+  // that nothing instantiates, and the unit ends with INK_ENTRY of the one kernel it is for. The compiler then parses
+  // the library (a fraction of a second) and generates code for one kernel, instead of for all of them.
+  #define INK_KERNEL(name) template <int INK_U> __device__ __forceinline__ void ink_k_ ## name
+  #define INK_ENTRY(name) extern "C" __global__ void name(const ink_bind_t * __b) { ink_k_ ## name<0>(__b); }
+  #define INK_REGISTER(name)
+  #define INK_NS ink
 #else
   #define INK_KERNEL(name) extern "C" __global__ void name
   #define INK_REGISTER(name)
@@ -81,12 +89,32 @@ namespace INK_NS {
 
 // A kernel that starts while the fault word is set returns at once (see gpu/cudalike.rs: the
 // host repairs the fault and replays the launches from the first one that saw it).
+// A device block can hold several threadgroups of a kernel: starting a block costs time on NVIDIA and AMD GPUs, and a
+// kernel made of many small threadgroups pays that often (docs/cuda_tuning.md). The driver packs the threadgroups of
+// kernels that have no threadgroup memory and no barriers (gpu/mod.rs, PACKED). Such a kernel is compiled a second
+// time with INK_PK_T = the threads of one of its threadgroups (a power of two): a block then has a multiple of
+// INK_PK_T threads, and the bind block has the number of threadgroups in x (pk_gx; the last block may have fewer).
+// Everything is a constant shift or mask; a unit without INK_PK_T has the plain coordinates.
+#ifdef INK_PK_T
+  #define INK_TID() (threadIdx.x & (INK_PK_T - 1u))
+  #define INK_TGX(b) (blockIdx.x * (blockDim.x / INK_PK_T) + threadIdx.x / INK_PK_T)
+  #define INK_GX(b) ((b)->pk_gx)
+  #define INK_TGN() ((unsigned int) INK_PK_T)
+  #define INK_PK_ENTER(b) if (INK_TGX(b) >= (b)->pk_gx) return;
+#else
+  #define INK_TID() (threadIdx.x)
+  #define INK_TGX(b) (blockIdx.x)
+  #define INK_GX(b) (gridDim.x)
+  #define INK_TGN() (blockDim.x)
+  #define INK_PK_ENTER(b)
+#endif
 #if defined(INK_EMU)
 // (the emulator samples the flag once per block, as the threads of a block start together on a GPU)
 #define INK_ENTER(b) do { if (ink_emu_cur->skip) return; if (threadIdx.x == 0 && (b)->ctx) (b)->ctx[2] = (unsigned int) (b)->seq + 1u; } while (0)
 #else
 #define INK_ENTER(b) do { if ((b)->ctx) { if (*(const volatile unsigned int *) (b)->ctx) return; \
-                                         if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } } while (0)
+                                         if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } \
+                         INK_PK_ENTER(b) } while (0)
 #endif
 
 typedef unsigned char uchar;
@@ -606,6 +634,9 @@ template <class V, int M, int N, int P> struct ink_coop {
             r.v[0] = 8 * (per * (w & 3) + (i >> 2)) + 2 * t + (i & 1);
             return r;
         }
+        // tensor cores, the small-batch products of the verify step and of the drafter (see ink_mm_tc_r16xt8): a thread
+        // (g, t) holds the rows g and g + 8 for the tokens 2t and 2t + 1
+        if (P == 32 && M == 8 && N == 16) { r.v[0] = (int) (p >> 2) + 8 * (i >> 1); r.v[1] = 2 * (int) (p & 3u) + (i & 1); return r; }
         // tensor cores: the layout of the m16n8k16 accumulators (see ink_mm_tc_16x64x32)
         if (N == 64 && CAP == 32) { r.v[1] = (int) (p >> 2) + 8 * (i >> 4); r.v[0] = 8 * ((i & 15) >> 1) + 2 * (int) (p & 3u) + (i & 1); }
 #else
@@ -746,6 +777,31 @@ INK_FN void ink_mm_tc_pv(const ushort * pr, const ushort * v, long long vs1, flo
     INK_PV_STEP(0) INK_PV_STEP(16) INK_PV_STEP(32) INK_PV_STEP(48)
 }
 
+// ---- the small-batch products of the speculative verify step and of the drafter (verify.metal k_gemm_tc16_* and
+// k_moe_tc16_*, dspark.metal k_ds_base_logits_q6k_tc): up to 8 tokens x 16 rows per simdgroup, k-steps of 32, 64 or 128.
+// Here A is the weight tile (16 rows x 16 k) and B the token block (16 k x 8 tokens), so the result block is
+// 16 rows x 8 tokens: a thread (g, t) holds the rows g and g + 8 for the tokens 2t and 2t + 1 (element i: row
+// g + 8 * (i / 2), token 2t + i % 2), and its B registers belong to token g.
+// x: the token rows (halves, row stride xs1); a register is put together from two 16-bit loads, so 2-byte alignment is
+// enough. nt tokens exist. w: the tile, 16 rows x K halves in threadgroup memory (16-byte aligned). The k-step is
+// complete: the kernels step through K in multiples of the tile width.
+#define INK_V8_STEP(kb) { \
+    const uint a0 = ink_ld2h(w0 + (kb)), a1 = ink_ld2h(w1 + (kb)), a2 = ink_ld2h(w0 + (kb) + 8), a3 = ink_ld2h(w1 + (kb) + 8); \
+    const uint b0 = h ? ((uint) xg[(kb)] | ((uint) xg[(kb) + 1] << 16)) : 0u; \
+    const uint b1 = h ? ((uint) xg[(kb) + 8] | ((uint) xg[(kb) + 9] << 16)) : 0u; \
+    INK_MMA_OP(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1) }
+template <int K, int CAP>
+INK_FN void ink_mm_tc_r16xt8(const ushort * x, long long xs1, int nt, const ushort * w, float (& acc)[CAP], uint p) {
+    const int g = (int) (p >> 2), t2 = 2 * (int) (p & 3u);
+    const bool h = g < nt;                         // a token that does not exist is zeros and is not read
+    const ushort * xg = x + (long long) g * xs1 + t2;
+    const ushort * w0 = w + g * K + t2;
+    const ushort * w1 = w0 + 8 * K;
+    INK_V8_STEP(0) INK_V8_STEP(16)
+    if constexpr (K >= 64) { INK_V8_STEP(32) INK_V8_STEP(48) }
+    if constexpr (K >= 128) { INK_V8_STEP(64) INK_V8_STEP(80) INK_V8_STEP(96) INK_V8_STEP(112) }
+}
+
 // two consecutive halves of a token row; a k-step that is shorter than 32 gets zeros past its end
 #define INK_LDX(ptr, k) ((k) + 1 < lk ? ink_ld2h((ptr) + (k)) : ((k) < lk ? (uint) (ptr)[k] : 0u))
 #define INK_MMA_K(kb) { \
@@ -828,6 +884,12 @@ template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> st
         if constexpr (M == 16 && N == 64 && K == 32 && !TL && TR && MODE == 1 && (int) EX::threads == 32
                       && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
             ink_mm_tc_16x64x32((const ushort *) (const void *) l.p, l.s1, l.n1, l.n0, (const ushort *) (const void *) r.p, c.v, c.me());
+            return;
+        }
+        // verify step and drafter: up to 8 tokens x 16 rows, fp16 operands (a tile of 16 rows x K with row stride K)
+        if constexpr (M == 8 && N == 16 && (K == 32 || K == 64 || K == 128) && !TL && TR && MODE == 1 && (int) EX::threads == 32
+                      && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+            ink_mm_tc_r16xt8<K>((const ushort *) (const void *) l.p, l.s1, l.n1, (const ushort *) (const void *) r.p, c.v, c.me());
             return;
         }
 #elif INK_MM_VARIANT
