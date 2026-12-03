@@ -212,7 +212,13 @@ void k_moe_route6(uniform PC_k_moe_route6 pc, uint3 _sv_gid : SV_GroupID, uint _
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_moe_dir_gu_dyn { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; MoeGemmHArgs* a; };
-void k_moe_dir_gu_dyn<let MAX_NT : int>(PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_moe_dir_gu_dyn<MAX_NT>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_NT (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_moe_dir_gu_dyn4(uniform PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     MoeGemmHArgs* a = pc.a;
@@ -278,19 +284,88 @@ void k_moe_dir_gu_dyn<let MAX_NT : int>(PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid, u
         MOE_GU_STORE_COND(5u, g5, u5); MOE_GU_STORE_COND(6u, g6, u6); MOE_GU_STORE_COND(7u, g7, u7);
     }
 }
+#undef MAX_NT
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_NT (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_moe_dir_gu_dyn8(uniform PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeGemmHArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    if (tgq.x >= ((uint*) (A + a.ntiles_off))[0]) return;
+    uint* tl = (uint*) (A + a.tiles_off) + tgq.x * 4u;
+    const uint e = tl[0], as0 = tl[1], cnt = min(tl[2], (uint) MAX_NT);
+    const uint row = tgq.y * 4u + sg;
+    if (row >= FF || cnt == 0u) return;
+
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    block_q4_K* wg = (block_q4_K*) (W + ebase + (uint64_t) row * a.row_bytes);
+    block_q4_K* wu = (block_q4_K*) (W + ebase + (uint64_t) (FF + row) * a.row_bytes);
+    half* X = (half*) (A + a.xh_off);
+    half * act = (half *) (A + a.out_off);
+
+    const int j = lane / 8, l0 = 4 * (lane % 8);
+    const int nb = (int) (a.K / 256u);
+
+    if (cnt == 1u) {
+        float g0 = 0.0f, u0 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) { MOE_GU_LOAD_BLK(ib); MOE_GU_ACC(0u, g0, u0); }
+        MOE_GU_STORE(0u, g0, u0);
+    } else if (cnt == 2u) {
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1);
+    } else if (cnt == 3u) {
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2);
+    } else if (cnt == 4u || MAX_NT <= 4) {
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2); MOE_GU_ACC(3u, g3, u3);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2); MOE_GU_STORE(3u, g3, u3);
+    } else {
+        // MAX_NT == 8, cnt in 5..=8: zero local arrays, zero branches in hot loop, unconditional simd_sum!
+        const uint t5 = min(5u, cnt - 1u);
+        const uint t6 = min(6u, cnt - 1u);
+        const uint t7 = min(7u, cnt - 1u);
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+        for (int ib = 0; ib < nb; ib++) {
+            MOE_GU_LOAD_BLK(ib);
+            MOE_GU_ACC(0u, g0, u0); MOE_GU_ACC(1u, g1, u1); MOE_GU_ACC(2u, g2, u2); MOE_GU_ACC(3u, g3, u3);
+            MOE_GU_ACC(4u, g4, u4); MOE_GU_ACC(t5, g5, u5); MOE_GU_ACC(t6, g6, u6); MOE_GU_ACC(t7, g7, u7);
+        }
+        MOE_GU_STORE(0u, g0, u0); MOE_GU_STORE(1u, g1, u1); MOE_GU_STORE(2u, g2, u2); MOE_GU_STORE(3u, g3, u3);
+        MOE_GU_STORE(4u, g4, u4);
+        MOE_GU_STORE_COND(5u, g5, u5); MOE_GU_STORE_COND(6u, g6, u6); MOE_GU_STORE_COND(7u, g7, u7);
+    }
+}
+#undef MAX_NT
 #endif
 
 #undef MOE_GU_LOAD_BLK
 #undef MOE_GU_ACC
 #undef MOE_GU_STORE
 #undef MOE_GU_STORE_COND
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_moe_dir_gu_dyn4(uniform PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_moe_dir_gu_dyn<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_moe_dir_gu_dyn4: emitted with template kernel k_moe_dir_gu_dyn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_moe_dir_gu_dyn8(uniform PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_moe_dir_gu_dyn<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_moe_dir_gu_dyn8: emitted with template kernel k_moe_dir_gu_dyn
 
 
 // ---- Zero-spill dynamic direct quantized MoE down (Q8_0 & Q5_0) -> half yd (cnt in 1..=MAX_NT).
@@ -362,7 +437,13 @@ void k_moe_dir_gu_dyn<let MAX_NT : int>(PC_k_moe_dir_gu_dyn pc, uint3 _sv_gid, u
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_moe_dir_dn_dyn { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; MoeGemmHArgs* a; };
-void k_moe_dir_dn_dyn<let MAX_NT : int>(PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_moe_dir_dn_dyn<MAX_NT>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_NT (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_moe_dir_dn_dyn4(uniform PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     MoeGemmHArgs* a = pc.a;
@@ -423,19 +504,83 @@ void k_moe_dir_dn_dyn<let MAX_NT : int>(PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid, u
         MOE_DN_STORE_COND(5u, s5); MOE_DN_STORE_COND(6u, s6); MOE_DN_STORE_COND(7u, s7);
     }
 }
+#undef MAX_NT
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_NT (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_moe_dir_dn_dyn8(uniform PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeGemmHArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    if (tgq.x >= ((uint*) (A + a.ntiles_off))[0]) return;
+    uint* tl = (uint*) (A + a.tiles_off) + tgq.x * 4u;
+    const uint e = tl[0], as0 = tl[1], cnt = min(tl[2], (uint) MAX_NT);
+    const uint row = tgq.y * 4u + sg;
+    if (row >= a.nrows || cnt == 0u) return;
+
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    uint8_t* rowp = W + ebase + (uint64_t) row * a.row_bytes;
+    half* X = (half*) (A + a.xh_off);
+    half * yd = (half *) (A + a.out_off);
+    const int nb = (int) (a.K / 32u);
+
+    if (cnt == 1u) {
+        float s0 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) { MOE_DN_LOAD_BLK(ib); MOE_DN_ACC(0u, s0); }
+        MOE_DN_STORE(0u, s0);
+    } else if (cnt == 2u) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1);
+    } else if (cnt == 3u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2);
+    } else if (cnt == 4u || MAX_NT <= 4) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2); MOE_DN_ACC(3u, s3);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2); MOE_DN_STORE(3u, s3);
+    } else {
+        // MAX_NT == 8, cnt in 5..=8: zero local arrays, zero branches in hot loop, unconditional simd_sum!
+        const uint t5 = min(5u, cnt - 1u);
+        const uint t6 = min(6u, cnt - 1u);
+        const uint t7 = min(7u, cnt - 1u);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (int ib = lane; ib < nb; ib += 32) {
+            MOE_DN_LOAD_BLK(ib);
+            MOE_DN_ACC(0u, s0); MOE_DN_ACC(1u, s1); MOE_DN_ACC(2u, s2); MOE_DN_ACC(3u, s3);
+            MOE_DN_ACC(4u, s4); MOE_DN_ACC(t5, s5); MOE_DN_ACC(t6, s6); MOE_DN_ACC(t7, s7);
+        }
+        MOE_DN_STORE(0u, s0); MOE_DN_STORE(1u, s1); MOE_DN_STORE(2u, s2); MOE_DN_STORE(3u, s3);
+        MOE_DN_STORE(4u, s4);
+        MOE_DN_STORE_COND(5u, s5); MOE_DN_STORE_COND(6u, s6); MOE_DN_STORE_COND(7u, s7);
+    }
+}
+#undef MAX_NT
 #endif
 
 #undef MOE_DN_LOAD_BLK
 #undef MOE_DN_ACC
 #undef MOE_DN_STORE
 #undef MOE_DN_STORE_COND
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_moe_dir_dn_dyn4(uniform PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_moe_dir_dn_dyn<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_moe_dir_dn_dyn4: emitted with template kernel k_moe_dir_dn_dyn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_moe_dir_dn_dyn8(uniform PC_k_moe_dir_dn_dyn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_moe_dir_dn_dyn<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_moe_dir_dn_dyn8: emitted with template kernel k_moe_dir_dn_dyn
 
 
 // ---- 2-simdgroup (64-thread) grouped MoE tensor GEMM for 17..32 tokens (cuts idle SGs in half vs k_moe_sg4!).
@@ -503,12 +648,101 @@ void k_moe_comb_post_hcs(uniform PC_k_moe_comb_post_hcs pc, uint3 _sv_gid : SV_G
 
 
 // Streaming B=1 Q4_K row dot product against fp16 activations in L1 (exact match to dot_q4k).
-// dot_q4k_half: hand port (shaders/*.slang)
-
+void dot_q4k_half<let NR : int>(uint8_t* w[NR], int nb, half* x, uint lane, inout float sumf[NR]) {
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    float yl[16], yh[16];
+    for (int ib = ix; ib < nb; ib += 4) {
+        half* y4 = x + ib * 256 + 64 * iq + 8 * ir;
+        float4 sumy = float4(0.0f);
+        for (int i = 0; i < 8; ++i) {
+            yl[i + 0] = float(y4[i +   0]); sumy[0] += yl[i + 0];
+            yl[i + 8] = float(y4[i +  32]); sumy[1] += yl[i + 8];
+            yh[i + 0] = float(y4[i + 128]); sumy[2] += yh[i + 0];
+            yh[i + 8] = float(y4[i + 160]); sumy[3] += yh[i + 8];
+        }
+        for (int row = 0; row < NR; ++row) {
+            block_q4_K* b = (block_q4_K*) w[row] + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4];
+            
+            sc16[0] = sc[0] & 0x3f3f;
+            sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            float4 acc1 = float4(0.0f), acc2 = float4(0.0f);
+            for (int i = 0; i < 4; ++i) {
+                acc1[0] += yl[2 * i + 0] * (q1[i] & 0x000F);
+                acc1[1] += yl[2 * i + 1] * (q1[i] & 0x0F00);
+                acc1[2] += yl[2 * i + 8] * (q1[i] & 0x00F0);
+                acc1[3] += yl[2 * i + 9] * (q1[i] & 0xF000);
+                acc2[0] += yh[2 * i + 0] * (q2[i] & 0x000F);
+                acc2[1] += yh[2 * i + 1] * (q2[i] & 0x0F00);
+                acc2[2] += yh[2 * i + 8] * (q2[i] & 0x00F0);
+                acc2[3] += yh[2 * i + 9] * (q2[i] & 0xF000);
+            }
+            sumf[row] += float(b->d) * ((acc1[0] + 1.f / 256.f * acc1[1]) * SC8(0) +
+                                        (acc1[2] + 1.f / 256.f * acc1[3]) * SC8(1) * 1.f / 16.f +
+                                        (acc2[0] + 1.f / 256.f * acc2[1]) * SC8(4) +
+                                        (acc2[2] + 1.f / 256.f * acc2[3]) * SC8(5) * 1.f / 16.f) -
+                         float(b->dmin) * (sumy[0] * SC8(2) + sumy[1] * SC8(3) + sumy[2] * SC8(6) + sumy[3] * SC8(7));
+        }
+    }
+}
 
 // Streaming B=1 Q4_K wo matvec reading half agh directly + fused FP16 CS branch-2 ring post-conv + optional residual.
 // Grid: (ceil(nrows / 8), 1, 1), TG = 128 (4 simdgroups x 2 rows/sg = 8 rows/TG).
-// k_wo_mv_hcs: hand port (shaders/*.slang)
+#ifndef INK_DECLS_ONLY
+struct PC_k_wo_mv_hcs { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; half* CS; WoPostArgs* a; uint64_t _p6; uint* META; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_wo_mv_hcs(uniform PC_k_wo_mv_hcs pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    half* CS = pc.CS;
+    WoPostArgs* a = pc.a;
+    uint* META = pc.META;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * MV_NSG + sg) * MV_NR;
+    if (row0 >= a.nrows) return;
+    const uint64_t wbase = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[MV_NR];
+    for (int rr = 0; rr < MV_NR; rr++) wp[rr] = W + wbase + (uint64_t) min(row0 + (uint) rr, a.nrows - 1u) * a.row_bytes;
+    float sumf[MV_NR] = {0.0f, 0.0f};
+    dot_q4k_half<MV_NR>(wp, (int) (a.K / 256u), (half*) (A + a.xh_off), lane, sumf);
+    const float y0 = simd_sum(sumf[0]);
+    const float y1 = simd_sum(sumf[1]);
+    if (lane == 0) {
+        const uint tap0 = META[a.seq_pos_off] % 3u;
+        const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
+        const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+        half * hb = CS + cs_branch_base(a.layer_slot, 2u, a.max_batch) + (uint64_t) META[a.seq_cs_off] * (3ul * E);
+        float* cw = (float*) (PB + a.convw_t_off);
+        const float ys[2] = { y0, y1 };
+        const half2 h0_2 = (*((half2*) (hb + (uint64_t) tap0 * E + row0)));
+        const half2 h1_2 = (*((half2*) (hb + (uint64_t) tap1 * E + row0)));
+        const half2 h2_2 = (*((half2*) (hb + (uint64_t) tap2 * E + row0)));
+        (*((half2*) (hb + (uint64_t) tap0 * E + row0))) = half2(half(y0), half(y1));
+        const float h0[2] = { float(h0_2.x), float(h0_2.y) };
+        const float h1[2] = { float(h1_2.x), float(h1_2.y) };
+        const float h2[2] = { float(h2_2.x), float(h2_2.y) };
+        for (int rr = 0; rr < 2; rr++) {
+            const uint r = row0 + (uint) rr;
+            if (r < a.nrows) {
+                const float conv = cw[0 * E + r] * h0[rr] + cw[1 * E + r] * h1[rr] + cw[2 * E + r] * h2[rr] + cw[3 * E + r] * ys[rr];
+                float o = (ys[rr] + conv) * 0.4472135954999579f;
+                if (a.has_res) o += A[a.res_off + r];
+                A[a.out_off + r] = o;
+            }
+        }
+    }
+}
+#endif
 
 
 // Streaming B=1 MoE down projection (all TOPK experts + weighted sum) + fused FP16 CS branch-3 ring post-conv + residual.

@@ -89,6 +89,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=shaders/gen");
     println!("cargo:rerun-if-env-changed=SLANGC");
+    println!("cargo:rerun-if-env-changed=INK_SLANG_FP");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let slangc = env::var("SLANGC").unwrap_or_else(|_| "slangc".into());
@@ -113,7 +114,7 @@ fn main() {
             let slangc = &slangc;
             s.spawn(move || {
                 let mut cmd = Command::new(slangc);
-                cmd.arg(f).args(["-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name", "-O2"])
+                cmd.arg(f).args(["-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name", "-O2"]).args(env::var("INK_SLANG_FP").ok().map(|m| vec!["-fp-mode".to_string(), m]).unwrap_or_default())
                     // "profile implicitly upgraded" (capabilities are enabled at device creation), "implicit conversion
                     // not recommended" (the translated MSL relies on C conversions)
                     .args(["-warnings-disable", "41012,30081"])

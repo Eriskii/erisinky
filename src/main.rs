@@ -1329,6 +1329,7 @@ fn main() {
         }
         "fast-read-probe" => run_fast_read_probe(&o),
         "check-verify" => run_check_verify(&o),
+        "dbg-verify" => dbg_verify(&o),
         "bench-verify" => run_bench_verify(&o),
         "check-spec" => {
             o.dspark_on = true;
@@ -2358,6 +2359,112 @@ fn run_fast_read_probe(o: &Opts) {
 /// Phase 1 Spec-Decode Parity Gate: verifies 100% Top-1 & logit parity across mixed partial accepts
 /// (`n_acc = 3/8, 1/6, 5/5, 7/7`) past `EXT = 1024` (live SWA ring wrap + far Full KV + page boundaries!)
 /// on BOTH Dense (`verify_tokens_dense`) AND Sparse 256K (`Kv256kPool::verify_tokens`).
+/// (dev) verify-batch vs sequential decode, slot by slot, over prompt lengths `INK_DBG_LENS` (default a sweep)
+fn dbg_verify(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(4096));
+    let tk = Tokenizer::load(&eng.g);
+    let mut prompt = String::new();
+    for i in 0..60 { prompt.push_str(&format!("Record {i:02}: The quick brown fox jumps over lazy river stone #{i} near ridge {}.\n", (i * 13 + 7) % 97)); }
+    let all = tk.encode(&prompt, true);
+    let lens: Vec<usize> = std::env::var("INK_DBG_LENS").ok().map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or(vec![60, 500, 1000, 1020, 1023, 1024, 1025, 1030, 1100, 1300]);
+    let nt: usize = std::env::var("INK_DBG_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    if let Ok(tv) = std::env::var("INK_DBG_PROF") {
+        // time a T-token dense verify pass with each kernel class skipped (like `prof` for decode)
+        let tv: usize = tv.parse().unwrap_or(6);
+        let plen = lens[0];
+        eng.reset(); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+        let mut s = Session::new(&eng, &tk);
+        let first = s.prefill(&all[..plen]);
+        let toks: Vec<u32> = (0..tv as u32).map(|i| if i == 0 { first } else { 1000 + i }).collect();
+        let time = |skip: u32| -> f64 {
+            eng.skip.set(skip);
+            let mut v: Vec<f64> = (0..7).map(|_| eng.verify_tokens_dense(plen, &toks, false).1).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[3]
+        };
+        let base = time(0);
+        println!("dense verify T={tv} at pos {plen}: {base:.2} ms GPU");
+        for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+            let d = base - time(1 << c);
+            if d.abs() > 0.3 { println!("  {name:>11}: {d:7.2} ms"); }
+        }
+        eng.skip.set(0);
+        return;
+    }
+    if let Ok(m) = std::env::var("INK_DBG_ARENA") {
+        // run only layer slots in the mask through the prefill (t = 1) and the verify path; compare the intermediates
+        let only: u64 = m.parse().unwrap_or(1);
+        let plen = lens[0];
+        let ptoks = &all[..plen];
+        let snap = |verify: bool| {
+            eng.reset(); eng.skip_visit_mask.set(0); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+            let mut s = Session::new(&eng, &tk);
+            let first = s.prefill(ptoks);
+            eng.skip_visit_mask.set(!only);
+            if verify { let _ = eng.verify_tokens_dense(plen, &[first], false); }
+            else { eng.set_tokens(plen, &[first]); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, plen, 1, false, false); cb.commit(); cb.waitUntilCompleted(); }
+            eng.skip_visit_mask.set(0);
+            eng.dbg_arena()
+        };
+        let (pa, va) = (snap(false), snap(true));
+        for ((n, x), (_, y)) in pa.iter().zip(&va) {
+            let md = x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let mx = x.iter().fold(0f32, |m, a| m.max(a.abs()));
+            println!("  {n:>5}: max diff {md:10.5} (max |prefill| {mx:9.3})");
+        }
+        return;
+    }
+    for &plen in &lens {
+        if plen >= all.len() { break; }
+        let ptoks = &all[..plen];
+        eng.reset(); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+        let mut s = Session::new(&eng, &tk);
+        let first = s.prefill(ptoks);
+        let mut toks = vec![first];
+        let mut refs = Vec::new();
+        for j in 0..nt {
+            let pos = plen + j;
+            eng.set_tokens(pos, &[toks[j]]);
+            let cb = eng.gpu.cmd(); eng.encode_step(&cb, pos, true, true); cb.commit(); cb.waitUntilCompleted();
+            let lg = eng.logits();
+            let (bi, bv) = lg.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+            refs.push((bi as u32, bv));
+            toks.push(bi as u32);
+        }
+        eng.reset();
+        let mut s2 = Session::new(&eng, &tk);
+        let _ = s2.prefill(ptoks);
+        let (v, _) = eng.verify_tokens_dense(plen, &toks[..nt], true);
+        // hidden-state taps (visits 5, 23, 41, 48) of slot 0: verify vs a decode step
+        let vt: Vec<u16> = unsafe { std::slice::from_raw_parts(eng.verify_taps_buf().contents().as_ptr() as *const u16, 4 * 8 * engine::E) }.to_vec();
+        {
+            eng.reset();
+            let mut s3 = Session::new(&eng, &tk);
+            let _ = s3.prefill(ptoks);
+            let tb = eng.gpu.buffer(4 * 8 * engine::E * 2);
+            eng.set_tokens(plen, &[toks[0]]);
+            let cb = eng.gpu.cmd(); eng.encode_step_with_taps(&cb, plen, true, false, Some((&tb, 0, 8))); cb.commit(); cb.waitUntilCompleted();
+            let st: &[u16] = unsafe { std::slice::from_raw_parts(tb.contents().as_ptr() as *const u16, 4 * 8 * engine::E) };
+            let h = |b: u16| -> f32 { let s = if b & 0x8000 != 0 { -1.0 } else { 1.0 }; let e = ((b >> 10) & 31) as i32; let m = (b & 1023) as f32;
+                                      if e == 0 { s * m * 2f32.powi(-24) } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) } };
+            let mut d = String::new();
+            for k in 0..4 {
+                let (mut md, mut mx) = (0f32, 0f32);
+                for i in 0..engine::E { let (a, b) = (h(vt[k * 8 * engine::E + i]), h(st[k * 8 * engine::E + i])); md = md.max((a - b).abs()); mx = mx.max(b.abs()); }
+                d += &format!(" tap{k}: {md:.4}/{mx:.1}");
+            }
+            println!("plen {plen:5} taps verify-vs-step (max diff / max |x|):{d}");
+        }
+        let mut line = format!("plen {plen:5}:");
+        for j in 0..nt {
+            let ok = v[j].ids[0] == refs[j].0;
+            line += &format!("  [{j}] {} {:.2}/{:.2}", if ok { "ok" } else { "XX" }, v[j].vals[0], refs[j].1);
+        }
+        println!("{line}");
+    }
+}
+
 fn run_check_verify(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx.max(4096));
     let tk = Tokenizer::load(&eng.g);

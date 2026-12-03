@@ -215,3 +215,31 @@ fn read_bandwidth() {
         probe(&b, flen, &path);
     }
 }
+
+#[test]
+fn coop_layout_and_simd16() {
+    let g = gpu();
+    let out = g.buffer(4 * (256 + 64));
+    run(&g, |e| { e.pso(&g.pso("k_st_coop_layout")); e.buf(&out, 0, 0); e.dispatch((1, 1, 1), 64); });
+    let o: &[f32] = as_slice(&out, 256 + 64);
+    let n = o[15] as usize;
+    let mut seen = vec![false; 128];
+    for lane in 0..16 {
+        let els: Vec<(u32, u32)> = (0..n).map(|i| { let v = o[lane * 16 + i] as u32; (v >> 8, v & 255) }).collect();
+        if lane < 2 { println!("lane {lane}: {els:?}"); }
+        for (r, c) in els { seen[(r * 16 + c) as usize] = true; }
+    }
+    assert!(seen.iter().all(|&s| s), "every element of the 8x16 accumulator is held by some lane");
+    assert!(o[256..].iter().all(|&v| v == 0.0), "SIMD16: lane == local index % 16");
+}
+
+#[test]
+fn oversized_grid_is_split() {
+    // 70000 threadgroups in y (beyond the usual 65535 limit): k_st_fill writes y[gid.x] with gid.x = tgid.x * TG + lane,
+    // so use a (1, 70000) grid through a kernel that indexes by the threadgroup y position
+    let g = gpu();
+    let n = 70000usize;
+    let y = g.buffer(4 * n);
+    run(&g, |e| { e.pso(&g.pso("k_st_grid_y")); e.buf(&y, 0, 0); e.dispatch((1, n, 1), 32); });
+    assert!(as_slice::<u32>(&y, n).iter().enumerate().all(|(i, &v)| v == i as u32 + 1));
+}

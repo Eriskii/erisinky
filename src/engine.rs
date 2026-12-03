@@ -79,7 +79,8 @@ pub(crate) const C_EMBED: u32 = 0; pub(crate) const C_MIXA: u32 = 1; pub(crate) 
 pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate) const C_GU: u32 = 8; pub(crate) const C_DOWN: u32 = 9; pub(crate) const C_CTRLD: u32 = 10; pub(crate) const C_CTRLA: u32 = 11;
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
-/// The tensor-op (`k_*_t`) and fp16-activation (`hgemm`) kernels exist on this backend.
+/// The f32-activation tensor-op kernels (`k_gemm_t`, `k_moe_gemm_t`, `k_attn_bt`) exist on this backend. The fp16-activation
+/// (`hgemm`) path exists everywhere (Vulkan: shaders/xe_*.slang, gated by `layout_ok`).
 const TENSOR_OPS: bool = cfg!(target_os = "macos");
 
 pub const KERNELS: &[&str] = &[
@@ -821,10 +822,10 @@ impl Engine {
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: TENSOR_OPS && std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: TENSOR_OPS && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
-            skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
+            skip: std::cell::Cell::new(std::env::var("INK_SKIP_CLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)), n_pass_override: std::cell::Cell::new(N_PASS),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
             skip_pass0: std::cell::Cell::new(false),
@@ -2274,6 +2275,20 @@ impl Engine {
     }
     /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
     /// (see the comment above k_gemm_sg in prefill.metal).
+    #[cfg(not(target_os = "macos"))]
+    fn layout_ok(&self) -> bool {
+        // Xe cooperative-matrix accumulators (shaders/_xe.slang): lane l holds column l, element i is row i of 8x16
+        let out_off = self.ba.get().yd;
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
+        e.dispatch((1, 1, 1), 16);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(out_off as usize), 256) };
+        (0..16).all(|l| o[l * 16 + 15] == 8.0 && (0..8).all(|i| o[l * 16 + i] == ((i << 8) | l) as f32))
+    }
+    #[cfg(target_os = "macos")]
     fn layout_ok(&self) -> bool {
         {
             let out_off = self.ba.get().yd;
@@ -2315,6 +2330,23 @@ impl Engine {
             }
         }
         true
+    }
+    /// (dev) batch-arena intermediates of token 0 as f32 (fp16 regions converted), to compare the batch paths
+    pub fn dbg_arena(&self) -> Vec<(&'static str, Vec<f32>)> {
+        let b = self.ba.get();
+        let a = self.act.borrow();
+        let base = a.contents().as_ptr() as *const f32;
+        let f = |off: u32, n: usize| unsafe { std::slice::from_raw_parts(base.add(off as usize), n).to_vec() };
+        let h = |off: u32, n: usize| -> Vec<f32> {
+            unsafe { std::slice::from_raw_parts(base.add(off as usize) as *const u16, n) }.iter().map(|&x| {
+                let s = if x & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let (e, m) = (((x >> 10) & 31) as i32, (x & 1023) as f32);
+                if e == 0 { s * m * 2f32.powi(-24) } else if e == 31 { f32::NAN } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+            }).collect()
+        };
+        vec![("xh0", h(b.xh[0], E)), ("q", h(b.q, NH * HD)), ("gate", h(b.gate, NH * HD)), ("k", f(b.k, NKV * HD)), ("v", f(b.v, NKV * HD)),
+             ("rel", f(b.rel, NH * NREL)), ("sink", f(b.sink, NH)), ("qp", h(b.qp, NH * HD)), ("rp", f(b.rp, NH * NREL)),
+             ("agh", h(b.agh, NH * HD)), ("wo_y", f(b.wo_y, E)), ("fh", h(b.fh, E)), ("rlog", f(b.rlog, NEXP)), ("sel", f(b.sel, 16))]
     }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
@@ -3565,6 +3597,10 @@ impl Engine {
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
+        if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {      // (dev) as in layer_verify_dense
+            if ip % BLOCK == 0 { blocks.push(cur); }
+            return cur;
+        }
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);

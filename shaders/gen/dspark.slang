@@ -798,7 +798,13 @@ struct DsBaseLogitsArgs {
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_ds_base_logits_q6k_t { uint8_t* W; half* X; uint8_t* OUT; uint64_t _p3; uint64_t _p4; DsBaseLogitsArgs* a; };
-void k_ds_base_logits_q6k_t<let MAX_T : int>(PC_k_ds_base_logits_q6k_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_ds_base_logits_q6k_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ds_base_logits_q6k_4(uniform PC_k_ds_base_logits_q6k_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     half* X = pc.X;
     uint8_t* OUT = pc.OUT;
@@ -885,18 +891,108 @@ void k_ds_base_logits_q6k_t<let MAX_T : int>(PC_k_ds_base_logits_q6k_t pc, uint3
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ds_base_logits_q6k(uniform PC_k_ds_base_logits_q6k_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    half* X = pc.X;
+    uint8_t* OUT = pc.OUT;
+    DsBaseLogitsArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row = tg * 4u + sg;
+    if (row >= a.n_vocab) return;
+    const uint T = min(a.T, (uint) MAX_T);
+    if (T == 0u) return;
+    const uint64_t wbase = (uint64_t(a.w_hi) << 32) | uint64_t(a.w_lo);
+    ds_block_q6_K* wb = (ds_block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+    half* Xb = X + a.x_off;
+
+    const uint n = lane >> 4;
+    const uint g = (lane >> 2) & 3u;
+    const uint sub = lane & 3u;
+    const uint l0 = sub * 8u;
+    const uint sh4 = (g >> 1) * 4u;
+    const uint sh2 = g * 2u;
+    const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+    const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+    const uint qh_off = 32u * n + l0;
+    const uint x_in_blk = 128u * n + 32u * g + l0;
+    const int nb = (int) (a.K / 256u);
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q6K_LOAD(ib); DS_Q6K_ACC(0u, s0); }
+            DS_Q6K_STORE(0u, s0);
+        } else if (T == 2u) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q6K_LOAD(ib); DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1);
+        } else if (T == 3u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q6K_LOAD(ib); DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q6K_LOAD(ib); DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); DS_Q6K_ACC(3u, s3); }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2); DS_Q6K_STORE(3u, s3);
+        }
+    } else {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q6K_LOAD(ib); DS_Q6K_ACC(0u, s0); }
+            DS_Q6K_STORE(0u, s0);
+        } else if (T == 5u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                DS_Q6K_LOAD(ib);
+                DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); DS_Q6K_ACC(3u, s3); DS_Q6K_ACC(4u, s4);
+            }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2); DS_Q6K_STORE(3u, s3); DS_Q6K_STORE(4u, s4);
+        } else if (T == 6u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                DS_Q6K_LOAD(ib);
+                DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); DS_Q6K_ACC(3u, s3); DS_Q6K_ACC(4u, s4); DS_Q6K_ACC(5u, s5);
+            }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2); DS_Q6K_STORE(3u, s3); DS_Q6K_STORE(4u, s4); DS_Q6K_STORE(5u, s5);
+        } else if (T == 7u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                DS_Q6K_LOAD(ib);
+                DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); DS_Q6K_ACC(3u, s3);
+                DS_Q6K_ACC(4u, s4); DS_Q6K_ACC(5u, s5); DS_Q6K_ACC(6u, s6);
+            }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2); DS_Q6K_STORE(3u, s3);
+            DS_Q6K_STORE(4u, s4); DS_Q6K_STORE(5u, s5); DS_Q6K_STORE(6u, s6);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                DS_Q6K_LOAD(ib);
+                DS_Q6K_ACC(0u, s0); DS_Q6K_ACC(1u, s1); DS_Q6K_ACC(2u, s2); DS_Q6K_ACC(3u, s3);
+                DS_Q6K_ACC(4u, s4); DS_Q6K_ACC(5u, s5); DS_Q6K_ACC(6u, s6); DS_Q6K_ACC(7u, s7);
+            }
+            DS_Q6K_STORE(0u, s0); DS_Q6K_STORE(1u, s1); DS_Q6K_STORE(2u, s2); DS_Q6K_STORE(3u, s3);
+            DS_Q6K_STORE(4u, s4); DS_Q6K_STORE(5u, s5); DS_Q6K_STORE(6u, s6); DS_Q6K_STORE(7u, s7);
+        }
+    }
+}
+#undef MAX_T
 #endif
 
 #undef DS_Q6K_LOAD
 #undef DS_Q6K_ACC
 #undef DS_Q6K_STORE
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ds_base_logits_q6k_4(uniform PC_k_ds_base_logits_q6k_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ds_base_logits_q6k_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ds_base_logits_q6k_4: emitted with template kernel k_ds_base_logits_q6k_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ds_base_logits_q6k(uniform PC_k_ds_base_logits_q6k_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ds_base_logits_q6k_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ds_base_logits_q6k: emitted with template kernel k_ds_base_logits_q6k_t
 
 
 // ------------------------------------------------------------------------------------------------------------

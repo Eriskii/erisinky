@@ -21,11 +21,12 @@
 //! single base address works for buffers larger than 4 GiB. `buffer_nocopy` imports host memory
 //! (`VK_EXT_external_memory_host`) and falls back to copying when the driver refuses the import.
 
-use ash::vk;
+use ash::vk::{self, Handle};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One compiled kernel (generated table entry, see `build.rs`).
@@ -84,6 +85,19 @@ struct Frame {
     fence: vk::Fence,
     queries: vk::QueryPool,
     arena: Vec<(RawChunk, usize)>,
+}
+
+/// INK_VK_TRACE=1: log every dispatch (kernel, threadgroup size, slot addresses, grid) to stderr
+fn trace() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("INK_VK_TRACE").is_ok())
+}
+
+/// INK_VK_NOOP=k_a,k_b: drop the dispatches of these kernels (bisecting hangs / device losses)
+fn noop(name: &str) -> bool {
+    static N: OnceLock<Vec<String>> = OnceLock::new();
+    N.get_or_init(|| std::env::var("INK_VK_NOOP").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default())
+        .iter().any(|n| n == name)
 }
 
 struct Dev {
@@ -379,6 +393,34 @@ impl Dev {
         }
     }
 
+    /// a frame (pooled or new) whose command buffer is recording: full barrier (orders it after all earlier submissions to
+    /// the queue) and the start timestamp written
+    fn begin_frame(&self) -> Frame {
+        let f = lock(&self.frames).pop().unwrap_or_else(|| self.new_frame());
+        unsafe {
+            self.device.begin_command_buffer(f.cb, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin command buffer");
+            self.device.cmd_reset_query_pool(f.cb, f.queries, 0, 2);
+            self.full_barrier(f.cb);
+            self.device.cmd_write_timestamp2(f.cb, vk::PipelineStageFlags2::TOP_OF_PIPE, f.queries, 0);
+        }
+        f
+    }
+
+    /// end a frame's command buffer (end timestamp) and submit it, signaling its fence
+    fn submit_frame(&self, f: &Frame, last: bool) {
+        unsafe {
+            use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+            if last { self.barrier(f.cb, S::ALL_COMMANDS, A::MEMORY_WRITE, S::HOST, A::HOST_READ | A::HOST_WRITE); }
+            self.device.cmd_write_timestamp2(f.cb, S::ALL_COMMANDS, f.queries, 1);
+            self.device.end_command_buffer(f.cb).expect("end command buffer");
+            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(f.cb)];
+            let si = [vk::SubmitInfo2::default().command_buffer_infos(&cbi)];
+            let q = lock(&self.queue);
+            self.device.queue_submit2(*q, &si, f.fence).expect("vkQueueSubmit2");
+        }
+    }
+
     fn recycle(&self, mut f: Frame) {
         let ok = unsafe {
             self.device.reset_command_pool(f.pool, vk::CommandPoolResetFlags::empty()).is_ok()
@@ -506,7 +548,9 @@ impl Kernel {
             let flags = if tg % desc.subgroup == 0 { vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS } else { vk::PipelineShaderStageCreateFlags::empty() };
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
                 .module(dev.module(desc.module)).name(&self.entry).specialization_info(&spec).flags(flags).push_next(&mut sg);
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(dev.layout);
+            // DISPATCH_BASE: grids beyond the device's per-dimension workgroup-count limits are split (Enc::dispatch)
+            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(dev.layout)
+                .flags(vk::PipelineCreateFlags::DISPATCH_BASE);
             dev.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None)
                 .unwrap_or_else(|(_, e)| panic!("pipeline for `{}` (tg {tg}): {e}", self.name))[0]
         };
@@ -644,15 +688,9 @@ impl Gpu {
     pub fn cmd(&self) -> CmdBuf {
         let dev = &self.dev;
         dev.reclaim();
-        let f = dev.frames.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| dev.new_frame());
-        unsafe {
-            dev.device.begin_command_buffer(f.cb, &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin command buffer");
-            dev.device.cmd_reset_query_pool(f.cb, f.queries, 0, 2);
-            dev.full_barrier(f.cb);
-            dev.device.cmd_write_timestamp2(f.cb, vk::PipelineStageFlags2::TOP_OF_PIPE, f.queries, 0);
-        }
-        CmdBuf(Arc::new(CmdInner { dev: dev.clone(), cb: f.cb, frame: Mutex::new(Some(f)), st: Mutex::new(CmdState::default()) }))
+        let f = dev.begin_frame();
+        CmdBuf(Arc::new(CmdInner { dev: dev.clone(), cb: AtomicU64::new(f.cb.as_raw()), frame: Mutex::new(Some(f)),
+                                   done: Mutex::new(Vec::new()), ndisp: AtomicUsize::new(0), st: Mutex::new(CmdState::default()) }))
     }
 
     /// Bytes the GPU can use before performance suffers (Metal's `recommendedMaxWorkingSetSize`): the device-local
@@ -756,14 +794,43 @@ fn parallel_copy(dst: *mut u8, src: *const u8, len: usize) {
 #[derive(Default)]
 struct CmdState { committed: bool, completed: bool, times: Option<(f64, f64)> }
 
+/// A command buffer is a sequence of segments (frames): long encoders are cut at barriers into several submissions
+/// (`split_after`), because GPU drivers kill a single submission that runs for more than a few seconds (xe: 5 s) - a long
+/// prefill chunk is one Metal command buffer. Each segment starts with a full barrier, which orders it after everything
+/// submitted to the queue before it, so the split is invisible to the kernels.
 struct CmdInner {
     dev: Arc<Dev>,
-    cb: vk::CommandBuffer,
-    frame: Mutex<Option<Frame>>,
+    cb: AtomicU64,                  // the recording segment's VkCommandBuffer
+    frame: Mutex<Option<Frame>>,    // the recording (after commit: the last) segment
+    done: Mutex<Vec<Frame>>,        // earlier segments, already submitted
+    ndisp: AtomicUsize,             // dispatches recorded in the current segment
     st: Mutex<CmdState>,
 }
 
+/// dispatches after which an encoder barrier ends the segment (INK_VK_SPLIT; 0 = never)
+fn split_after() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("INK_VK_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+}
+
 impl CmdInner {
+    #[inline] fn cb(&self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(self.cb.load(Ordering::Relaxed)) }
+
+    /// submit the recording segment and continue in a new one; returns true if it did
+    fn maybe_split(&self) -> bool {
+        let n = split_after();
+        if n == 0 || self.ndisp.load(Ordering::Relaxed) < n { return false; }
+        let mut cur = lock(&self.frame);
+        let f = cur.take().unwrap();
+        self.dev.submit_frame(&f, false);
+        lock(&self.done).push(f);
+        let nf = self.dev.begin_frame();
+        self.cb.store(nf.cb.as_raw(), Ordering::Relaxed);
+        *cur = Some(nf);
+        self.ndisp.store(0, Ordering::Relaxed);
+        true
+    }
+
     /// `n` bytes of upload space (16-byte aligned) for `Enc::bytes`: (CPU pointer, device address)
     fn arena(&self, n: usize) -> (*mut u8, u64) {
         let mut fr = self.frame.lock().unwrap_or_else(|e| e.into_inner());
@@ -789,12 +856,14 @@ impl CmdInner {
 
 impl Drop for CmdInner {
     fn drop(&mut self) {
-        let Some(f) = lock(&self.frame).take() else { return };
-        let st = lock(&self.st);
-        if st.committed && !st.completed && !unsafe { self.dev.device.get_fence_status(f.fence) }.unwrap_or(true) {
-            lock(&self.dev.pending).push(f);
-        } else {
-            self.dev.recycle(f);
+        let running = |f: &Frame| !unsafe { self.dev.device.get_fence_status(f.fence) }.unwrap_or(true);
+        // earlier segments were submitted when they were cut; the last one only if the buffer was committed
+        let in_flight = { let st = lock(&self.st); st.committed && !st.completed };
+        for f in lock(&self.done).drain(..) {
+            if running(&f) { lock(&self.dev.pending).push(f) } else { self.dev.recycle(f) }
+        }
+        if let Some(f) = lock(&self.frame).take() {
+            if in_flight && running(&f) { lock(&self.dev.pending).push(f) } else { self.dev.recycle(f) }
         }
     }
 }
@@ -806,37 +875,33 @@ pub struct CmdBuf(Arc<CmdInner>);
 impl CommandBufferApi for CmdBuf {
     fn commit(&self) {
         let c = &self.0;
-        let mut st = c.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock(&c.st);
         assert!(!st.committed, "command buffer committed twice");
-        let fr = c.frame.lock().unwrap_or_else(|e| e.into_inner());
-        let f = fr.as_ref().unwrap();
-        unsafe {
-            use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-            c.dev.barrier(c.cb, S::ALL_COMMANDS, A::MEMORY_WRITE, S::HOST, A::HOST_READ | A::HOST_WRITE);
-            c.dev.device.cmd_write_timestamp2(c.cb, S::ALL_COMMANDS, f.queries, 1);
-            c.dev.device.end_command_buffer(c.cb).expect("end command buffer");
-            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(c.cb)];
-            let si = [vk::SubmitInfo2::default().command_buffer_infos(&cbi)];
-            let q = c.dev.queue.lock().unwrap_or_else(|e| e.into_inner());
-            c.dev.device.queue_submit2(*q, &si, f.fence).expect("vkQueueSubmit2");
-        }
+        c.dev.submit_frame(lock(&c.frame).as_ref().unwrap(), true);
         st.committed = true;
     }
 
     fn waitUntilCompleted(&self) {
         let c = &self.0;
-        let mut st = c.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock(&c.st);
         assert!(st.committed, "waitUntilCompleted on a command buffer that was never committed");
         if st.completed { return; }
-        let fr = c.frame.lock().unwrap_or_else(|e| e.into_inner());
-        let f = fr.as_ref().unwrap();
-        unsafe { c.dev.device.wait_for_fences(&[f.fence], true, u64::MAX) }.expect("vkWaitForFences (device lost?)");
+        let done = lock(&c.done);
+        let fr = lock(&c.frame);
+        let last = fr.as_ref().unwrap();
+        let fences: Vec<vk::Fence> = done.iter().chain(std::iter::once(last)).map(|f| f.fence).collect();
+        unsafe { c.dev.device.wait_for_fences(&fences, true, u64::MAX) }.expect("vkWaitForFences (device lost?)");
         st.completed = true;
         if c.dev.timestamps {
-            let mut t = [0u64; 2];
-            if unsafe { c.dev.device.get_query_pool_results(f.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+            let first = done.first().unwrap_or(last);
+            let (mut t0, mut t1) = ([0u64; 2], [0u64; 2]);
+            let ok = unsafe {
+                c.dev.device.get_query_pool_results(first.queries, 0, &mut t0, vk::QueryResultFlags::TYPE_64).is_ok()
+                    && c.dev.device.get_query_pool_results(last.queries, 0, &mut t1, vk::QueryResultFlags::TYPE_64).is_ok()
+            };
+            if ok {
                 let s = c.dev.timestamp_ns * 1e-9;
-                st.times = Some((t[0] as f64 * s, t[1] as f64 * s));
+                st.times = Some((t0[0] as f64 * s, t1[1] as f64 * s));
             }
         }
     }
@@ -858,7 +923,7 @@ pub struct Enc {
 impl Enc {
     pub fn new(cb: &CmdBuf) -> Enc {
         assert!(!cb.0.st.lock().unwrap_or_else(|e| e.into_inner()).committed, "encoding into a committed command buffer");
-        unsafe { cb.0.dev.full_barrier(cb.0.cb) };
+        unsafe { cb.0.dev.full_barrier(cb.0.cb()) };
         Enc { cmd: cb.0.clone(), st: RefCell::new(EncState { pso: None, bound: vk::Pipeline::null(), slots: [0; MAX_SLOTS], nslots: 0 }) }
     }
 
@@ -889,44 +954,66 @@ impl Enc {
 
     /// bind the pipeline for `tg` threads per threadgroup and push the bound addresses
     fn prepare(&self, tg: usize) {
+        self.cmd.ndisp.fetch_add(1, Ordering::Relaxed);
         let mut st = self.st.borrow_mut();
         let pso = st.pso.as_ref().expect("dispatch without a pipeline state");
+        if trace() { eprintln!("[vk] {} tg {tg} slots {:x?}", pso.name(), &st.slots[..st.nslots]); }
         let pipe = pso.0.pipeline(tg as u32);
         let d = &self.cmd.dev.device;
         unsafe {
             if pipe != st.bound {
-                d.cmd_bind_pipeline(self.cmd.cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_bind_pipeline(self.cmd.cb(), vk::PipelineBindPoint::COMPUTE, pipe);
                 st.bound = pipe;
             }
             let n = st.nslots.max(1);
             let bytes = std::slice::from_raw_parts(st.slots.as_ptr() as *const u8, n * 8);
-            d.cmd_push_constants(self.cmd.cb, self.cmd.dev.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            d.cmd_push_constants(self.cmd.cb(), self.cmd.dev.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
         }
     }
 
+    /// Metal-sized grids: a dimension beyond the device's workgroup-count limit (65535 in y/z on many GPUs; Metal allows
+    /// 2^32-1) is split into several dispatches with a base workgroup, so threadgroup positions stay global. (Only
+    /// `threadgroups_per_grid` - WorkgroupCount() - then sees a part of the grid.)
+    fn dropped(&self) -> bool {
+        self.st.borrow().pso.as_ref().is_some_and(|p| noop(p.name()))
+    }
+
     #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
-        let m = self.cmd.dev.max_groups;
-        assert!(grid.0 <= m[0] as usize && grid.1 <= m[1] as usize && grid.2 <= m[2] as usize,
-            "grid {grid:?} exceeds the device's max workgroup counts {m:?} (kernel `{}`)",
-            self.st.borrow().pso.as_ref().map_or("?", |p| p.name()));
-        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
+        if trace() { eprintln!("[vk]   grid {grid:?}"); }
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 || self.dropped() { return; }
         self.prepare(tg);
-        unsafe { self.cmd.dev.device.cmd_dispatch(self.cmd.cb, grid.0 as u32, grid.1 as u32, grid.2 as u32) };
+        let m = self.cmd.dev.max_groups.map(|v| v as usize);
+        let d = &self.cmd.dev.device;
+        if grid.0 <= m[0] && grid.1 <= m[1] && grid.2 <= m[2] {
+            unsafe { d.cmd_dispatch(self.cmd.cb(), grid.0 as u32, grid.1 as u32, grid.2 as u32) };
+            return;
+        }
+        for z in (0..grid.2).step_by(m[2]) {
+            for y in (0..grid.1).step_by(m[1]) {
+                for x in (0..grid.0).step_by(m[0]) {
+                    let (nx, ny, nz) = ((grid.0 - x).min(m[0]), (grid.1 - y).min(m[1]), (grid.2 - z).min(m[2]));
+                    unsafe { d.cmd_dispatch_base(self.cmd.cb(), x as u32, y as u32, z as u32, nx as u32, ny as u32, nz as u32) };
+                }
+            }
+        }
     }
 
     /// grid size read on the GPU from 3 uint32 at `off` bytes into `b` (written by an earlier kernel of the same encoder)
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
+        if self.dropped() { return; }
         self.prepare(tg);
         let (wb, woff) = b.window(off);
-        unsafe { self.cmd.dev.device.cmd_dispatch_indirect(self.cmd.cb, wb, woff) };
+        unsafe { self.cmd.dev.device.cmd_dispatch_indirect(self.cmd.cb(), wb, woff) };
     }
 
     #[inline] pub fn barrier(&self) {
         use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
         unsafe {
-            self.cmd.dev.barrier(self.cmd.cb, S::COMPUTE_SHADER, A::SHADER_WRITE | A::SHADER_READ,
+            self.cmd.dev.barrier(self.cmd.cb(), S::COMPUTE_SHADER, A::SHADER_WRITE | A::SHADER_READ,
                 S::COMPUTE_SHADER | S::DRAW_INDIRECT, A::SHADER_READ | A::SHADER_WRITE | A::INDIRECT_COMMAND_READ);
         }
+        // long encoders: continue in a new segment (pipeline bindings do not carry over)
+        if self.cmd.maybe_split() { self.st.borrow_mut().bound = vk::Pipeline::null(); }
     }
 
     pub fn end(self) {}

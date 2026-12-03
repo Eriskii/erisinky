@@ -22,16 +22,210 @@
 struct BenchArgs { uint w_lo, w_hi, row_bytes, nrows, K, x_off, out_off, pad; };
 
 // B: x read directly from device memory (no staging, no barrier)
-// dot_q4k_dev: hand port (shaders/*.slang)
+void dot_q4k_dev<let NR : int>(uint8_t* w[NR], int nb, float* x, uint lane, inout float sumf[NR]) {
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    float yl[16], yh[16];
+    for (int ib = ix; ib < nb; ib += 4) {
+        float* y4 = x + ib * 256 + 64 * iq + 8 * ir;
+        float4 sumy = float4(0.0f);
+        for (int i = 0; i < 8; ++i) {
+            yl[i + 0] = y4[i +   0]; sumy[0] += yl[i + 0];
+            yl[i + 8] = y4[i +  32]; sumy[1] += yl[i + 8];
+            yh[i + 0] = y4[i + 128]; sumy[2] += yh[i + 0];
+            yh[i + 8] = y4[i + 160]; sumy[3] += yh[i + 8];
+        }
+        for (int row = 0; row < NR; ++row) {
+            block_q4_K* b = (block_q4_K*) w[row] + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4];
+            
+            sc16[0] = sc[0] & 0x3f3f;
+            sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            float4 acc1 = float4(0.0f), acc2 = float4(0.0f);
+            for (int i = 0; i < 4; ++i) {
+                acc1[0] += yl[2 * i + 0] * (q1[i] & 0x000F);
+                acc1[1] += yl[2 * i + 1] * (q1[i] & 0x0F00);
+                acc1[2] += yl[2 * i + 8] * (q1[i] & 0x00F0);
+                acc1[3] += yl[2 * i + 9] * (q1[i] & 0xF000);
+                acc2[0] += yh[2 * i + 0] * (q2[i] & 0x000F);
+                acc2[1] += yh[2 * i + 1] * (q2[i] & 0x0F00);
+                acc2[2] += yh[2 * i + 8] * (q2[i] & 0x00F0);
+                acc2[3] += yh[2 * i + 9] * (q2[i] & 0xF000);
+            }
+            sumf[row] += float(b->d) * ((acc1[0] + 1.f / 256.f * acc1[1]) * SC8(0) +
+                                        (acc1[2] + 1.f / 256.f * acc1[3]) * SC8(1) * 1.f / 16.f +
+                                        (acc2[0] + 1.f / 256.f * acc2[1]) * SC8(4) +
+                                        (acc2[2] + 1.f / 256.f * acc2[3]) * SC8(5) * 1.f / 16.f) -
+                         float(b->dmin) * (sumy[0] * SC8(2) + sumy[1] * SC8(3) + sumy[2] * SC8(6) + sumy[3] * SC8(7));
+        }
+    }
+}
+#ifndef INK_DECLS_ONLY
+struct PC_kb_dev { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BenchArgs* a; };
+#endif
+// template kernel kb_dev<NR, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_2_2(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
 
-// kb_dev: hand port (shaders/*.slang)
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_2_4(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_4_2(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_4_4(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (8)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_8_2(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (1)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dev_1_4(uniform PC_kb_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    uint8_t* wp[NR];
+    for (int r = 0; r < NR; r++) wp[r] = W + base + (uint64_t) (row0 + r) * a.row_bytes;
+    float sumf[NR] = {};
+    dot_q4k_dev<NR>(wp, a.K / 256, A + a.x_off, lane, sumf);
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
 
 
 // C: one superblock per simdgroup step (32 lanes x 4 bytes of qs = 8 weights/lane), NR rows, x from device.
 // lane L: qs bytes [4L, 4L+4): pair j = L/8, l0 = 4*(L%8): low nibbles -> sub-block 2j, high -> 2j+1
 #ifndef INK_DECLS_ONLY
 struct PC_kb_blk { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BenchArgs* a; };
-void kb_blk<let NR : int, let NSG : int>(PC_kb_blk pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel kb_blk<NR, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_blk_2_4(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     BenchArgs* a = pc.a;
@@ -63,75 +257,644 @@ void kb_blk<let NR : int, let NSG : int>(PC_kb_blk pc, uint3 _sv_gid, uint _sv_t
     }
     for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
 }
+#undef NR
+#undef NSG
 #endif
-
-
-// kb_dev<2, 2>: hand port
-
-// kb_dev<2, 4>: hand port
-
-// kb_dev<4, 2>: hand port
-
-// kb_dev<4, 4>: hand port
-
-// kb_dev<8, 2>: hand port
-
-// kb_dev<1, 4>: hand port
-
 #ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_blk_2_4(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_blk<2, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
+#define NR (4)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_blk_4_4(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    const int j = lane / 8, l0 = 4 * (lane % 8);
+    const int nb = a.K / 256;
+    float* x = A + a.x_off;
+    float sumf[NR] = {};
+    for (int ib = 0; ib < nb; ib++) {
+        const float4 xl = (*((float4*) (x + ib * 256 + 64 * j + l0)));
+        const float4 xh = (*((float4*) (x + ib * 256 + 64 * j + 32 + l0)));
+        const float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
+        for (int r = 0; r < NR; r++) {
+            block_q4_K* b = (block_q4_K*) (W + base + (uint64_t) (row0 + r) * a.row_bytes) + ib;
+            const uint q = (*((uint*) ((&b->qs[0]) + 4 * lane)));
+            const float4 ql = float4(q & 0xF, (q >> 8) & 0xF, (q >> 16) & 0xF, (q >> 24) & 0xF);
+            const float4 qh = float4((q >> 4) & 0xF, (q >> 12) & 0xF, (q >> 20) & 0xF, (q >> 28) & 0xF);
+            float sc0, m0, sc1, m1;
+            scale_min_k4(2 * j, (&b->scales[0]), sc0, m0);
+            scale_min_k4(2 * j + 1, (&b->scales[0]), sc1, m1);
+            const float d = b->d, dm = b->dmin;
+            sumf[r] += d * (sc0 * dot(ql, xl) + sc1 * dot(qh, xh)) - dm * (m0 * sl + m1 * sh);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (8)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_blk_8_2(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    const int j = lane / 8, l0 = 4 * (lane % 8);
+    const int nb = a.K / 256;
+    float* x = A + a.x_off;
+    float sumf[NR] = {};
+    for (int ib = 0; ib < nb; ib++) {
+        const float4 xl = (*((float4*) (x + ib * 256 + 64 * j + l0)));
+        const float4 xh = (*((float4*) (x + ib * 256 + 64 * j + 32 + l0)));
+        const float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
+        for (int r = 0; r < NR; r++) {
+            block_q4_K* b = (block_q4_K*) (W + base + (uint64_t) (row0 + r) * a.row_bytes) + ib;
+            const uint q = (*((uint*) ((&b->qs[0]) + 4 * lane)));
+            const float4 ql = float4(q & 0xF, (q >> 8) & 0xF, (q >> 16) & 0xF, (q >> 24) & 0xF);
+            const float4 qh = float4((q >> 4) & 0xF, (q >> 12) & 0xF, (q >> 20) & 0xF, (q >> 28) & 0xF);
+            float sc0, m0, sc1, m1;
+            scale_min_k4(2 * j, (&b->scales[0]), sc0, m0);
+            scale_min_k4(2 * j + 1, (&b->scales[0]), sc1, m1);
+            const float d = b->d, dm = b->dmin;
+            sumf[r] += d * (sc0 * dot(ql, xl) + sc1 * dot(qh, xh)) - dm * (m0 * sl + m1 * sh);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_blk_4_8(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BenchArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.w_hi) << 32 | a.w_lo;
+    const int j = lane / 8, l0 = 4 * (lane % 8);
+    const int nb = a.K / 256;
+    float* x = A + a.x_off;
+    float sumf[NR] = {};
+    for (int ib = 0; ib < nb; ib++) {
+        const float4 xl = (*((float4*) (x + ib * 256 + 64 * j + l0)));
+        const float4 xh = (*((float4*) (x + ib * 256 + 64 * j + 32 + l0)));
+        const float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
+        for (int r = 0; r < NR; r++) {
+            block_q4_K* b = (block_q4_K*) (W + base + (uint64_t) (row0 + r) * a.row_bytes) + ib;
+            const uint q = (*((uint*) ((&b->qs[0]) + 4 * lane)));
+            const float4 ql = float4(q & 0xF, (q >> 8) & 0xF, (q >> 16) & 0xF, (q >> 24) & 0xF);
+            const float4 qh = float4((q >> 4) & 0xF, (q >> 12) & 0xF, (q >> 20) & 0xF, (q >> 28) & 0xF);
+            float sc0, m0, sc1, m1;
+            scale_min_k4(2 * j, (&b->scales[0]), sc0, m0);
+            scale_min_k4(2 * j + 1, (&b->scales[0]), sc1, m1);
+            const float d = b->d, dm = b->dmin;
+            sumf[r] += d * (sc0 * dot(ql, xl) + sc1 * dot(qh, xh)) - dm * (m0 * sl + m1 * sh);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(sumf[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_blk_4_4(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_blk<4, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_blk_8_2(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_blk<8, 2>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dev_2_2: emitted with template kernel kb_dev
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_blk_4_8(uniform PC_kb_blk pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_blk<4, 8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dev_2_4: emitted with template kernel kb_dev
+
+// kb_dev_4_2: emitted with template kernel kb_dev
+
+// kb_dev_4_4: emitted with template kernel kb_dev
+
+// kb_dev_8_2: emitted with template kernel kb_dev
+
+// kb_dev_1_4: emitted with template kernel kb_dev
+
+// kb_blk_2_4: emitted with template kernel kb_blk
+
+// kb_blk_4_4: emitted with template kernel kb_blk
+
+// kb_blk_8_2: emitted with template kernel kb_blk
+
+// kb_blk_4_8: emitted with template kernel kb_blk
 
 
 // ---- MoE down variants. Each computes out[row] = sum_k w_k * dot(Wd[e_k][row], act_k) for E rows.
-// down_item_b: hand port (shaders/*.slang)
-
+void down_item_b<let NR : int>(uint8_t* eb, uint row0, uint row_bytes, uint type, int b, float4 xv[8], float wk, inout float acc[NR]) {
+    for (int rr = 0; rr < NR; rr++) {
+        uint8_t* rowp = eb + (uint64_t) (row0 + rr) * row_bytes;
+        float sum = 0;
+        if (type == 8) {
+            block_q8_0* bq = (block_q8_0*) rowp + b;
+            int8_t4* q = (int8_t4*) (&bq->qs[0]);
+            for (int i = 0; i < 8; i++) sum += dot(xv[i], float4(int8_t4(q[i])));
+            sum *= float(bq->d);
+        } else {
+            block_q5_0* bq = (block_q5_0*) rowp + b;
+            const uint qh = uint(bit_cast<uint>((*((uint8_t4*) (&bq->qh[0])))));
+            uint8_t4* qs4 = (uint8_t4*) (&bq->qs[0]);
+            for (int i = 0; i < 4; i++) {
+                const uint8_t4 q = uint8_t4(qs4[i]);
+                const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+                const float4 lo = float4(int4(uint4(q & 0xF) | (uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4)) - 16.0f;
+                const float4 hi = float4(int4(uint4(q >> 4) | (uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4)) - 16.0f;
+                sum += dot(xv[i], lo) + dot(xv[4 + i], hi);
+            }
+            sum *= float(bq->d);
+        }
+        acc[rr] += wk * sum;
+    }
+}
 
 // V1: like k_moe_down but packed (unaligned) loads, NR rows per simdgroup, act from device
-// kd_dev: hand port (shaders/*.slang)
+#ifndef INK_DECLS_ONLY
+struct PC_kd_dev { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; MoeArgs* a; };
+#endif
+// template kernel kd_dev<NR, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_4_4(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_2_4(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (8)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_8_2(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (8)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_8_4(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (1)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_1_4(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_2_2(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (1)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_1_8(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_2_8(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (1)
+#define NSG (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_dev_1_2(uniform PC_kd_dev pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        float4* x4 = (float4*) (A + a.act_off + k * FF + b * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = x4[i];
+        const int e = (int) A[a.sel_off + k];
+        down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
 
 
 // V2: act staged in threadgroup memory 4 experts at a time (f32, 18 KB)
-// kd_tg: hand port (shaders/*.slang)
+#ifndef INK_DECLS_ONLY
+struct PC_kd_tg { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; MoeArgs* a; };
+#endif
+// template kernel kd_tg<NR, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_tg_4_8(uniform PC_kd_tg pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float4 xs[4 * FF / 4];
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int half_ = 0; half_ < 2; half_++) {
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = tid; i < 4 * FF / 4; i += NSG * 32) xs[i] = ((float4*) (A + a.act_off + half_ * 4 * FF))[i];
+        GroupMemoryBarrierWithGroupSync();
+        // 4 experts x 36 blocks = 144 items; 16 lanes per row-pair? keep 32 lanes: items f = lane + 32 s, s < 4.5 -> use 5 iters
+        for (int s = 0; s < 5; s++) {
+            const int f = lane + 32 * s;
+            if (f >= 144) break;
+            const int kl = f / 36, b = f % 36, k = half_ * 4 + kl;
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = xs[(kl * FF + b * 32) / 4 + i];
+            const int e = (int) A[a.sel_off + k];
+            down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (2)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_tg_2_8(uniform PC_kd_tg pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float4 xs[4 * FF / 4];
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int half_ = 0; half_ < 2; half_++) {
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = tid; i < 4 * FF / 4; i += NSG * 32) xs[i] = ((float4*) (A + a.act_off + half_ * 4 * FF))[i];
+        GroupMemoryBarrierWithGroupSync();
+        // 4 experts x 36 blocks = 144 items; 16 lanes per row-pair? keep 32 lanes: items f = lane + 32 s, s < 4.5 -> use 5 iters
+        for (int s = 0; s < 5; s++) {
+            const int f = lane + 32 * s;
+            if (f >= 144) break;
+            const int kl = f / 36, b = f % 36, k = half_ * 4 + kl;
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = xs[(kl * FF + b * 32) / 4 + i];
+            const int e = (int) A[a.sel_off + k];
+            down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (4)
+#define NSG (16)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_tg_4_16(uniform PC_kd_tg pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float4 xs[4 * FF / 4];
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int half_ = 0; half_ < 2; half_++) {
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = tid; i < 4 * FF / 4; i += NSG * 32) xs[i] = ((float4*) (A + a.act_off + half_ * 4 * FF))[i];
+        GroupMemoryBarrierWithGroupSync();
+        // 4 experts x 36 blocks = 144 items; 16 lanes per row-pair? keep 32 lanes: items f = lane + 32 s, s < 4.5 -> use 5 iters
+        for (int s = 0; s < 5; s++) {
+            const int f = lane + 32 * s;
+            if (f >= 144) break;
+            const int kl = f / 36, b = f % 36, k = half_ * 4 + kl;
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = xs[(kl * FF + b * 32) / 4 + i];
+            const int e = (int) A[a.sel_off + k];
+            down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NR (8)
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kd_tg_8_8(uniform PC_kd_tg pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    MoeArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float4 xs[4 * FF / 4];
+    const uint row0 = (tg * NSG + sg) * NR;
+    const uint64_t base = uint64_t(a.dn_hi) << 32 | a.dn_lo;
+    float acc[NR];
+    for (int r = 0; r < NR; r++) acc[r] = 0;
+    for (int half_ = 0; half_ < 2; half_++) {
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = tid; i < 4 * FF / 4; i += NSG * 32) xs[i] = ((float4*) (A + a.act_off + half_ * 4 * FF))[i];
+        GroupMemoryBarrierWithGroupSync();
+        // 4 experts x 36 blocks = 144 items; 16 lanes per row-pair? keep 32 lanes: items f = lane + 32 s, s < 4.5 -> use 5 iters
+        for (int s = 0; s < 5; s++) {
+            const int f = lane + 32 * s;
+            if (f >= 144) break;
+            const int kl = f / 36, b = f % 36, k = half_ * 4 + kl;
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = xs[(kl * FF + b * 32) / 4 + i];
+            const int e = (int) A[a.sel_off + k];
+            down_item_b<NR>(W + base + (uint64_t) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        }
+    }
+    for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
+}
+#undef NR
+#undef NSG
+#endif
 
 
-// kd_dev<4, 4>: hand port
+// kd_dev_4_4: emitted with template kernel kd_dev
 
-// kd_dev<2, 4>: hand port
+// kd_dev_2_4: emitted with template kernel kd_dev
 
-// kd_dev<8, 2>: hand port
+// kd_dev_8_2: emitted with template kernel kd_dev
 
-// kd_dev<8, 4>: hand port
+// kd_dev_8_4: emitted with template kernel kd_dev
 
-// kd_tg<4, 8>: hand port
+// kd_tg_4_8: emitted with template kernel kd_tg
 
-// kd_tg<2, 8>: hand port
+// kd_tg_2_8: emitted with template kernel kd_tg
 
-// kd_tg<4, 16>: hand port
+// kd_tg_4_16: emitted with template kernel kd_tg
 
-// kd_tg<8, 8>: hand port
+// kd_tg_8_8: emitted with template kernel kd_tg
 
-// kd_dev<1, 4>: hand port
+// kd_dev_1_4: emitted with template kernel kd_dev
 
-// kd_dev<2, 2>: hand port
+// kd_dev_2_2: emitted with template kernel kd_dev
 
-// kd_dev<1, 8>: hand port
+// kd_dev_1_8: emitted with template kernel kd_dev
 
-// kd_dev<2, 8>: hand port
+// kd_dev_2_8: emitted with template kernel kd_dev
 
-// kd_dev<1, 2>: hand port
+// kd_dev_1_2: emitted with template kernel kd_dev
 
 
 // touch a byte range (prefetch into the system-level cache); result discarded
@@ -164,36 +927,43 @@ void k_touch(uniform PC_k_touch pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : S
 // activations consumed straight from device memory (f32), relaxed precision (as llama.cpp's dense path)
 // kg_d: hand port (shaders/*.slang)
 
-#ifndef INK_DECLS_ONLY
-#define KGS(BM, BN, BK) 
-#else
-#define KGS(BM, BN, BK)
-#endif
-#ifndef INK_DECLS_ONLY
-#define KGD(BM, BN, BK) 
-#else
-#define KGD(BM, BN, BK)
-#endif
-KGS(64, 32, 32) KGS(64, 64, 32) KGS(64, 32, 64) KGS(64, 64, 64) KGS(128, 32, 32) KGS(128, 64, 32)
-KGD(64, 32, 32) KGD(64, 64, 32) KGD(64, 64, 64) KGD(128, 64, 32) KGD(128, 64, 64) KGD(128, 128, 32)
+// instantiation macro KGS: expanded at its uses
+// instantiation macro KGD: expanded at its uses
+// KGS(64, 32, 32): hand port
+ // KGS(64, 64, 32): hand port
+ // KGS(64, 32, 64): hand port
+ // KGS(64, 64, 64): hand port
+ // KGS(128, 32, 32): hand port
+ // KGS(128, 64, 32): hand port
+
+// KGD(64, 32, 32): hand port
+ // KGD(64, 64, 32): hand port
+ // KGD(64, 64, 64): hand port
+ // KGD(128, 64, 32): hand port
+ // KGD(128, 64, 64): hand port
+ // KGD(128, 128, 32): hand port
+
 // double-buffered: dequantize tile k+1 (shader ALUs) while the tensor units multiply tile k; one barrier per step
 // kg_db: hand port (shaders/*.slang)
 
-#ifndef INK_DECLS_ONLY
-#define KGB(BM, BN, BK) 
-#else
-#define KGB(BM, BN, BK)
-#endif
-KGB(64, 64, 32) KGB(64, 32, 32) KGB(128, 64, 32) KGB(64, 128, 32) KGB(64, 64, 64)
+// instantiation macro KGB: expanded at its uses
+// KGB(64, 64, 32): hand port
+ // KGB(64, 32, 32): hand port
+ // KGB(128, 64, 32): hand port
+ // KGB(64, 128, 32): hand port
+ // KGB(64, 64, 64): hand port
+
 // activations pre-converted to half in device memory (halves the L2 activation stream); double-buffered weights
 // kg_h: hand port (shaders/*.slang)
 
-#ifndef INK_DECLS_ONLY
-#define KGH(BM, BN, BK) 
-#else
-#define KGH(BM, BN, BK)
-#endif
-KGH(64, 64, 32) KGH(64, 128, 32) KGH(64, 64, 64) KGH(128, 128, 32) KGH(128, 64, 32) KGH(64, 128, 64)
+// instantiation macro KGH: expanded at its uses
+// KGH(64, 64, 32): hand port
+ // KGH(64, 128, 32): hand port
+ // KGH(64, 64, 64): hand port
+ // KGH(128, 128, 32): hand port
+ // KGH(128, 64, 32): hand port
+ // KGH(64, 128, 64): hand port
+
 // bottleneck isolation: MODE 0 = no dequant, X half from device; 1 = no dequant, X staged in TG; 2 = dequant, X staged in TG (from half)
 // kg_iso: hand port (shaders/*.slang)
 
@@ -206,23 +976,38 @@ KGH(64, 64, 32) KGH(64, 128, 32) KGH(64, 64, 64) KGH(128, 128, 32) KGH(128, 64, 
 // big tiles: BM x BN with NSG simdgroups, half X from device, double-buffered dequant
 // kg_big: hand port (shaders/*.slang)
 
-#ifndef INK_DECLS_ONLY
-#define KGBIG(BM, BN, NSG) 
-#else
-#define KGBIG(BM, BN, NSG)
-#endif
-KGBIG(128, 128, 8) KGBIG(128, 64, 8) KGBIG(64, 128, 8) KGBIG(64, 64, 4) KGBIG(64, 256, 16) KGBIG(64, 512, 32) KGBIG(128, 128, 16) KGBIG(128, 256, 32) KGBIG(256, 64, 16) KGBIG(64, 32, 2) KGBIG(64, 32, 4) KGBIG(64, 16, 2) KGBIG(64, 64, 8) KGBIG(64, 128, 16) KGBIG(64, 64, 2) KGBIG(64, 128, 4)
+// instantiation macro KGBIG: expanded at its uses
+// KGBIG(128, 128, 8): hand port
+ // KGBIG(128, 64, 8): hand port
+ // KGBIG(64, 128, 8): hand port
+ // KGBIG(64, 64, 4): hand port
+ // KGBIG(64, 256, 16): hand port
+ // KGBIG(64, 512, 32): hand port
+ // KGBIG(128, 128, 16): hand port
+ // KGBIG(128, 256, 32): hand port
+ // KGBIG(256, 64, 16): hand port
+ // KGBIG(64, 32, 2): hand port
+ // KGBIG(64, 32, 4): hand port
+ // KGBIG(64, 16, 2): hand port
+ // KGBIG(64, 64, 8): hand port
+ // KGBIG(64, 128, 16): hand port
+ // KGBIG(64, 64, 2): hand port
+ // KGBIG(64, 128, 4): hand port
+
 
 // same with swapped grid axes (token tiles on x, row tiles on y)
 // big tiles: BM x BN with NSG simdgroups, half X from device, double-buffered dequant
 // kg_bigs: hand port (shaders/*.slang)
 
-#ifndef INK_DECLS_ONLY
-#define KGBIGS(BM, BN, NSG) 
-#else
-#define KGBIGS(BM, BN, NSG)
-#endif
-KGBIGS(64, 128, 8) KGBIGS(64, 64, 4) KGBIGS(64, 32, 4) KGBIGS(64, 96, 6) KGBIGS(64, 112, 7) KGBIGS(64, 192, 12) KGBIGS(64, 256, 16)
+// instantiation macro KGBIGS: expanded at its uses
+// KGBIGS(64, 128, 8): hand port
+ // KGBIGS(64, 64, 4): hand port
+ // KGBIGS(64, 32, 4): hand port
+ // KGBIGS(64, 96, 6): hand port
+ // KGBIGS(64, 112, 7): hand port
+ // KGBIGS(64, 192, 12): hand port
+ // KGBIGS(64, 256, 16): hand port
+
 
 // per-simdgroup tensor ops sharing one staged weight tile: simdgroup s owns tokens [16 s, 16 s + 16) of the tile.
 // T (buffer 9) low 16 bits = tokens, high bits = number of ACTIVE simdgroups per tile (the others skip the matmul): tests whether
@@ -308,7 +1093,14 @@ struct BatchProbeArgs {
 // Direct quantized Q4_K multi-token matmul (NO TG staging, NO barriers): 1 SG handles 2 rows across NT tokens (half X)
 #ifndef INK_DECLS_ONLY
 struct PC_kb_dir_q4k { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BatchProbeArgs* a; };
-void kb_dir_q4k<let NT : int, let NSG : int>(PC_kb_dir_q4k pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel kb_dir_q4k<NT, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NT (1)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_q4k_1(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     BatchProbeArgs* a = pc.a;
@@ -379,29 +1171,267 @@ void kb_dir_q4k<let NT : int, let NSG : int>(PC_kb_dir_q4k pc, uint3 _sv_gid, ui
         if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
     }
 }
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (2)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_q4k_2(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    uint8_t* w0 = W + ebase + (uint64_t) row0 * a.row_bytes;
+    uint8_t* w1 = W + ebase + (uint64_t) (row0 + 1) * a.row_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    const int nb = K / 256;
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = ix; ib < nb; ib += 4) {
+        // load 2 weight rows ONCE, reuse across all NT tokens!
+        float wl0[2][16], wh0[2][16], dm0[2][4];
+        for (int r = 0; r < 2; r++) {
+            block_q4_K* b = (block_q4_K*) (r == 0 ? w0 : w1) + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4]; 
+            sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            const float d = float(b->d), dm = float(b->dmin);
+            const float d0 = d * SC8(0), d1 = d * SC8(1), d4 = d * SC8(4), d5 = d * SC8(5);
+            dm0[r][0] = dm * SC8(2); dm0[r][1] = dm * SC8(3); dm0[r][2] = dm * SC8(6); dm0[r][3] = dm * SC8(7);
+            for (int i = 0; i < 4; i++) {
+                const uint u1 = q1[i], u2 = q2[i];
+                wl0[r][2 * i + 0] = d0 * float(u1 & 0x000Fu);
+                wl0[r][2 * i + 1] = d0 * float((u1 >> 8) & 0x000Fu);
+                wl0[r][2 * i + 8] = d1 * float((u1 >> 4) & 0x000Fu);
+                wl0[r][2 * i + 9] = d1 * float((u1 >> 12) & 0x000Fu);
+                wh0[r][2 * i + 0] = d4 * float(u2 & 0x000Fu);
+                wh0[r][2 * i + 1] = d4 * float((u2 >> 8) & 0x000Fu);
+                wh0[r][2 * i + 8] = d5 * float((u2 >> 4) & 0x000Fu);
+                wh0[r][2 * i + 9] = d5 * float((u2 >> 12) & 0x000Fu);
+            }
+        }
+        const uint xoff = ib * 256 + 64 * iq + 8 * ir;
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + xoff);
+            const float4 y0 = float4(xp[0]), y1 = float4(xp[1]), y2 = float4(xp[8]), y3 = float4(xp[9]);
+            const float4 y4 = float4(xp[32]), y5 = float4(xp[33]), y6 = float4(xp[40]), y7 = float4(xp[41]);
+            const float s0 = y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w;
+            const float s1 = y2.x + y2.y + y2.z + y2.w + y3.x + y3.y + y3.z + y3.w;
+            const float s2 = y4.x + y4.y + y4.z + y4.w + y5.x + y5.y + y5.z + y5.w;
+            const float s3 = y6.x + y6.y + y6.z + y6.w + y7.x + y7.y + y7.z + y7.w;
+            for (int r = 0; r < 2; r++) {
+                float a0 = dot(y0, float4(wl0[r][0], wl0[r][1], wl0[r][2], wl0[r][3])) +
+                           dot(y1, float4(wl0[r][4], wl0[r][5], wl0[r][6], wl0[r][7])) +
+                           dot(y2, float4(wl0[r][8], wl0[r][9], wl0[r][10], wl0[r][11])) +
+                           dot(y3, float4(wl0[r][12], wl0[r][13], wl0[r][14], wl0[r][15])) +
+                           dot(y4, float4(wh0[r][0], wh0[r][1], wh0[r][2], wh0[r][3])) +
+                           dot(y5, float4(wh0[r][4], wh0[r][5], wh0[r][6], wh0[r][7])) +
+                           dot(y6, float4(wh0[r][8], wh0[r][9], wh0[r][10], wh0[r][11])) +
+                           dot(y7, float4(wh0[r][12], wh0[r][13], wh0[r][14], wh0[r][15]));
+                sumf[r][t] += a0 - (s0 * dm0[r][0] + s1 * dm0[r][1] + s2 * dm0[r][2] + s3 * dm0[r][3]);
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (4)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_q4k_4(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    uint8_t* w0 = W + ebase + (uint64_t) row0 * a.row_bytes;
+    uint8_t* w1 = W + ebase + (uint64_t) (row0 + 1) * a.row_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    const int nb = K / 256;
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = ix; ib < nb; ib += 4) {
+        // load 2 weight rows ONCE, reuse across all NT tokens!
+        float wl0[2][16], wh0[2][16], dm0[2][4];
+        for (int r = 0; r < 2; r++) {
+            block_q4_K* b = (block_q4_K*) (r == 0 ? w0 : w1) + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4]; 
+            sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            const float d = float(b->d), dm = float(b->dmin);
+            const float d0 = d * SC8(0), d1 = d * SC8(1), d4 = d * SC8(4), d5 = d * SC8(5);
+            dm0[r][0] = dm * SC8(2); dm0[r][1] = dm * SC8(3); dm0[r][2] = dm * SC8(6); dm0[r][3] = dm * SC8(7);
+            for (int i = 0; i < 4; i++) {
+                const uint u1 = q1[i], u2 = q2[i];
+                wl0[r][2 * i + 0] = d0 * float(u1 & 0x000Fu);
+                wl0[r][2 * i + 1] = d0 * float((u1 >> 8) & 0x000Fu);
+                wl0[r][2 * i + 8] = d1 * float((u1 >> 4) & 0x000Fu);
+                wl0[r][2 * i + 9] = d1 * float((u1 >> 12) & 0x000Fu);
+                wh0[r][2 * i + 0] = d4 * float(u2 & 0x000Fu);
+                wh0[r][2 * i + 1] = d4 * float((u2 >> 8) & 0x000Fu);
+                wh0[r][2 * i + 8] = d5 * float((u2 >> 4) & 0x000Fu);
+                wh0[r][2 * i + 9] = d5 * float((u2 >> 12) & 0x000Fu);
+            }
+        }
+        const uint xoff = ib * 256 + 64 * iq + 8 * ir;
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + xoff);
+            const float4 y0 = float4(xp[0]), y1 = float4(xp[1]), y2 = float4(xp[8]), y3 = float4(xp[9]);
+            const float4 y4 = float4(xp[32]), y5 = float4(xp[33]), y6 = float4(xp[40]), y7 = float4(xp[41]);
+            const float s0 = y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w;
+            const float s1 = y2.x + y2.y + y2.z + y2.w + y3.x + y3.y + y3.z + y3.w;
+            const float s2 = y4.x + y4.y + y4.z + y4.w + y5.x + y5.y + y5.z + y5.w;
+            const float s3 = y6.x + y6.y + y6.z + y6.w + y7.x + y7.y + y7.z + y7.w;
+            for (int r = 0; r < 2; r++) {
+                float a0 = dot(y0, float4(wl0[r][0], wl0[r][1], wl0[r][2], wl0[r][3])) +
+                           dot(y1, float4(wl0[r][4], wl0[r][5], wl0[r][6], wl0[r][7])) +
+                           dot(y2, float4(wl0[r][8], wl0[r][9], wl0[r][10], wl0[r][11])) +
+                           dot(y3, float4(wl0[r][12], wl0[r][13], wl0[r][14], wl0[r][15])) +
+                           dot(y4, float4(wh0[r][0], wh0[r][1], wh0[r][2], wh0[r][3])) +
+                           dot(y5, float4(wh0[r][4], wh0[r][5], wh0[r][6], wh0[r][7])) +
+                           dot(y6, float4(wh0[r][8], wh0[r][9], wh0[r][10], wh0[r][11])) +
+                           dot(y7, float4(wh0[r][12], wh0[r][13], wh0[r][14], wh0[r][15]));
+                sumf[r][t] += a0 - (s0 * dm0[r][0] + s1 * dm0[r][1] + s2 * dm0[r][2] + s3 * dm0[r][3]);
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (8)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_q4k_8(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    uint8_t* w0 = W + ebase + (uint64_t) row0 * a.row_bytes;
+    uint8_t* w1 = W + ebase + (uint64_t) (row0 + 1) * a.row_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    const int nb = K / 256;
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = ix; ib < nb; ib += 4) {
+        // load 2 weight rows ONCE, reuse across all NT tokens!
+        float wl0[2][16], wh0[2][16], dm0[2][4];
+        for (int r = 0; r < 2; r++) {
+            block_q4_K* b = (block_q4_K*) (r == 0 ? w0 : w1) + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4]; 
+            sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            const float d = float(b->d), dm = float(b->dmin);
+            const float d0 = d * SC8(0), d1 = d * SC8(1), d4 = d * SC8(4), d5 = d * SC8(5);
+            dm0[r][0] = dm * SC8(2); dm0[r][1] = dm * SC8(3); dm0[r][2] = dm * SC8(6); dm0[r][3] = dm * SC8(7);
+            for (int i = 0; i < 4; i++) {
+                const uint u1 = q1[i], u2 = q2[i];
+                wl0[r][2 * i + 0] = d0 * float(u1 & 0x000Fu);
+                wl0[r][2 * i + 1] = d0 * float((u1 >> 8) & 0x000Fu);
+                wl0[r][2 * i + 8] = d1 * float((u1 >> 4) & 0x000Fu);
+                wl0[r][2 * i + 9] = d1 * float((u1 >> 12) & 0x000Fu);
+                wh0[r][2 * i + 0] = d4 * float(u2 & 0x000Fu);
+                wh0[r][2 * i + 1] = d4 * float((u2 >> 8) & 0x000Fu);
+                wh0[r][2 * i + 8] = d5 * float((u2 >> 4) & 0x000Fu);
+                wh0[r][2 * i + 9] = d5 * float((u2 >> 12) & 0x000Fu);
+            }
+        }
+        const uint xoff = ib * 256 + 64 * iq + 8 * ir;
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + xoff);
+            const float4 y0 = float4(xp[0]), y1 = float4(xp[1]), y2 = float4(xp[8]), y3 = float4(xp[9]);
+            const float4 y4 = float4(xp[32]), y5 = float4(xp[33]), y6 = float4(xp[40]), y7 = float4(xp[41]);
+            const float s0 = y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w;
+            const float s1 = y2.x + y2.y + y2.z + y2.w + y3.x + y3.y + y3.z + y3.w;
+            const float s2 = y4.x + y4.y + y4.z + y4.w + y5.x + y5.y + y5.z + y5.w;
+            const float s3 = y6.x + y6.y + y6.z + y6.w + y7.x + y7.y + y7.z + y7.w;
+            for (int r = 0; r < 2; r++) {
+                float a0 = dot(y0, float4(wl0[r][0], wl0[r][1], wl0[r][2], wl0[r][3])) +
+                           dot(y1, float4(wl0[r][4], wl0[r][5], wl0[r][6], wl0[r][7])) +
+                           dot(y2, float4(wl0[r][8], wl0[r][9], wl0[r][10], wl0[r][11])) +
+                           dot(y3, float4(wl0[r][12], wl0[r][13], wl0[r][14], wl0[r][15])) +
+                           dot(y4, float4(wh0[r][0], wh0[r][1], wh0[r][2], wh0[r][3])) +
+                           dot(y5, float4(wh0[r][4], wh0[r][5], wh0[r][6], wh0[r][7])) +
+                           dot(y6, float4(wh0[r][8], wh0[r][9], wh0[r][10], wh0[r][11])) +
+                           dot(y7, float4(wh0[r][12], wh0[r][13], wh0[r][14], wh0[r][15]));
+                sumf[r][t] += a0 - (s0 * dm0[r][0] + s1 * dm0[r][1] + s2 * dm0[r][2] + s3 * dm0[r][3]);
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_q4k_1(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_q4k<1, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_q4k_1: emitted with template kernel kb_dir_q4k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_q4k_2(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_q4k<2, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_q4k_2: emitted with template kernel kb_dir_q4k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_q4k_4(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_q4k<4, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_q4k_4: emitted with template kernel kb_dir_q4k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_q4k_8(uniform PC_kb_dir_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_q4k<8, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_q4k_8: emitted with template kernel kb_dir_q4k
 
 
 // Direct quantized Q8_0 / Q5_0 multi-token matmul (NO TG staging, NO barriers): 1 SG handles 2 rows across NT tokens
 #ifndef INK_DECLS_ONLY
 struct PC_kb_dir_dn { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BatchProbeArgs* a; };
-void kb_dir_dn<let NT : int, let NSG : int>(PC_kb_dir_dn pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel kb_dir_dn<NT, NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NT (1)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_dn_1(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     BatchProbeArgs* a = pc.a;
@@ -459,30 +1489,228 @@ void kb_dir_dn<let NT : int, let NSG : int>(PC_kb_dir_dn pc, uint3 _sv_gid, uint
         if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
     }
 }
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (2)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_dn_2(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int nb = K / 32; // 36 blocks for K=1152
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = lane; ib < nb; ib += 32) {
+        float4 xv[NT][8];
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + ib * 32);
+            for (int i = 0; i < 8; i++) xv[t][i] = float4(xp[i]);
+        }
+        for (int r = 0; r < 2; r++) {
+            uint8_t* rowp = W + ebase + (uint64_t) (row0 + r) * a.row_bytes;
+            if (a.wtype == 8) {
+                block_q8_0* bq = (block_q8_0*) rowp + ib;
+                const float d = float(bq->d);
+                int8_t4* q = (int8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 8; i++) wv[i] = float4(int8_t4(q[i])) * d;
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else {
+                block_q5_0* bq = (block_q5_0*) rowp + ib;
+                const float d = float(bq->d);
+                const uint qh = bit_cast<uint>(uint8_t4((*((uint8_t4*) (&bq->qh[0])))));
+                uint8_t4* qs4 = (uint8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) {
+                    const uint8_t4 q = uint8_t4(qs4[i]);
+                    const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+                    wv[i] = (float4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - 16.0f) * d;
+                    wv[4 + i] = (float4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - 16.0f) * d;
+                }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (4)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_dn_4(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int nb = K / 32; // 36 blocks for K=1152
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = lane; ib < nb; ib += 32) {
+        float4 xv[NT][8];
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + ib * 32);
+            for (int i = 0; i < 8; i++) xv[t][i] = float4(xp[i]);
+        }
+        for (int r = 0; r < 2; r++) {
+            uint8_t* rowp = W + ebase + (uint64_t) (row0 + r) * a.row_bytes;
+            if (a.wtype == 8) {
+                block_q8_0* bq = (block_q8_0*) rowp + ib;
+                const float d = float(bq->d);
+                int8_t4* q = (int8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 8; i++) wv[i] = float4(int8_t4(q[i])) * d;
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else {
+                block_q5_0* bq = (block_q5_0*) rowp + ib;
+                const float d = float(bq->d);
+                const uint qh = bit_cast<uint>(uint8_t4((*((uint8_t4*) (&bq->qh[0])))));
+                uint8_t4* qs4 = (uint8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) {
+                    const uint8_t4 q = uint8_t4(qs4[i]);
+                    const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+                    wv[i] = (float4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - 16.0f) * d;
+                    wv[4 + i] = (float4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - 16.0f) * d;
+                }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (8)
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir_dn_8(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int nb = K / 32; // 36 blocks for K=1152
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+    for (int ib = lane; ib < nb; ib += 32) {
+        float4 xv[NT][8];
+        for (int t = 0; t < NT; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + ib * 32);
+            for (int i = 0; i < 8; i++) xv[t][i] = float4(xp[i]);
+        }
+        for (int r = 0; r < 2; r++) {
+            uint8_t* rowp = W + ebase + (uint64_t) (row0 + r) * a.row_bytes;
+            if (a.wtype == 8) {
+                block_q8_0* bq = (block_q8_0*) rowp + ib;
+                const float d = float(bq->d);
+                int8_t4* q = (int8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 8; i++) wv[i] = float4(int8_t4(q[i])) * d;
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else {
+                block_q5_0* bq = (block_q5_0*) rowp + ib;
+                const float d = float(bq->d);
+                const uint qh = bit_cast<uint>(uint8_t4((*((uint8_t4*) (&bq->qh[0])))));
+                uint8_t4* qs4 = (uint8_t4*) (&bq->qs[0]);
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) {
+                    const uint8_t4 q = uint8_t4(qs4[i]);
+                    const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+                    wv[i] = (float4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - 16.0f) * d;
+                    wv[4 + i] = (float4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - 16.0f) * d;
+                }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) {
+        const float y = simd_sum(sumf[r][t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row0 + r] = y;
+    }
+}
+#undef NT
+#undef NSG
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_dn_1(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_dn<1, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_dn_1: emitted with template kernel kb_dir_dn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_dn_2(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_dn<2, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_dn_2: emitted with template kernel kb_dir_dn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_dn_4(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_dn<4, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_dn_4: emitted with template kernel kb_dir_dn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir_dn_8(uniform PC_kb_dir_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir_dn<8, 4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir_dn_8: emitted with template kernel kb_dir_dn
 
 
 // Zero-spill direct quantized multi-token Q4_K: unpack 1 row's 32 weights to half4 once (16 regs), loop over cnt tokens from L1!
 // 1 SG = 1 row (or 1 gate + 1 up = 2 rows? test NR=1 and NR=2); lane L handles 8 weights of superblock (1 block/iter, 4 lanes/sub-block)
 #ifndef INK_DECLS_ONLY
 struct PC_kb_dir2_q4k { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BatchProbeArgs* a; };
-void kb_dir2_q4k<let NSG : int>(PC_kb_dir2_q4k pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel kb_dir2_q4k<NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir2_q4k_4(uniform PC_kb_dir2_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     BatchProbeArgs* a = pc.a;
@@ -519,21 +1747,67 @@ void kb_dir2_q4k<let NSG : int>(PC_kb_dir2_q4k pc, uint3 _sv_gid, uint _sv_tid, 
         if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row] = y;
     }
 }
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir2_q4k_8(uniform PC_kb_dir2_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row = tgq.y * NSG + sg, K = a.K, cnt = a.cnt;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    block_q4_K* wb = (block_q4_K*) (W + ebase + (uint64_t) row * a.row_bytes);
+    half* X = (half*) (A + a.xh_off);
+    const int j = lane / 8, l0 = 4 * (lane % 8), nb = K / 256;
+    float sumf[16];
+    for (uint t = 0; t < cnt; t++) sumf[t] = 0.0f;
+    for (int ib = 0; ib < nb; ib++) {
+        block_q4_K* b = wb + ib;
+        const uint q = (*((uint*) ((&b->qs[0]) + 4 * lane)));
+        float sc0, m0, sc1, m1;
+        scale_min_k4(2 * j, (&b->scales[0]), sc0, m0);
+        scale_min_k4(2 * j + 1, (&b->scales[0]), sc1, m1);
+        const float d = float(b->d), dm = float(b->dmin);
+        const half4 wl = half4(fma(float4(q & 0xFu, (q >> 8) & 0xFu, (q >> 16) & 0xFu, (q >> 24) & 0xFu), d * sc0, -(dm * m0)));
+        const half4 wh = half4(fma(float4((q >> 4) & 0xFu, (q >> 12) & 0xFu, (q >> 20) & 0xFu, (q >> 28) & 0xFu), d * sc1, -(dm * m1)));
+        const uint xl_off = ib * 256 + 64 * j + l0;
+        for (uint t = 0; t < cnt; t++) {
+            half* xt = X + (uint64_t) t * K + xl_off;
+            const half4 xl = (*((half4*) xt));
+            const half4 xh = (*((half4*) (xt + 32)));
+            sumf[t] += dot(float4(wl), float4(xl)) + dot(float4(wh), float4(xh));
+        }
+    }
+    for (uint t = 0; t < cnt; t++) {
+        const float y = simd_sum(sumf[t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row] = y;
+    }
+}
+#undef NSG
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir2_q4k_4(uniform PC_kb_dir2_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir2_q4k<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir2_q4k_4: emitted with template kernel kb_dir2_q4k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir2_q4k_8(uniform PC_kb_dir2_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir2_q4k<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir2_q4k_8: emitted with template kernel kb_dir2_q4k
 
 
 // Zero-spill direct quantized multi-token Q8_0/Q5_0 (down): 1 SG = 1 row, unpack 32 weights to half4[8] once, loop over cnt tokens from L1!
 #ifndef INK_DECLS_ONLY
 struct PC_kb_dir2_dn { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; BatchProbeArgs* a; };
-void kb_dir2_dn<let NSG : int>(PC_kb_dir2_dn pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel kb_dir2_dn<NSG>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NSG (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir2_dn_4(uniform PC_kb_dir2_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     BatchProbeArgs* a = pc.a;
@@ -579,15 +1853,64 @@ void kb_dir2_dn<let NSG : int>(PC_kb_dir2_dn pc, uint3 _sv_gid, uint _sv_tid, ui
         if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row] = y;
     }
 }
+#undef NSG
+#endif
+#ifndef INK_DECLS_ONLY
+#define NSG (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void kb_dir2_dn_8(uniform PC_kb_dir2_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    BatchProbeArgs* a = pc.a;
+    uint2 tgq = _sv_gid.xy;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint e = tgq.x, row = tgq.y * NSG + sg, K = a.K, cnt = a.cnt;
+    const uint64_t ebase = (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes;
+    uint8_t* rowp = W + ebase + (uint64_t) row * a.row_bytes;
+    half* X = (half*) (A + a.xh_off);
+    const int nb = K / 32; // 36 blocks
+    float sumf[16];
+    for (uint t = 0; t < cnt; t++) sumf[t] = 0.0f;
+    for (int ib = lane; ib < nb; ib += 32) {
+        half4 wv[8];
+        if (a.wtype == 8) {
+            block_q8_0* bq = (block_q8_0*) rowp + ib;
+            const half d = bq->d;
+            int8_t4* q = (int8_t4*) (&bq->qs[0]);
+            for (int i = 0; i < 8; i++) wv[i] = half4(int8_t4(q[i])) * d;
+        } else {
+            block_q5_0* bq = (block_q5_0*) rowp + ib;
+            const half d = bq->d;
+            const uint qh = bit_cast<uint>(uint8_t4((*((uint8_t4*) (&bq->qh[0])))));
+            uint8_t4* qs4 = (uint8_t4*) (&bq->qs[0]);
+            for (int i = 0; i < 4; i++) {
+                const uint8_t4 q = uint8_t4(qs4[i]);
+                const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+                wv[i] = (half4(int4(uint4(q & 0xF) | ((uint4(hl, hl >> 1, hl >> 2, hl >> 3) & 1) << 4))) - half4(half(16.0))) * d;
+                wv[4 + i] = (half4(int4(uint4(q >> 4) | ((uint4(hh, hh >> 1, hh >> 2, hh >> 3) & 1) << 4))) - half4(half(16.0))) * d;
+            }
+        }
+        for (uint t = 0; t < cnt; t++) {
+            half4* xp = (half4*) (X + (uint64_t) t * K + ib * 32);
+            float s = 0;
+            for (int i = 0; i < 8; i++) s += dot(float4(xp[i]), float4(wv[i]));
+            sumf[t] += s;
+        }
+    }
+    for (uint t = 0; t < cnt; t++) {
+        const float y = simd_sum(sumf[t]);
+        if (lane == 0) A[a.out_off + (uint64_t) t * a.nrows + row] = y;
+    }
+}
+#undef NSG
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir2_dn_4(uniform PC_kb_dir2_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir2_dn<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir2_dn_4: emitted with template kernel kb_dir2_dn
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void kb_dir2_dn_8(uniform PC_kb_dir2_dn pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { kb_dir2_dn<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// kb_dir2_dn_8: emitted with template kernel kb_dir2_dn
 
 
 

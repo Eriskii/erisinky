@@ -96,3 +96,29 @@ void k_st_read(uniform PCRead pc, uint3 gid : SV_DispatchThreadID) {
     for (uint64_t i = gid.x; i < n; i += total) acc ^= pc.p[i];
     pc.out[gid.x] = acc.x ^ acc.y ^ acc.z ^ acc.w;
 }
+
+// accumulator layout of an 8x16 f32 coop matrix: out[lane * 16 + i] = (row << 8 | col) of element i, out[lane * 16 + 15] = length;
+// out[256 + tid] = 1 if lane != tid % 16 (SIMD16 layout check)
+groupshared float st_idx[8 * 16];
+struct PCLayout { float* out; };
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_st_coop_layout(uniform PCLayout pc, uint tid : SV_GroupIndex) {
+    for (uint i = tid; i < 128; i += TG) st_idx[i] = float(((i / 16) << 8) | (i % 16));
+    GroupMemoryBarrierWithGroupSync();
+    StMC c = StMC.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_idx[0]), 16u);
+    if (tid < 16) {
+        for (uint i = 0; i < c.GetLength(); i++) pc.out[tid * 16 + i] = c[i];
+        pc.out[tid * 16 + 15] = float(c.GetLength());
+    }
+    pc.out[256 + tid] = WaveGetLaneIndex() != tid % 16 ? 1.0f : 0.0f;
+}
+
+// y[threadgroup y position] = position + 1 (grids beyond the workgroup-count limits)
+struct PCGridY { uint* y; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_st_grid_y(uniform PCGridY pc, uint3 tgid : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (tid == 0) pc.y[tgid.y] = tgid.y + 1;
+}

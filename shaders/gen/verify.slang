@@ -71,7 +71,13 @@ uint64_t full_ver_vec_idx(uint slot_idx, uint kv, uint g, uint node) {
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_mv_t_q4k { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; GemmHArgs* args; };
-void k_mv_t_q4k<let MAX_T : int>(PC_k_mv_t_q4k pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mv_t_q4k<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q4k_4(uniform PC_k_mv_t_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     uint8_t* PB = pc.PB;
     float* A = pc.A;
@@ -148,17 +154,97 @@ void k_mv_t_q4k<let MAX_T : int>(PC_k_mv_t_q4k pc, uint3 _sv_gid, uint _sv_tid, 
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q4k_8(uniform PC_k_mv_t_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    GemmHArgs* args = pc.args;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    uint si = 0u;
+    while (si + 1u < args.nseg && tg >= args.seg[si + 1u].tile_start) si++;
+    HSeg* S = &(args.seg[si]);
+    const uint row = (tg - S.tile_start) * 4u + sg;
+    if (row >= S.nrows) return;
+    const uint T = min(args.T, (uint) MAX_T);
+    if (T == 0u) return;
+
+    const uint64_t wbase = (uint64_t(S.w_hi) << 32) | uint64_t(S.w_lo);
+    block_q4_K* wb = (block_q4_K*) ((S.wsrc ? PB : W) + wbase + (uint64_t) row * S.row_bytes);
+    half* X = (half*) (A + S.xh_off);
+    const int j = lane / 8, l0 = 4 * (lane % 8);
+    const int nb = (int) (S.K / 256u);
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q4K_LOAD(ib); MV_Q4K_ACC(0u, s0); }
+            MV_STORE(0u, s0);
+        } else if (T == 2u) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q4K_LOAD(ib); MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1);
+        } else if (T == 3u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q4K_LOAD(ib); MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q4K_LOAD(ib); MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); MV_Q4K_ACC(3u, s3); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+        }
+    } else {
+        if (T == 5u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q4K_LOAD(ib);
+                MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); MV_Q4K_ACC(3u, s3); MV_Q4K_ACC(4u, s4);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4);
+        } else if (T == 6u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q4K_LOAD(ib);
+                MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); MV_Q4K_ACC(3u, s3); MV_Q4K_ACC(4u, s4); MV_Q4K_ACC(5u, s5);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4); MV_STORE(5u, s5);
+        } else if (T == 7u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q4K_LOAD(ib);
+                MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); MV_Q4K_ACC(3u, s3);
+                MV_Q4K_ACC(4u, s4); MV_Q4K_ACC(5u, s5); MV_Q4K_ACC(6u, s6);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q4K_LOAD(ib);
+                MV_Q4K_ACC(0u, s0); MV_Q4K_ACC(1u, s1); MV_Q4K_ACC(2u, s2); MV_Q4K_ACC(3u, s3);
+                MV_Q4K_ACC(4u, s4); MV_Q4K_ACC(5u, s5); MV_Q4K_ACC(6u, s6); MV_Q4K_ACC(7u, s7);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6); MV_STORE(7u, s7);
+        }
+    }
+}
+#undef MAX_T
 #endif
 
 #undef MV_Q4K_LOAD
 #undef MV_Q4K_ACC
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q4k_4(uniform PC_k_mv_t_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q4k<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q4k_4: emitted with template kernel k_mv_t_q4k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q4k_8(uniform PC_k_mv_t_q4k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q4k<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q4k_8: emitted with template kernel k_mv_t_q4k
 
 
 // Coalesced Q6_K small-T matvec: 32 lanes cooperate on 1 Q6_K superblock (8 contiguous weights/lane, 1 scale, zero spills!)
@@ -184,7 +270,13 @@ void k_mv_t_q4k<let MAX_T : int>(PC_k_mv_t_q4k pc, uint3 _sv_gid, uint _sv_tid, 
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_mv_t_q6k { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; GemmHArgs* args; };
-void k_mv_t_q6k<let MAX_T : int>(PC_k_mv_t_q6k pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mv_t_q6k<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q6k_4(uniform PC_k_mv_t_q6k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     uint8_t* PB = pc.PB;
     float* A = pc.A;
@@ -271,17 +363,107 @@ void k_mv_t_q6k<let MAX_T : int>(PC_k_mv_t_q6k pc, uint3 _sv_gid, uint _sv_tid, 
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q6k_8(uniform PC_k_mv_t_q6k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    GemmHArgs* args = pc.args;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    uint si = 0u;
+    while (si + 1u < args.nseg && tg >= args.seg[si + 1u].tile_start) si++;
+    HSeg* S = &(args.seg[si]);
+    const uint row = (tg - S.tile_start) * 4u + sg;
+    if (row >= S.nrows) return;
+    const uint T = min(args.T, (uint) MAX_T);
+    if (T == 0u) return;
+
+    const uint64_t wbase = (uint64_t(S.w_hi) << 32) | uint64_t(S.w_lo);
+    block_q6_K* wb = (block_q6_K*) ((S.wsrc ? PB : W) + wbase + (uint64_t) row * S.row_bytes);
+    half* X = (half*) (A + S.xh_off);
+
+    const uint n = lane >> 4;
+    const uint g = (lane >> 2) & 3u;
+    const uint sub = lane & 3u;
+    const uint l0 = sub * 8u;
+    const uint sh4 = (g >> 1) * 4u;
+    const uint sh2 = g * 2u;
+    const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+    const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+    const uint qh_off = 32u * n + l0;
+    const uint x_in_blk = 128u * n + 32u * g + l0;
+    const int nb = (int) (S.K / 256u);
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q6K_LOAD(ib); MV_Q6K_ACC(0u, s0); }
+            MV_STORE(0u, s0);
+        } else if (T == 2u) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q6K_LOAD(ib); MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1);
+        } else if (T == 3u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q6K_LOAD(ib); MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { MV_Q6K_LOAD(ib); MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); MV_Q6K_ACC(3u, s3); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+        }
+    } else {
+        if (T == 5u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q6K_LOAD(ib);
+                MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); MV_Q6K_ACC(3u, s3); MV_Q6K_ACC(4u, s4);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4);
+        } else if (T == 6u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q6K_LOAD(ib);
+                MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); MV_Q6K_ACC(3u, s3); MV_Q6K_ACC(4u, s4); MV_Q6K_ACC(5u, s5);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4); MV_STORE(5u, s5);
+        } else if (T == 7u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q6K_LOAD(ib);
+                MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); MV_Q6K_ACC(3u, s3);
+                MV_Q6K_ACC(4u, s4); MV_Q6K_ACC(5u, s5); MV_Q6K_ACC(6u, s6);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) {
+                MV_Q6K_LOAD(ib);
+                MV_Q6K_ACC(0u, s0); MV_Q6K_ACC(1u, s1); MV_Q6K_ACC(2u, s2); MV_Q6K_ACC(3u, s3);
+                MV_Q6K_ACC(4u, s4); MV_Q6K_ACC(5u, s5); MV_Q6K_ACC(6u, s6); MV_Q6K_ACC(7u, s7);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6); MV_STORE(7u, s7);
+        }
+    }
+}
+#undef MAX_T
 #endif
 
 #undef MV_Q6K_LOAD
 #undef MV_Q6K_ACC
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q6k_4(uniform PC_k_mv_t_q6k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q6k<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q6k_4: emitted with template kernel k_mv_t_q6k
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q6k_8(uniform PC_k_mv_t_q6k pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q6k<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q6k_8: emitted with template kernel k_mv_t_q6k
 
 
 #define MV_BF16_LOAD(k) \
@@ -297,7 +479,13 @@ void k_mv_t_q6k<let MAX_T : int>(PC_k_mv_t_q6k pc, uint3 _sv_gid, uint _sv_tid, 
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_mv_t_bf16 { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; GemmHArgs* args; };
-void k_mv_t_bf16<let MAX_T : int>(PC_k_mv_t_bf16 pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mv_t_bf16<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_bf16_4(uniform PC_k_mv_t_bf16 pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     uint8_t* PB = pc.PB;
     float* A = pc.A;
@@ -372,18 +560,96 @@ void k_mv_t_bf16<let MAX_T : int>(PC_k_mv_t_bf16 pc, uint3 _sv_gid, uint _sv_tid
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_bf16_8(uniform PC_k_mv_t_bf16 pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    GemmHArgs* args = pc.args;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    uint si = 0u;
+    while (si + 1u < args.nseg && tg >= args.seg[si + 1u].tile_start) si++;
+    HSeg* S = &(args.seg[si]);
+    const uint row = (tg - S.tile_start) * 4u + sg;
+    if (row >= S.nrows) return;
+    const uint T = min(args.T, (uint) MAX_T);
+    if (T == 0u) return;
+
+    const uint64_t wbase = (uint64_t(S.w_hi) << 32) | uint64_t(S.w_lo);
+    uint16_t* wp = (uint16_t*) ((S.wsrc ? PB : W) + wbase + (uint64_t) row * S.row_bytes);
+    half* X = (half*) (A + S.xh_off);
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) { MV_BF16_LOAD(k); MV_BF16_ACC(0u, s0); }
+            MV_STORE(0u, s0);
+        } else if (T == 2u) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) { MV_BF16_LOAD(k); MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1);
+        } else if (T == 3u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) { MV_BF16_LOAD(k); MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) { MV_BF16_LOAD(k); MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); MV_BF16_ACC(3u, s3); }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+        }
+    } else {
+        if (T == 5u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) {
+                MV_BF16_LOAD(k);
+                MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); MV_BF16_ACC(3u, s3); MV_BF16_ACC(4u, s4);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4);
+        } else if (T == 6u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) {
+                MV_BF16_LOAD(k);
+                MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); MV_BF16_ACC(3u, s3); MV_BF16_ACC(4u, s4); MV_BF16_ACC(5u, s5);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3); MV_STORE(4u, s4); MV_STORE(5u, s5);
+        } else if (T == 7u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) {
+                MV_BF16_LOAD(k);
+                MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); MV_BF16_ACC(3u, s3);
+                MV_BF16_ACC(4u, s4); MV_BF16_ACC(5u, s5); MV_BF16_ACC(6u, s6);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (uint k = lane * 8u; k < S.K; k += 256u) {
+                MV_BF16_LOAD(k);
+                MV_BF16_ACC(0u, s0); MV_BF16_ACC(1u, s1); MV_BF16_ACC(2u, s2); MV_BF16_ACC(3u, s3);
+                MV_BF16_ACC(4u, s4); MV_BF16_ACC(5u, s5); MV_BF16_ACC(6u, s6); MV_BF16_ACC(7u, s7);
+            }
+            MV_STORE(0u, s0); MV_STORE(1u, s1); MV_STORE(2u, s2); MV_STORE(3u, s3);
+            MV_STORE(4u, s4); MV_STORE(5u, s5); MV_STORE(6u, s6); MV_STORE(7u, s7);
+        }
+    }
+}
+#undef MAX_T
 #endif
 
 #undef MV_BF16_LOAD
 #undef MV_BF16_ACC
 #undef MV_STORE
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_bf16_4(uniform PC_k_mv_t_bf16 pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_bf16<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_bf16_4: emitted with template kernel k_mv_t_bf16
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_bf16_8(uniform PC_k_mv_t_bf16 pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_bf16<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_bf16_8: emitted with template kernel k_mv_t_bf16
 
 
 #ifndef INK_DECLS_ONLY
@@ -823,7 +1089,13 @@ struct DenseVerifyAttnArgs {
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_attn_verify_dense_t { uint64_t _p0; uint8_t* PB; float* A; half* KV; uint64_t _p4; DenseVerifyAttnArgs* a; uint64_t _p6; uint64_t _p7; uint64_t _p8; half* SWA_VER; };
-void k_attn_verify_dense_t<let MAX_T : int>(PC_k_attn_verify_dense_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_attn_verify_dense_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_verify_dense_4(uniform PC_k_attn_verify_dense_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     half* KV = pc.KV;
@@ -1028,15 +1300,223 @@ void k_attn_verify_dense_t<let MAX_T : int>(PC_k_attn_verify_dense_t pc, uint3 _
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_verify_dense_8(uniform PC_k_attn_verify_dense_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    half* KV = pc.KV;
+    DenseVerifyAttnArgs* a = pc.a;
+    half* SWA_VER = pc.SWA_VER;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+
+    // Keys visible to ANY query in [p0 .. p0 + a.T - 1]: [first_pos .. p0 + a.T - 1]
+    const uint max_pos = a.p0 + a.T - 1u;
+    const uint first_pos = (a.window > 0u && a.p0 + 1u > a.window) ? (a.p0 + 1u - a.window) : 0u;
+    const uint nkeys = max_pos + 1u - first_pos;
+    const uint j0 = sp * a.kps;
+    const uint j1 = min(nkeys, j0 + a.kps);
+
+    if (j0 >= nkeys) {
+        float * P = A + a.part_off;
+        for (uint t = 0u; t < T; t++) {
+            float * Ph = P + ((uint64_t) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            if (tid == 0) { Ph[0] = SPARSE_NEG_INF; Ph[1] = 0.0f; }
+            Ph[2u + tid] = 0.0f;
+        }
+        return;
+    }
+
+    half* qp = (half*) (A + a.qp_off);
+    for (uint t = 0u; t < T; t++) {
+        const uint gt = t0 + t;
+        tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+        if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+        if (tid == 0) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float* relb = (float*) (PB + a.relbias_w);
+    half* kbase = KV + a.k_base + (uint64_t) g * a.cap * HD;
+    half* vbase = KV + a.v_base + (uint64_t) g * a.cap * HD;
+    const uint swa_idx = (uint) a.kpos0;
+    half* swa_k_ver = SWA_VER + (((uint64_t) swa_idx * 2ul + 0ul) * NKV + g) * VER_MAX_T * HD;
+    half* swa_v_ver = SWA_VER + (((uint64_t) swa_idx * 2ul + 1ul) * NKV + g) * VER_MAX_T * HD;
+
+    const uint kk = lane / 4, pp = lane % 4;
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        m[t] = SPARSE_NEG_INF;
+        l[t] = 0.0f;
+        o[t] = 0.0f;
+    }
+
+    for (uint jb = j0 + sg * 8u; jb < j1; jb += 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < j1;
+        const uint p = first_pos + min(j, j1 - 1u);
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+
+        if (jvalid) {
+            half4* kr;
+            if (a.window > 0u) {
+                kr = (p < a.p0)
+                    ? (half4*) (kbase + (uint64_t) (p % a.cap) * HD + pp * 32u)
+                    : (half4*) (swa_k_ver + (uint64_t) (p - a.p0) * HD + pp * 32u);
+            } else {
+                kr = (half4*) (kbase + (uint64_t) p * HD + pp * 32u);
+            }
+            for (int c = 0; c < 8; c++) {
+                const float4 kf = float4(kr[c]);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
+                }
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint qp_pos = a.p0 + t0 + t;
+                    if (p <= qp_pos) {
+                        const uint d = qp_pos - p;
+                        if (d < EXT) {
+                            const float4 bb = (*((float4*) (relb + d * NREL + pp * 4u)));
+                            acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4])), 0), bb);
+                        }
+                    }
+                }
+            }
+        }
+
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const uint qp_pos = a.p0 + t0 + t;
+                const bool vt = jvalid && (p <= qp_pos) && (a.window == 0u || (qp_pos - p) < a.window);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= j1) break;
+            const uint pq = first_pos + jq;
+            float4 v;
+            if (a.window > 0u) {
+                v = (pq < a.p0)
+                    ? float4((*((half4*) (vbase + (uint64_t) (pq % a.cap) * HD + lane * 4u))))
+                    : float4((*((half4*) (swa_v_ver + (uint64_t) (pq - a.p0) * HD + lane * 4u))));
+            } else {
+                v = float4((*((half4*) (vbase + (uint64_t) pq * HD + lane * 4u))));
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+            }
+        }
+    }
+
+    if (lane == 0) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (a.nsplit == 1u) {
+        half* gate = (half*) (A + a.gate_off);
+        half * out_ = (half *) (A + a.out_off);
+        for (uint t = 0u; t < T; t++) {
+            // Exact same 2-stage reduction arithmetic as nsplit > 1 + k_attn_combine_verify -> 0.000000 diff across nsplit!
+            float M0 = SPARSE_NEG_INF;
+            for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M0 = max(M0, ms_[s2][t]);
+            float L0 = 0.0f, O0 = 0.0f;
+            if (M0 > SPARSE_NEG_THR) {
+                for (int s2 = 0; s2 < 4; s2++) {
+                    if (ms_[s2][t] > SPARSE_NEG_THR) {
+                        const float wl = exp(ms_[s2][t] - M0) * ls_[s2][t];
+                        L0 += wl;
+                        O0 += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                    }
+                }
+            }
+            const float M = (M0 > SPARSE_NEG_THR) ? max(0.0f, M0) : 0.0f;
+            float L = exp(-M), O = 0.0f;
+            if (M0 > SPARSE_NEG_THR) {
+                const float w = exp(M0 - M);
+                L += w * L0;
+                O += w * O0;
+            }
+            const uint64_t oi = (uint64_t) (t0 + t) * (NH * HD) + H * HD + tid;
+            out_[oi] = half((O / L) * sigm(float(gate[oi])));
+        }
+    } else {
+        float * P = A + a.part_off;
+        for (uint t = 0u; t < T; t++) {
+            float M = SPARSE_NEG_INF;
+            for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+            float L = 0.0f, O = 0.0f;
+            if (M > SPARSE_NEG_THR) {
+                for (int s2 = 0; s2 < 4; s2++) {
+                    if (ms_[s2][t] > SPARSE_NEG_THR) {
+                        const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                        L += wl;
+                        O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                    }
+                }
+            }
+            float * Ph = P + ((uint64_t) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            if (tid == 0) { Ph[0] = M; Ph[1] = L; }
+            Ph[2u + tid] = O;
+        }
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_verify_dense_4(uniform PC_k_attn_verify_dense_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_verify_dense_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_verify_dense_4: emitted with template kernel k_attn_verify_dense_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_verify_dense_8(uniform PC_k_attn_verify_dense_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_verify_dense_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_verify_dense_8: emitted with template kernel k_attn_verify_dense_t
 
 
 // Combine split-K partials + sink (relative logit 0.0) + sigmoid(gate) -> half agh[T][NH][HD].
@@ -1135,7 +1615,13 @@ void dot_wht_k32_1h<let MAX_T : int>(uint* KV_COMP, half* KV_SCALES, uint bits, 
 // Uses a.pad0 = part_off, a.pad1 = nsplit; writes rotated partials (M, L, O[0..127]) for k_attn_wht_combine_verify.
 #ifndef INK_DECLS_ONLY
 struct PC_k_attn_wht_verify_t { uint64_t _p0; uint8_t* PB; float* A; uint* KV_COMP; uint64_t _p4; ChunkWhtAttnArgs* a; half* KV_SCALES; uint* META; uint8_t* SUM_RAW; uint* AUX; };
-void k_attn_wht_verify_t<let MAX_T : int>(PC_k_attn_wht_verify_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_attn_wht_verify_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_wht_verify_4(uniform PC_k_attn_wht_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     uint* KV_COMP = pc.KV_COMP;
@@ -1427,15 +1913,310 @@ void k_attn_wht_verify_t<let MAX_T : int>(PC_k_attn_wht_verify_t pc, uint3 _sv_g
         Ph[2u + tid] = O;
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_wht_verify_8(uniform PC_k_attn_wht_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint* KV_COMP = pc.KV_COMP;
+    ChunkWhtAttnArgs* a = pc.a;
+    half* KV_SCALES = pc.KV_SCALES;
+    uint* META = pc.META;
+    uint8_t* SUM_RAW = pc.SUM_RAW;
+    uint* AUX = pc.AUX;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint nsplit = max(a.pad1, 1u);
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint max_pos = a.p0 + t0 + T - 1u;
+    const uint local_p0 = a.local_p0_page * a.page_toks;
+    const uint nfar = a.local_p0_page;
+    const uint n_local = (max_pos >= local_p0) ? (max_pos + 1u - local_p0) : 0u;
+
+    half* qp = (half*) (A + a.qp_off);
+    for (uint t = 0u; t < T; t++) {
+        const uint gt = t0 + t;
+        tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+        if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+        if (tid == 0) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float* relb = (float*) (PB + a.relbias_w);
+    uint* local_pt = META + a.local_pt_off;
+    uint* far_pt   = META + a.far_pt_off;
+    uint* sum_pt   = META + a.sum_pt_off;
+    const uint64_t slot_sum_base = (uint64_t) a.slot_idx * (uint64_t) a.sum_pool_cap;
+    KvPageSummary* SUM  = (KvPageSummary*) SUM_RAW;
+    KvPageWht2* SUM2 = (KvPageWht2*) SUM_RAW;
+
+    const uint kb = kv_k_bits(a.kv_bits);
+    const uint vb = kv_v_bits(a.kv_bits);
+    const uint64_t kw = kv_words_per_vec(kb);
+    const uint64_t vw = kv_words_per_vec(vb);
+
+    const uint bg = g;
+    const uint hbit = a.slot_idx * NKV + g;
+    const bool is_ret = (a.use_topk != 0u && nfar > 0u)
+        ? (((AUX[a.head_mask_off + (hbit >> 5)] >> (hbit & 31u)) & 1u) != 0u)
+        : false;
+    const uint topk_cnt = is_ret ? AUX[a.topk_cnt_off + bg] : 0u;
+    uint* topk_idx = AUX + a.topk_off + (uint64_t) bg * a.topk_stride;
+    uint* ret_mask = AUX + a.ret_mask_off + (uint64_t) bg * a.mask_words;
+
+    const uint kk = lane / 4, pp = lane % 4;
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f;
+    }
+
+    // ---- Pass 1: Causal local window + verify tokens (split across nsplit TGs) ----
+    for (uint jb = sp * 32u + sg * 8u; jb < n_local; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_local;
+        const uint p = local_p0 + min(j, max(n_local, 1u) - 1u);
+        const uint lblk = (p - local_p0) / a.page_toks;
+        const uint boff = p % a.page_toks;
+        const uint pid = local_pt[lblk];
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            const uint64_t kv_k = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks);
+            const uint64_t kw_k = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks, a.kv_bits);
+            dot_wht_k32_1h<MAX_T>(KV_COMP, KV_SCALES, kb, kw_k, kv_k, pp, __getAddress(qs4[0]), T, acc);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint qp_pos = a.p0 + t0 + t;
+                    if (p <= qp_pos) {
+                        const uint d = qp_pos - p;
+                        if (d < EXT) {
+                            const float4 bb = (*((float4*) (relb + d * NREL + pp * 4u)));
+                            acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4])), 0), bb);
+                        }
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (p <= a.p0 + t0 + t);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_local) break;
+            const uint pq = local_p0 + jq;
+            const uint qpid = local_pt[(pq - local_p0) / a.page_toks];
+            const uint qbo = pq % a.page_toks;
+            const uint64_t kv_v = comp_vec_idx(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks);
+            const uint64_t kw_v = comp_word_off(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks, a.kv_bits);
+            const float4 v = load_wht_v4(KV_COMP, KV_SCALES, vb, kw_v, kv_v, lane);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+        }
+    }
+
+    // ---- Pass 2: Union Top-K Retrieved Far Pages (strided across nsplit TGs!) ----
+    if (is_ret && topk_cnt > 0u) {
+        for (uint ri = sp; ri < topk_cnt; ri += nsplit) {
+            const uint lp = topk_idx[ri];
+            const uint pid = far_pt[lp];
+            if (pid == 0xFFFFFFFFu) continue;
+            const uint64_t k_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks);
+            const uint64_t v_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks);
+            const uint64_t k_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks, a.kv_bits);
+            const uint64_t v_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks, a.kv_bits);
+            for (uint jb = sg * 8u; jb < a.page_toks; jb += 32u) {
+                const uint boff = jb + kk;
+                const bool valid = boff < a.page_toks;
+                float acc[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+                if (valid) {
+                    dot_wht_k32_1h<MAX_T>(KV_COMP, KV_SCALES, kb, k_page_wbase + (uint64_t) boff * kw, k_page_vbase + (uint64_t) boff, pp, __getAddress(qs4[0]), T, acc);
+                }
+                float pr[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    pr[t] = 0.0f;
+                    if (t < T) {
+                        float scv = acc[t];
+                        scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                        scv = valid ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                        const float blk_mx = simd_max(scv);
+                        if (blk_mx > SPARSE_NEG_THR) {
+                            const float mx = max(m[t], blk_mx);
+                            const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                            pr[t] = valid ? exp(scv - mx) : 0.0f;
+                            l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                            m[t] = mx;
+                            o[t] *= sc;
+                        }
+                    }
+                }
+                for (uint q2 = 0; q2 < 8; q2++) {
+                    const uint bo = jb + q2;
+                    if (bo >= a.page_toks) break;
+                    const float4 v = load_wht_v4(KV_COMP, KV_SCALES, vb, v_page_wbase + (uint64_t) bo * vw, v_page_vbase + (uint64_t) bo, lane);
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                }
+            }
+        }
+    }
+
+    // ---- Pass 3: Non-Retrieved Far Page Centroids (strided across nsplit TGs!) ----
+    if (a.use_centroids != 0u && nfar > 0u) for (uint lb = sp * 32u + sg * 8u; lb < nfar; lb += nsplit * 32u) {
+        const uint lp = lb + kk;
+        bool valid = (lp < nfar);
+        if (valid && is_ret) {
+            const bool in_ret = ((ret_mask[lp >> 5] >> (lp & 31u)) & 1u) != 0u;
+            if (in_ret && far_pt[lp] != 0xFFFFFFFFu) valid = false;
+        }
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        float log_cnt = 0.0f, sc_vm = 0.0f;
+        uint spid_l = 0u;
+        if (valid) {
+            spid_l = a.use_sum_pt ? sum_pt[lp] : (a.sum_base + lp);
+            if (a.sum_format != 0u) {
+                KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                const float sc_km = float(sm2->sc_kmean);
+                const uint4 w4 = (*((uint4*) ((&sm2->k_mean4[0]) + pp * 4u)));
+                [unroll]
+                for (int i = 0; i < 4; i++) {
+                    const uint u = w4[i];
+                    const float4 k0 = float4(int4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8)) * sc_km;
+                    const float4 k1 = float4(int4(int((u >> 16) & 0xFu) - 8, int((u >> 20) & 0xFu) - 8, int((u >> 24) & 0xFu) - 8, int((u >> 28) & 0xFu) - 8)) * sc_km;
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + i * 2 + 0]), k0) + dot(float4(qs4[t][pp * 8 + i * 2 + 1]), k1);
+                }
+                log_cnt = log(float(max(sm2->count, 1u)));
+                sc_vm = float(sm2->sc_vmean);
+            } else {
+                KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                const float sc_km = float(sm->sc_kmean);
+                int8_t4* km = (int8_t4*) ((&sm->k_mean[0]) + pp * 32u);
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = float4(int8_t4(km[c])) * sc_km;
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
+                }
+                log_cnt = log(float(max(sm->count, 1u)));
+                sc_vm = float(sm->sc_vmean);
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                scv = valid ? (scv + log_cnt - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    const float p_unscaled = valid ? exp(scv - mx) : 0.0f;
+                    pr[t] = p_unscaled * sc_vm;
+                    l[t] = l[t] * sc + simd_sum(p_unscaled) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        const uint vflag = valid ? 1u : 0u;
+        for (uint q2 = 0; q2 < 8; q2++) {
+            if (simd_shuffle(vflag, q2 * 4) == 0u) continue;
+            const uint qspid = simd_shuffle(spid_l, q2 * 4);
+            float4 v;
+            if (a.sum_format != 0u) {
+                KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                const uint u = ((uint16_t*) (&sm2->v_mean4[0]))[lane];
+                v = float4(int4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8));
+            } else {
+                KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                v = float4(int8_t4(((int8_t4*) (&sm->v_mean[0]))[lane]));
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+        }
+    }
+
+    if (lane == 0) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float * P = A + a.pad0;
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = P + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * (HD + 2u);
+        if (tid == 0) { Ph[0] = M; Ph[1] = L; }
+        Ph[2u + tid] = O;
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_wht_verify_4(uniform PC_k_attn_wht_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_wht_verify_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_wht_verify_4: emitted with template kernel k_attn_wht_verify_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_wht_verify_8(uniform PC_k_attn_wht_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_wht_verify_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_wht_verify_8: emitted with template kernel k_attn_wht_verify_t
 
 
 // Combine Split-K WHT partials + sink + inverse WHT128 + Rademacher sign + sigmoid(gate) -> half agh[T][NH][HD].
@@ -1601,7 +2382,13 @@ void k_swa_prep_verify_sparse(uniform PC_k_swa_prep_verify_sparse pc, uint3 _sv_
 // Uses MAX_T = 4 tiled across grid.y -> 48 TGs for T=5..8, 6.3 KiB TG SRAM, ZERO register spills!
 #ifndef INK_DECLS_ONLY
 struct PC_k_attn_swa_tiered_verify_t { uint64_t _p0; uint8_t* PB; float* A; uint8_t* SWA_INNER; uint64_t _p4; TieredSwaChunkAttnArgs* a; half* SWA_INNER_SC; uint* META; uint* SWA_OUTER_COMP; half* SWA_OUTER_SC; uint64_t _p10; half* SWA_VER; };
-void k_attn_swa_tiered_verify_t<let MAX_T : int>(PC_k_attn_swa_tiered_verify_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_attn_swa_tiered_verify_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_swa_tiered_verify_4(uniform PC_k_attn_swa_tiered_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     uint8_t* SWA_INNER = pc.SWA_INNER;
@@ -1914,15 +2701,331 @@ void k_attn_swa_tiered_verify_t<let MAX_T : int>(PC_k_attn_swa_tiered_verify_t p
         out_[oi] = half((O / L) * sigm(float(gate[oi])));
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_swa_tiered_verify_8(uniform PC_k_attn_swa_tiered_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint8_t* SWA_INNER = pc.SWA_INNER;
+    TieredSwaChunkAttnArgs* a = pc.a;
+    half* SWA_INNER_SC = pc.SWA_INNER_SC;
+    uint* META = pc.META;
+    uint* SWA_OUTER_COMP = pc.SWA_OUTER_COMP;
+    half* SWA_OUTER_SC = pc.SWA_OUTER_SC;
+    half* SWA_VER = pc.SWA_VER;
+    uint2 tgp = _sv_gid.xy;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+    static groupshared half o_in[MAX_T][HD];
+    static groupshared float m_in_tot[MAX_T]; static groupshared float l_in_tot[MAX_T];
+    static groupshared float wht_sh[128];
+
+    const uint H = tgp.x, t0 = tgp.y * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint first_pos = (a.p0 + 1u > (uint) EXT) ? (a.p0 + 1u - (uint) EXT) : 0u;
+
+    const uint in_a = max(first_pos, a.old_inner_p0);
+    const uint n_old_in = (a.p0 > in_a) ? (a.p0 - in_a) : 0u;
+    const uint n_exact = n_old_in + t0 + T;
+    const uint out_end = min(a.p0, a.old_inner_p0);
+    const uint n_outer = (first_pos < out_end) ? (out_end - first_pos) : 0u;
+
+    uint* inner_pt = META + a.inner_pt_off;
+    uint* outer_pt = META + a.outer_pt_off;
+    const uint64_t ver_slot_off = (uint64_t) a.slot_idx * (2ul * NKV * VER_MAX_T * HD);
+    half* VER_SLOT = SWA_VER + ver_slot_off;
+
+    half* qp = (half*) (A + a.qp_off);
+    for (uint t = 0u; t < T; t++) {
+        const uint gt = t0 + t;
+        tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+        if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+        if (tid == 0) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float* relb = (float*) (PB + a.relbias_w);
+    const uint kk = lane / 4, pp = lane % 4;
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f;
+    }
+
+    // ---- Pass 1: Prior SWA_INNER [in_a .. p0) + Verify SWA_VER [p0 .. p0 + t0 + T - 1] ----
+    for (uint jb = sg * 8u; jb < n_exact; jb += 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_exact;
+        const uint jc = min(j, max(n_exact, 1u) - 1u);
+        const bool is_cur = jc >= n_old_in;
+        const uint p = is_cur ? (a.p0 + (jc - n_old_in)) : (in_a + jc);
+        uint pid = 0u, boff = 0u;
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            if (is_cur) {
+                const uint c_idx = jc - n_old_in;
+                half4* kr = (half4*) (VER_SLOT + (((0ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) c_idx) * HD) + pp * 32u);
+                for (int c = 0; c < 8; c++) {
+                    const float4 kf = float4(kr[c]);
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
+                }
+            } else {
+                pid = inner_pt[(p / KV_BLK) % SWA_INNER_BLKS];
+                boff = p % KV_BLK;
+                const uint64_t ivk = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 0u, boff);
+                if (a.inner_fp16 != 0u) {
+                    half4* kr = (half4*) (((half*) SWA_INNER) + ivk * HD + pp * 32u);
+                    for (int c = 0; c < 8; c++) {
+                        const float4 kf = float4(kr[c]);
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
+                    }
+                } else {
+                    int8_t4* kr = (int8_t4*) (((int8_t*) SWA_INNER) + ivk * HD + pp * 32u);
+                    const float ks = float(SWA_INNER_SC[ivk]);
+                    for (int c = 0; c < 8; c++) {
+                        const float4 kf = float4(int8_t4(kr[c])) * ks;
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
+                    }
+                }
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint qp_pos = a.p0 + t0 + t;
+                    if (p <= qp_pos) {
+                        const uint d = qp_pos - p;
+                        if (d < EXT) {
+                            const float4 bb = (*((float4*) (relb + d * NREL + pp * 4u)));
+                            acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4])), 0), bb);
+                        }
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const uint qp_pos = a.p0 + t0 + t;
+                const bool vt = jvalid && (p <= qp_pos) && ((qp_pos - p) < (uint) EXT);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        if (a.inner_fp16 == 0u && jvalid && !is_cur) {
+            const uint64_t ivv = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 1u, boff);
+            const float vsc = float(SWA_INNER_SC[ivv]);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) pr[t] *= vsc;
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_exact) break;
+            float4 v;
+            if (jq >= n_old_in) {
+                const uint c_idx = jq - n_old_in;
+                v = float4((*((half4*) (VER_SLOT + (((1ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) c_idx) * HD) + lane * 4u))));
+            } else {
+                const uint pq = in_a + jq;
+                const uint qpid = inner_pt[(pq / KV_BLK) % SWA_INNER_BLKS];
+                const uint64_t ivv = swa_inner_vec_idx(qpid, a.inner_cap, a.slot_idx, g, 1u, pq % KV_BLK);
+                if (a.inner_fp16 != 0u) {
+                    v = float4((*((half4*) (((half*) SWA_INNER) + ivv * HD + lane * 4u))));
+                } else {
+                    v = float4(int8_t4((*((int8_t4*) (((int8_t*) SWA_INNER) + ivv * HD + lane * 4u)))));
+                }
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+        }
+    }
+
+    if (lane == 0) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint t = 0u; t < T; t++) {
+        float Mi = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) Mi = max(Mi, ms_[s2][t]);
+        float Li = 0.0f, Oi = 0.0f;
+        if (Mi > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - Mi) * ls_[s2][t];
+                    Li += wl;
+                    Oi += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        o_in[t][tid] = half((Li > 0.0f) ? (Oi / Li) : 0.0f);
+        if (tid == 0) { m_in_tot[t] = Mi; l_in_tot[t] = Li; }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    half * out_ = (half *) (A + a.out_off);
+    half* gate = (half*) (A + a.gate_off);
+
+    if (n_outer == 0u) {
+        for (uint t = 0u; t < T; t++) {
+            const float Mi = m_in_tot[t];
+            const float M = (Mi > SPARSE_NEG_THR) ? max(0.0f, Mi) : 0.0f;
+            const float wi = (Mi > SPARSE_NEG_THR) ? (exp(Mi - M) * l_in_tot[t]) : 0.0f;
+            const float L = exp(-M) + wi;
+            const float O = wi * float(o_in[t][tid]);
+            const uint64_t oi = (uint64_t) (t0 + t) * (NH * HD) + H * HD + tid;
+            out_[oi] = half((O / L) * sigm(float(gate[oi])));
+        }
+        return;
+    }
+
+    // ---- Pass 2: Prior WHT-K2V2 SWA_OUTER [first_pos .. out_end) (read ONCE per 4-query tile!) ----
+    const float sign = rademacher_sign(100u + a.slot_idx, g, tid);
+    for (uint t = 0u; t < T; t++) {
+        const float qr = wht128_tg(sign * float(tgv_ld1(__getAddress(qs4[t][0]), tid)), tid, sg, lane, __getAddress(wht_sh[0]));
+        tgv_st1(__getAddress(qs4[t][0]), tid, half(qr));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+    for (uint jb = sg * 8u; jb < n_outer; jb += 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_outer;
+        const uint p = first_pos + min(j, n_outer - 1u);
+        const uint pid = outer_pt[(p / KV_BLK) % SWA_OUTER_BLKS];
+        const uint boff = p % KV_BLK;
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            const uint64_t ovk = comp_vec_idx(pid, a.outer_cap, a.slot_idx, g, 0u, boff, KV_BLK);
+            dot_wht_k32_1h<MAX_T>(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovk * 8ul, ovk, pp, __getAddress(qs4[0]), T, acc);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint d = (a.p0 + t0 + t) - p;
+                    if (d < EXT) {
+                        const float4 bb = (*((float4*) (relb + d * NREL + pp * 4u)));
+                        acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4])), 0), bb);
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (((a.p0 + t0 + t) - p) < (uint) EXT);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_outer) break;
+            const uint pq = first_pos + jq;
+            const uint qpid = outer_pt[(pq / KV_BLK) % SWA_OUTER_BLKS];
+            const uint64_t ovv = comp_vec_idx(qpid, a.outer_cap, a.slot_idx, g, 1u, pq % KV_BLK, KV_BLK);
+            const float4 v = load_wht_v4(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovv * 8ul, ovv, lane);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+        }
+    }
+
+    if (lane == 0) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint t = 0u; t < T; t++) {
+        float Mo = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) Mo = max(Mo, ms_[s2][t]);
+        float Lo = 0.0f, Oo_rot = 0.0f;
+        if (Mo > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - Mo) * ls_[s2][t];
+                    Lo += wl;
+                    Oo_rot += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        const float Oo_unrot = sign * wht128_tg(Oo_rot, tid, sg, lane, __getAddress(wht_sh[0]));
+        const float Mi = m_in_tot[t];
+        float M = 0.0f;
+        if (Mi > SPARSE_NEG_THR) M = max(M, Mi);
+        if (Mo > SPARSE_NEG_THR) M = max(M, Mo);
+        const float wi = (Mi > SPARSE_NEG_THR) ? (exp(Mi - M) * l_in_tot[t]) : 0.0f;
+        const float wo = (Mo > SPARSE_NEG_THR) ? exp(Mo - M) : 0.0f;
+        const float L = exp(-M) + wi + wo * Lo;
+        const float O = wi * float(o_in[t][tid]) + wo * Oo_unrot;
+        const uint64_t oi = (uint64_t) (t0 + t) * (NH * HD) + H * HD + tid;
+        out_[oi] = half((O / L) * sigm(float(gate[oi])));
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_swa_tiered_verify_4(uniform PC_k_attn_swa_tiered_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_swa_tiered_verify_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_swa_tiered_verify_4: emitted with template kernel k_attn_swa_tiered_verify_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_swa_tiered_verify_8(uniform PC_k_attn_swa_tiered_verify_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_swa_tiered_verify_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_swa_tiered_verify_8: emitted with template kernel k_attn_swa_tiered_verify_t
 
 
 // Post-accept commit of path[0..n_acc) from SWA_VER[40][2][NKV][8][HD] into Sparse SWA_INNER across ALL 40 SWA slots.
@@ -1990,7 +3093,13 @@ void k_swa_commit_verify_sparse(uniform PC_k_swa_commit_verify_sparse pc, uint3 
 // Takes GemmHArgs where tile_start counts nrows.div_ceil(8). Grid: (total_tiles, 1, 1), TG = 128 (4 SGs x 2 rows).
 #ifndef INK_DECLS_ONLY
 struct PC_k_mv_t_q4k_fast { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; GemmHArgs* args; };
-void k_mv_t_q4k_fast<let NT : int>(PC_k_mv_t_q4k_fast pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mv_t_q4k_fast<NT>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NT (1)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q4k_fast_1(uniform PC_k_mv_t_q4k_fast pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     uint8_t* PB = pc.PB;
     float* A = pc.A;
@@ -2074,15 +3183,102 @@ void k_mv_t_q4k_fast<let NT : int>(PC_k_mv_t_q4k_fast pc, uint3 _sv_gid, uint _s
         }
     }
 }
+#undef NT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NT (2)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_q4k_fast_2(uniform PC_k_mv_t_q4k_fast pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    GemmHArgs* args = pc.args;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    uint si = 0u;
+    while (si + 1u < args.nseg && tg >= args.seg[si + 1u].tile_start) si++;
+    HSeg* S = &(args.seg[si]);
+    const uint row0 = ((tg - S.tile_start) * 4u + sg) * 2u;
+    if (row0 >= S.nrows) return;
+
+    const uint64_t wbase = (uint64_t(S.w_hi) << 32) | uint64_t(S.w_lo);
+    uint8_t* base = (S.wsrc ? PB : W) + wbase;
+    uint8_t* wp[2] = {
+        base + (uint64_t) row0 * S.row_bytes,
+        base + (uint64_t) min(row0 + 1u, S.nrows - 1u) * S.row_bytes,
+    };
+    half* X = (half*) (A + S.xh_off);
+    const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    const int nb = (int) (S.K / 256u);
+    float sumf[2][NT];
+    for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
+
+    for (int ib = ix; ib < nb; ib += 4) {
+        float yl[NT][16], yh[NT][16];
+        float4 sumy[NT];
+        const uint xoff = (uint) (ib * 256 + 64 * iq + 8 * ir);
+        for (int t = 0; t < NT; t++) {
+            half* y4 = X + (uint64_t) t * S.K + xoff;
+            float4 sy = float4(0.0f);
+            for (int i = 0; i < 8; ++i) {
+                yl[t][i + 0] = float(y4[i + 0]);   sy[0] += yl[t][i + 0];
+                yl[t][i + 8] = float(y4[i + 32]);  sy[1] += yl[t][i + 8];
+                yh[t][i + 0] = float(y4[i + 128]); sy[2] += yh[t][i + 0];
+                yh[t][i + 8] = float(y4[i + 160]); sy[3] += yh[t][i + 8];
+            }
+            sumy[t] = sy;
+        }
+        for (int r = 0; r < 2; ++r) {
+            block_q4_K* b = (block_q4_K*) wp[r] + ib;
+            uint16_t* sc = (uint16_t*) (&b->scales[0]) + iq;
+            uint16_t* q1 = (uint16_t*) (&b->qs[0]) + 16 * iq + 4 * ir;
+            uint16_t* q2 = q1 + 32;
+            uint16_t sc16[4]; 
+            sc16[0] = sc[0] & 0x3f3f; sc16[1] = sc[2] & 0x3f3f;
+            sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+            sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
+            const float bd = float(b->d), bdm = float(b->dmin);
+            for (int t = 0; t < NT; t++) {
+                float4 acc1 = float4(0.0f), acc2 = float4(0.0f);
+                for (int i = 0; i < 4; ++i) {
+                    const uint u1 = q1[i], u2 = q2[i];
+                    acc1[0] += yl[t][2 * i + 0] * (u1 & 0x000F);
+                    acc1[1] += yl[t][2 * i + 1] * (u1 & 0x0F00);
+                    acc1[2] += yl[t][2 * i + 8] * (u1 & 0x00F0);
+                    acc1[3] += yl[t][2 * i + 9] * (u1 & 0xF000);
+                    acc2[0] += yh[t][2 * i + 0] * (u2 & 0x000F);
+                    acc2[1] += yh[t][2 * i + 1] * (u2 & 0x0F00);
+                    acc2[2] += yh[t][2 * i + 8] * (u2 & 0x00F0);
+                    acc2[3] += yh[t][2 * i + 9] * (u2 & 0xF000);
+                }
+                sumf[r][t] += bd * ((acc1[0] + (1.f / 256.f) * acc1[1]) * SC8(0) +
+                                    (acc1[2] + (1.f / 256.f) * acc1[3]) * SC8(1) * (1.f / 16.f) +
+                                    (acc2[0] + (1.f / 256.f) * acc2[1]) * SC8(4) +
+                                    (acc2[2] + (1.f / 256.f) * acc2[3]) * SC8(5) * (1.f / 16.f)) -
+                              bdm * (sumy[t][0] * SC8(2) + sumy[t][1] * SC8(3) + sumy[t][2] * SC8(6) + sumy[t][3] * SC8(7));
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) {
+        const uint row = row0 + (uint) r;
+        for (int t = 0; t < NT; t++) {
+            const float y = simd_sum(sumf[r][t]);
+            if (lane == 0 && row < S.nrows) {
+                if (S.hout != 0u) ((half *) (A + S.out_off))[(uint64_t) t * S.ldo + row] = half(y);
+                else A[S.out_off + (uint64_t) t * S.ldo + row] = y;
+            }
+        }
+    }
+}
+#undef NT
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q4k_fast_1(uniform PC_k_mv_t_q4k_fast pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q4k_fast<1>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q4k_fast_1: emitted with template kernel k_mv_t_q4k_fast
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_q4k_fast_2(uniform PC_k_mv_t_q4k_fast pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_q4k_fast<2>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_q4k_fast_2: emitted with template kernel k_mv_t_q4k_fast
 
 
 // Zero-spill bitwise 4-superblock-MLP small-T dense matvec (Q4_K / Q6_K / Q8_0 / BF16) for QKV & WO!
@@ -2136,7 +3332,13 @@ void k_mv_t_q4k_fast<let NT : int>(PC_k_mv_t_q4k_fast pc, uint3 _sv_gid, uint _s
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_mv_t_bw { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; GemmHArgs* args; };
-void k_mv_t_bw<let MAX_T : int>(PC_k_mv_t_bw pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mv_t_bw<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_bw_4(uniform PC_k_mv_t_bw pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     uint8_t* PB = pc.PB;
     float* A = pc.A;
@@ -2251,18 +3453,136 @@ void k_mv_t_bw<let MAX_T : int>(PC_k_mv_t_bw pc, uint3 _sv_gid, uint _sv_tid, ui
         BW_STORE(4u, s4); BW_STORE(5u, s5); BW_STORE(6u, s6); BW_STORE(7u, s7);
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mv_t_bw_8(uniform PC_k_mv_t_bw pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    GemmHArgs* args = pc.args;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    uint si = 0u;
+    while (si + 1u < args.nseg && tg >= args.seg[si + 1u].tile_start) si++;
+    HSeg* S = &(args.seg[si]);
+    const uint row = (tg - S.tile_start) * 4u + sg;
+    if (row >= S.nrows) return;
+    const uint T = min(args.T, (uint) MAX_T);
+    if (T == 0u) return;
+
+    const uint64_t wbase = (uint64_t(S.w_hi) << 32) | uint64_t(S.w_lo);
+    uint8_t* rowp = (S.wsrc ? PB : W) + wbase + (uint64_t) row * S.row_bytes;
+    half* X = (half*) (A + S.xh_off);
+
+    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    float s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+    const uint t1 = min(1u, T - 1u), t2 = min(2u, T - 1u), t3 = min(3u, T - 1u);
+    const uint t4 = min(4u, T - 1u), t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
+
+    if (S.wtype == 12u) {
+        const int ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+        const int nb = (int) (S.K / 256u);
+        if (MAX_T <= 4) {
+            if (T == 1u) {
+                for (int ib = ix; ib < nb; ib += 4) { BW_Q4K_LOAD; BW_Q4K_ACC(0u, s0); }
+            } else if (T == 2u) {
+                for (int ib = ix; ib < nb; ib += 4) { BW_Q4K_LOAD; BW_Q4K_ACC(0u, s0); BW_Q4K_ACC(1u, s1); }
+            } else {
+                for (int ib = ix; ib < nb; ib += 4) { BW_Q4K_LOAD; BW_Q4K_ACC(0u, s0); BW_Q4K_ACC(1u, s1); BW_Q4K_ACC(2u, s2); BW_Q4K_ACC(t3, s3); }
+            }
+        } else {
+            for (int ib = ix; ib < nb; ib += 4) {
+                BW_Q4K_LOAD;
+                BW_Q4K_ACC(0u, s0); BW_Q4K_ACC(1u, s1); BW_Q4K_ACC(2u, s2); BW_Q4K_ACC(3u, s3);
+                BW_Q4K_ACC(t4, s4); BW_Q4K_ACC(t5, s5); BW_Q4K_ACC(t6, s6); BW_Q4K_ACC(t7, s7);
+            }
+        }
+    } else if (S.wtype == 14u) {
+        block_q6_K* wb = (block_q6_K*) rowp;
+        const uint n = lane >> 4, g = (lane >> 2) & 3u, sub = lane & 3u, l0 = sub * 8u;
+        const uint sh4 = (g >> 1) * 4u, sh2 = g * 2u;
+        const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+        const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+        const uint qh_off = 32u * n + l0;
+        const uint x_in_blk = 128u * n + 32u * g + l0;
+        const int nb = (int) (S.K / 256u);
+        for (int ib = 0; ib < nb; ib++) {
+            block_q6_K* b = wb + ib;
+            const float df = float(b->d) * float(b->scales[sc_idx]);
+            const uint16_t4 ql4 = uint16_t4((*((uint16_t4*) ((&b->ql[0]) + ql_off))));
+            const uint16_t4 qh4 = uint16_t4((*((uint16_t4*) ((&b->qh[0]) + qh_off))));
+            const uint4 l0u = uint4(ql4.x & 0xFFu, ql4.x >> 8, ql4.y & 0xFFu, ql4.y >> 8);
+            const uint4 l1u = uint4(ql4.z & 0xFFu, ql4.z >> 8, ql4.w & 0xFFu, ql4.w >> 8);
+            const uint4 h0u = uint4(qh4.x & 0xFFu, qh4.x >> 8, qh4.y & 0xFFu, qh4.y >> 8);
+            const uint4 h1u = uint4(qh4.z & 0xFFu, qh4.z >> 8, qh4.w & 0xFFu, qh4.w >> 8);
+            const float4 w0 = float4(int4(((l0u >> sh4) & 0xFu) | (((h0u >> sh2) & 3u) << 4)) - 32) * df;
+            const float4 w1 = float4(int4(((l1u >> sh4) & 0xFu) | (((h1u >> sh2) & 3u) << 4)) - 32) * df;
+            const uint xoff = (uint) ib * 256u + x_in_blk;
+            #define BW6_ACC(ti, sf) do { half* xt = X + (uint64_t) (ti) * S.K + xoff; (sf) += dot(w0, float4((*((half4*) xt)))) + dot(w1, float4((*((half4*) (xt + 4u))))); } while (0)
+            if (MAX_T <= 4) {
+                BW6_ACC(0u, s0); if (T > 1u) BW6_ACC(t1, s1); if (T > 2u) BW6_ACC(t2, s2); if (T > 3u) BW6_ACC(t3, s3);
+            } else {
+                BW6_ACC(0u, s0); BW6_ACC(1u, s1); BW6_ACC(2u, s2); BW6_ACC(3u, s3);
+                BW6_ACC(t4, s4); BW6_ACC(t5, s5); BW6_ACC(t6, s6); BW6_ACC(t7, s7);
+            }
+            #undef BW6_ACC
+        }
+    } else if (S.wtype == 8u) {
+        const int nb = (int) (S.K / 32u);
+        for (int ib = lane; ib < nb; ib += 32) {
+            block_q8_0* bq = (block_q8_0*) rowp + ib;
+            const float d = float(bq->d);
+            int8_t4* q = (int8_t4*) (&bq->qs[0]);
+            const int8_t4 q0 = int8_t4(q[0]), q1 = int8_t4(q[1]), q2 = int8_t4(q[2]), q3 = int8_t4(q[3]);
+            const int8_t4 q4 = int8_t4(q[4]), q5 = int8_t4(q[5]), q6 = int8_t4(q[6]), q7 = int8_t4(q[7]);
+            #define BW8_ACC(ti, sf) do { half4* xp = (half4*) (X + (uint64_t) (ti) * S.K + (uint64_t) ib * 32ul); (sf) += (dot(float4(xp[0]), float4(q0)) + dot(float4(xp[1]), float4(q1)) + dot(float4(xp[2]), float4(q2)) + dot(float4(xp[3]), float4(q3)) + dot(float4(xp[4]), float4(q4)) + dot(float4(xp[5]), float4(q5)) + dot(float4(xp[6]), float4(q6)) + dot(float4(xp[7]), float4(q7))) * d; } while (0)
+            if (MAX_T <= 4) {
+                BW8_ACC(0u, s0); if (T > 1u) BW8_ACC(t1, s1); if (T > 2u) BW8_ACC(t2, s2); if (T > 3u) BW8_ACC(t3, s3);
+            } else {
+                BW8_ACC(0u, s0); BW8_ACC(1u, s1); BW8_ACC(2u, s2); BW8_ACC(3u, s3);
+                BW8_ACC(t4, s4); BW8_ACC(t5, s5); BW8_ACC(t6, s6); BW8_ACC(t7, s7);
+            }
+            #undef BW8_ACC
+        }
+    } else if (S.wtype == 30u) {
+        uint16_t* wp = (uint16_t*) rowp;
+        for (uint k = lane * 8u; k < S.K; k += 256u) {
+            const uint16_t4 a4 = (*((uint16_t4*) (wp + k)));
+            const uint16_t4 b4 = (*((uint16_t4*) (wp + k + 4u)));
+            const float4 wa = float4(bf16f(a4.x), bf16f(a4.y), bf16f(a4.z), bf16f(a4.w));
+            const float4 wb = float4(bf16f(b4.x), bf16f(b4.y), bf16f(b4.z), bf16f(b4.w));
+            #define BWB_ACC(ti, sf) do { half* xt = X + (uint64_t) (ti) * S.K + k; (sf) += dot(wa, float4((*((half4*) xt)))) + dot(wb, float4((*((half4*) (xt + 4u))))); } while (0)
+            if (MAX_T <= 4) {
+                BWB_ACC(0u, s0); if (T > 1u) BWB_ACC(t1, s1); if (T > 2u) BWB_ACC(t2, s2); if (T > 3u) BWB_ACC(t3, s3);
+            } else {
+                BWB_ACC(0u, s0); BWB_ACC(1u, s1); BWB_ACC(2u, s2); BWB_ACC(3u, s3);
+                BWB_ACC(t4, s4); BWB_ACC(t5, s5); BWB_ACC(t6, s6); BWB_ACC(t7, s7);
+            }
+            #undef BWB_ACC
+        }
+    }
+    if (MAX_T <= 4) {
+        BW_STORE(0u, s0); if (T > 1u) BW_STORE(1u, s1); if (T > 2u) BW_STORE(2u, s2); if (T > 3u) BW_STORE(3u, s3);
+    } else {
+        BW_STORE(0u, s0); BW_STORE(1u, s1); BW_STORE(2u, s2); BW_STORE(3u, s3);
+        BW_STORE(4u, s4); BW_STORE(5u, s5); BW_STORE(6u, s6); BW_STORE(7u, s7);
+    }
+}
+#undef MAX_T
 #endif
 
 #undef BW_Q4K_LOAD
 #undef BW_Q4K_ACC
 #undef BW_STORE
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_bw_4(uniform PC_k_mv_t_bw pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_bw<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_bw_4: emitted with template kernel k_mv_t_bw
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mv_t_bw_8(uniform PC_k_mv_t_bw pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mv_t_bw<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_mv_t_bw_8: emitted with template kernel k_mv_t_bw
 
 
 // High-occupancy 1-SG / BM=16 / MT=8 / BK=32 Metal 4 Tensor-Core GEMM for ALL small-T (1 <= T <= 8)!
@@ -5580,7 +6900,13 @@ void dot_wht_k32_1h_h4<let MAX_T : int>(uint* KV_COMP, half* KV_SCALES, uint bit
 // Single-tile for ALL T = 1..8 (MAX_T = 4 for T <= 4, MAX_T = 8 for T = 5..8 -> eliminates T=4->5 2x KV cliff!).
 #ifndef INK_DECLS_ONLY
 struct PC_k_attn_swa_tiered_verify_sk_t { uint64_t _p0; uint8_t* PB; float* A; uint8_t* SWA_INNER; uint64_t _p4; SwaVerifyGqaArgs* a; half* SWA_INNER_SC; uint* META; uint* SWA_OUTER_COMP; half* SWA_OUTER_SC; uint64_t _p10; half* SWA_VER; };
-void k_attn_swa_tiered_verify_sk_t<let MAX_T : int>(PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_attn_swa_tiered_verify_sk_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_swa_tiered_verify_sk_4(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     uint8_t* SWA_INNER = pc.SWA_INNER;
@@ -5891,26 +7217,661 @@ void k_attn_swa_tiered_verify_sk_t<let MAX_T : int>(PC_k_attn_swa_tiered_verify_
         Ph[4u + tid] = O;
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (6)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_swa_tiered_verify_sk_6(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint8_t* SWA_INNER = pc.SWA_INNER;
+    SwaVerifyGqaArgs* a = pc.a;
+    half* SWA_INNER_SC = pc.SWA_INNER_SC;
+    uint* META = pc.META;
+    uint* SWA_OUTER_COMP = pc.SWA_OUTER_COMP;
+    half* SWA_OUTER_SC = pc.SWA_OUTER_SC;
+    half* SWA_VER = pc.SWA_VER;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint nsplit = max(a.nsplit, 1u);
+
+    const uint first_pos = (a.p0 + 1u > (uint) EXT) ? (a.p0 + 1u - (uint) EXT) : 0u;
+    const uint in_a = max(first_pos, a.old_inner_p0);
+    const uint n_old_in = (a.p0 > in_a) ? (a.p0 - in_a) : 0u;
+    const uint n_exact = n_old_in + a.T;
+    const uint out_end = min(a.p0, a.old_inner_p0);
+    const uint n_outer = (first_pos < out_end) ? (out_end - first_pos) : 0u;
+
+    half* qp = (half*) (A + a.qp_off);
+    uint gt_anc[MAX_T], gt_dep[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        const uint gt = min(t0 + t, a.T - 1u);
+        gt_anc[t] = ver_tree_anc(a.anc_mask_lo, a.anc_mask_hi, gt);
+        gt_dep[t] = ver_tree_dep(a.depth_lo, a.depth_hi, gt);
+        if (t < T) {
+            tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+            if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+            if (tid == 0u) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint* inner_pt = META + a.inner_pt_off;
+    uint* outer_pt = META + a.outer_pt_off;
+    float* relb = (float*) (PB + a.relbias_w);
+    const uint64_t ver_slot_off = (uint64_t) a.slot_idx * (2ul * NKV * VER_MAX_T * HD);
+    half* VER_SLOT = SWA_VER + ver_slot_off;
+
+    const uint kk = lane >> 2, pp = lane & 3u;
+
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    // ---- Pass 1: Inner + Verify (ZERO TG barriers inside loop!) ----
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_exact; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_exact;
+        const uint jc = min(j, max(n_exact, 1u) - 1u);
+        const bool is_cur = jc >= n_old_in;
+        const uint c_idx = is_cur ? (jc - n_old_in) : 0u;
+        const uint p = is_cur ? 0u : (in_a + jc);
+        uint pid = 0u, boff = 0u;
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            if (is_cur) {
+                half4* kr = (half4*) (VER_SLOT + (((0ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) c_idx) * HD) + (uint) pp * 32u);
+                half4 hh[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                [unroll]
+                for (int c = 0; c < 8; c++) {
+                    const half4 kh = kr[c];
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                }
+                const uint c_dep = ver_tree_dep(a.depth_lo, a.depth_hi, c_idx);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        acc[t] = (float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w));
+                        if (((gt_anc[t] >> c_idx) & 1u) != 0u) {
+                            const uint d = gt_dep[t] - c_dep;
+                            if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                        }
+                    }
+                }
+            } else {
+                pid = inner_pt[(p / KV_BLK) % SWA_INNER_BLKS];
+                boff = p % KV_BLK;
+                const uint64_t ivk = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 0u, boff);
+                half4 hh[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                float ks = 1.0f;
+                if (a.inner_fp16 != 0u) {
+                    half4* kr = (half4*) (((half*) SWA_INNER) + ivk * HD + (uint) pp * 32u);
+                    [unroll]
+                    for (int c = 0; c < 8; c++) {
+                        const half4 kh = kr[c];
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                    }
+                } else {
+                    int8_t4* kr = (int8_t4*) (((int8_t*) SWA_INNER) + ivk * HD + (uint) pp * 32u);
+                    ks = float(SWA_INNER_SC[ivk]);
+                    [unroll]
+                    for (int c = 0; c < 8; c++) {
+                        const half4 kh = half4(int8_t4(kr[c]));
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                    }
+                }
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        acc[t] = ((float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w))) * ks;
+                        const uint d = (a.p0 + gt_dep[t]) - p;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (is_cur ? (((gt_anc[t] >> c_idx) & 1u) != 0u) : (((a.p0 + gt_dep[t]) - p) < (uint) EXT));
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        if (a.inner_fp16 == 0u && jvalid && !is_cur) {
+            const uint64_t ivv = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 1u, boff);
+            const float vsc = float(SWA_INNER_SC[ivv]);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) pr[t] *= vsc;
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_exact) break;
+            float4 v;
+            if (jq >= n_old_in) {
+                const uint qi = jq - n_old_in;
+                v = float4((*((half4*) (VER_SLOT + (((1ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) qi) * HD) + (uint) lane * 4u))));
+            } else {
+                const uint pq = in_a + jq;
+                const uint qpid = inner_pt[(pq / KV_BLK) % SWA_INNER_BLKS];
+                const uint64_t ivv = swa_inner_vec_idx(qpid, a.inner_cap, a.slot_idx, g, 1u, pq % KV_BLK);
+                if (a.inner_fp16 != 0u) v = float4((*((half4*) (((half*) SWA_INNER) + ivv * HD + (uint) lane * 4u))));
+                else v = float4(int8_t4((*((int8_t4*) (((int8_t*) SWA_INNER) + ivv * HD + (uint) lane * 4u)))));
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t stride_p = HD + 4u;
+    const uint64_t half_p = (uint64_t) a.T * NH * nsplit * stride_p;
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+
+    if (n_outer == 0u) {
+        for (uint t = 0u; t < T; t++) {
+            float * Ph = A + a.part_off + half_p + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+            if (tid == 0u) { Ph[0] = SPARSE_NEG_INF; Ph[1] = 0.0f; }
+            Ph[4u + tid] = 0.0f;
+        }
+        return;
+    }
+
+    // ---- Pass 2: Outer WHT-K2V2 (1-SG wht128_sg Q rotate + ZERO TG barriers inside loop!) ----
+    if (sg == 0u) {
+        const float4 sign4 = rademacher_sign4(100u + a.slot_idx, g, lane);
+        for (uint t = 0u; t < T; t++) qs4[t][lane] = half4(wht128_sg(sign4 * float4(qs4[t][lane]), lane));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_outer; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_outer;
+        const uint p = first_pos + min(j, n_outer - 1u);
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            const uint pid = outer_pt[(p / KV_BLK) % SWA_OUTER_BLKS];
+            const uint64_t ovk = comp_vec_idx(pid, a.outer_cap, a.slot_idx, g, 0u, p % KV_BLK, KV_BLK);
+            dot_wht_k32_1h_h4<MAX_T>(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovk * 8ul, ovk, pp, __getAddress(qs4[0]), T, acc);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint d = (a.p0 + gt_dep[t]) - p;
+                    if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (((a.p0 + gt_dep[t]) - p) < (uint) EXT);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_outer) break;
+            const uint pq = first_pos + jq;
+            const uint qpid = outer_pt[(pq / KV_BLK) % SWA_OUTER_BLKS];
+            const uint64_t ovv = comp_vec_idx(qpid, a.outer_cap, a.slot_idx, g, 1u, pq % KV_BLK, KV_BLK);
+            const float4 v = load_wht_v4(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovv * 8ul, ovv, lane);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + half_p + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+}
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_swa_tiered_verify_sk_8(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint8_t* SWA_INNER = pc.SWA_INNER;
+    SwaVerifyGqaArgs* a = pc.a;
+    half* SWA_INNER_SC = pc.SWA_INNER_SC;
+    uint* META = pc.META;
+    uint* SWA_OUTER_COMP = pc.SWA_OUTER_COMP;
+    half* SWA_OUTER_SC = pc.SWA_OUTER_SC;
+    half* SWA_VER = pc.SWA_VER;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint nsplit = max(a.nsplit, 1u);
+
+    const uint first_pos = (a.p0 + 1u > (uint) EXT) ? (a.p0 + 1u - (uint) EXT) : 0u;
+    const uint in_a = max(first_pos, a.old_inner_p0);
+    const uint n_old_in = (a.p0 > in_a) ? (a.p0 - in_a) : 0u;
+    const uint n_exact = n_old_in + a.T;
+    const uint out_end = min(a.p0, a.old_inner_p0);
+    const uint n_outer = (first_pos < out_end) ? (out_end - first_pos) : 0u;
+
+    half* qp = (half*) (A + a.qp_off);
+    uint gt_anc[MAX_T], gt_dep[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        const uint gt = min(t0 + t, a.T - 1u);
+        gt_anc[t] = ver_tree_anc(a.anc_mask_lo, a.anc_mask_hi, gt);
+        gt_dep[t] = ver_tree_dep(a.depth_lo, a.depth_hi, gt);
+        if (t < T) {
+            tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+            if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+            if (tid == 0u) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint* inner_pt = META + a.inner_pt_off;
+    uint* outer_pt = META + a.outer_pt_off;
+    float* relb = (float*) (PB + a.relbias_w);
+    const uint64_t ver_slot_off = (uint64_t) a.slot_idx * (2ul * NKV * VER_MAX_T * HD);
+    half* VER_SLOT = SWA_VER + ver_slot_off;
+
+    const uint kk = lane >> 2, pp = lane & 3u;
+
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    // ---- Pass 1: Inner + Verify (ZERO TG barriers inside loop!) ----
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_exact; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_exact;
+        const uint jc = min(j, max(n_exact, 1u) - 1u);
+        const bool is_cur = jc >= n_old_in;
+        const uint c_idx = is_cur ? (jc - n_old_in) : 0u;
+        const uint p = is_cur ? 0u : (in_a + jc);
+        uint pid = 0u, boff = 0u;
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            if (is_cur) {
+                half4* kr = (half4*) (VER_SLOT + (((0ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) c_idx) * HD) + (uint) pp * 32u);
+                half4 hh[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                [unroll]
+                for (int c = 0; c < 8; c++) {
+                    const half4 kh = kr[c];
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                }
+                const uint c_dep = ver_tree_dep(a.depth_lo, a.depth_hi, c_idx);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        acc[t] = (float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w));
+                        if (((gt_anc[t] >> c_idx) & 1u) != 0u) {
+                            const uint d = gt_dep[t] - c_dep;
+                            if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                        }
+                    }
+                }
+            } else {
+                pid = inner_pt[(p / KV_BLK) % SWA_INNER_BLKS];
+                boff = p % KV_BLK;
+                const uint64_t ivk = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 0u, boff);
+                half4 hh[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                float ks = 1.0f;
+                if (a.inner_fp16 != 0u) {
+                    half4* kr = (half4*) (((half*) SWA_INNER) + ivk * HD + (uint) pp * 32u);
+                    [unroll]
+                    for (int c = 0; c < 8; c++) {
+                        const half4 kh = kr[c];
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                    }
+                } else {
+                    int8_t4* kr = (int8_t4*) (((int8_t*) SWA_INNER) + ivk * HD + (uint) pp * 32u);
+                    ks = float(SWA_INNER_SC[ivk]);
+                    [unroll]
+                    for (int c = 0; c < 8; c++) {
+                        const half4 kh = half4(int8_t4(kr[c]));
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][pp * 8u + c], kh, hh[t]);
+                    }
+                }
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        acc[t] = ((float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w))) * ks;
+                        const uint d = (a.p0 + gt_dep[t]) - p;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (is_cur ? (((gt_anc[t] >> c_idx) & 1u) != 0u) : (((a.p0 + gt_dep[t]) - p) < (uint) EXT));
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        if (a.inner_fp16 == 0u && jvalid && !is_cur) {
+            const uint64_t ivv = swa_inner_vec_idx(pid, a.inner_cap, a.slot_idx, g, 1u, boff);
+            const float vsc = float(SWA_INNER_SC[ivv]);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) pr[t] *= vsc;
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_exact) break;
+            float4 v;
+            if (jq >= n_old_in) {
+                const uint qi = jq - n_old_in;
+                v = float4((*((half4*) (VER_SLOT + (((1ul * NKV + (uint64_t) g) * VER_MAX_T + (uint64_t) qi) * HD) + (uint) lane * 4u))));
+            } else {
+                const uint pq = in_a + jq;
+                const uint qpid = inner_pt[(pq / KV_BLK) % SWA_INNER_BLKS];
+                const uint64_t ivv = swa_inner_vec_idx(qpid, a.inner_cap, a.slot_idx, g, 1u, pq % KV_BLK);
+                if (a.inner_fp16 != 0u) v = float4((*((half4*) (((half*) SWA_INNER) + ivv * HD + (uint) lane * 4u))));
+                else v = float4(int8_t4((*((int8_t4*) (((int8_t*) SWA_INNER) + ivv * HD + (uint) lane * 4u)))));
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t stride_p = HD + 4u;
+    const uint64_t half_p = (uint64_t) a.T * NH * nsplit * stride_p;
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+
+    if (n_outer == 0u) {
+        for (uint t = 0u; t < T; t++) {
+            float * Ph = A + a.part_off + half_p + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+            if (tid == 0u) { Ph[0] = SPARSE_NEG_INF; Ph[1] = 0.0f; }
+            Ph[4u + tid] = 0.0f;
+        }
+        return;
+    }
+
+    // ---- Pass 2: Outer WHT-K2V2 (1-SG wht128_sg Q rotate + ZERO TG barriers inside loop!) ----
+    if (sg == 0u) {
+        const float4 sign4 = rademacher_sign4(100u + a.slot_idx, g, lane);
+        for (uint t = 0u; t < T; t++) qs4[t][lane] = half4(wht128_sg(sign4 * float4(qs4[t][lane]), lane));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_outer; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_outer;
+        const uint p = first_pos + min(j, n_outer - 1u);
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            const uint pid = outer_pt[(p / KV_BLK) % SWA_OUTER_BLKS];
+            const uint64_t ovk = comp_vec_idx(pid, a.outer_cap, a.slot_idx, g, 0u, p % KV_BLK, KV_BLK);
+            dot_wht_k32_1h_h4<MAX_T>(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovk * 8ul, ovk, pp, __getAddress(qs4[0]), T, acc);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                if (t < T) {
+                    const uint d = (a.p0 + gt_dep[t]) - p;
+                    if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (((a.p0 + gt_dep[t]) - p) < (uint) EXT);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_outer) break;
+            const uint pq = first_pos + jq;
+            const uint qpid = outer_pt[(pq / KV_BLK) % SWA_OUTER_BLKS];
+            const uint64_t ovv = comp_vec_idx(qpid, a.outer_cap, a.slot_idx, g, 1u, pq % KV_BLK, KV_BLK);
+            const float4 v = load_wht_v4(SWA_OUTER_COMP, SWA_OUTER_SC, 2u, ovv * 8ul, ovv, lane);
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + half_p + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_swa_tiered_verify_sk_4(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_swa_tiered_verify_sk_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_swa_tiered_verify_sk_4: emitted with template kernel k_attn_swa_tiered_verify_sk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_swa_tiered_verify_sk_6(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_swa_tiered_verify_sk_t<6>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_swa_tiered_verify_sk_6: emitted with template kernel k_attn_swa_tiered_verify_sk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_swa_tiered_verify_sk_8(uniform PC_k_attn_swa_tiered_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_swa_tiered_verify_sk_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_swa_tiered_verify_sk_8: emitted with template kernel k_attn_swa_tiered_verify_sk_t
 
 
 // Zero-Barrier Register-Direct Split-K Full WHT-KV4 Verify: Grid = (nsplit, NH, 1), TG = 128 (4 SGs).
 // Single-tile for ALL T = 1..8, sibling-safe via FULL_VER_COMP/FULL_VER_SC, zero-barrier v_mean4 skip!
 #ifndef INK_DECLS_ONLY
 struct PC_k_attn_wht_verify_sk_t { uint64_t _p0; uint8_t* PB; float* A; uint* KV_COMP; uint64_t _p4; WhtVerifyGqaArgs* a; half* KV_SCALES; uint* META; uint8_t* SUM_RAW; uint* AUX; uint64_t _p10; uint* FULL_VER_COMP; half* FULL_VER_SC; };
-void k_attn_wht_verify_sk_t<let MAX_T : int>(PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_attn_wht_verify_sk_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_wht_verify_sk_4(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     uint* KV_COMP = pc.KV_COMP;
@@ -6237,19 +8198,680 @@ void k_attn_wht_verify_sk_t<let MAX_T : int>(PC_k_attn_wht_verify_sk_t pc, uint3
         Ph[4u + tid] = O;
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (6)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_wht_verify_sk_6(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint* KV_COMP = pc.KV_COMP;
+    WhtVerifyGqaArgs* a = pc.a;
+    half* KV_SCALES = pc.KV_SCALES;
+    uint* META = pc.META;
+    uint8_t* SUM_RAW = pc.SUM_RAW;
+    uint* AUX = pc.AUX;
+    uint* FULL_VER_COMP = pc.FULL_VER_COMP;
+    half* FULL_VER_SC = pc.FULL_VER_SC;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint nsplit = max(a.nsplit, 1u);
+    const uint local_p0 = a.local_p0_page * a.page_toks;
+    const uint nfar = a.local_p0_page;
+    const uint n_old_local = (a.p0 > local_p0) ? (a.p0 - local_p0) : 0u;
+    const uint n_local = n_old_local + a.T;
+
+    half* qp = (half*) (A + a.qp_off);
+    uint gt_anc[MAX_T], gt_dep[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        const uint gt = min(t0 + t, a.T - 1u);
+        gt_anc[t] = ver_tree_anc(a.anc_mask_lo, a.anc_mask_hi, gt);
+        gt_dep[t] = ver_tree_dep(a.depth_lo, a.depth_hi, gt);
+        if (t < T) {
+            tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+            if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+            if (tid == 0u) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float* relb = (float*) (PB + a.relbias_w);
+    uint* local_pt = META + a.local_pt_off;
+    uint* far_pt   = META + a.far_pt_off;
+    uint* sum_pt   = META + a.sum_pt_off;
+    const uint64_t slot_sum_base = (uint64_t) a.slot_idx * (uint64_t) a.sum_pool_cap;
+    KvPageSummary* SUM  = (KvPageSummary*) SUM_RAW;
+    KvPageWht2* SUM2 = (KvPageWht2*) SUM_RAW;
+
+    const uint kb = kv_k_bits(a.kv_bits);
+    const uint vb = kv_v_bits(a.kv_bits);
+    const uint64_t kw = kv_words_per_vec(kb);
+    const uint64_t vw = kv_words_per_vec(vb);
+
+    const uint bg = g;
+    const uint hbit = a.slot_idx * NKV + g;
+    const bool is_ret = (a.use_topk != 0u && nfar > 0u)
+        ? (((AUX[a.head_mask_off + (hbit >> 5)] >> (hbit & 31u)) & 1u) != 0u)
+        : false;
+    const uint topk_cnt = is_ret ? AUX[a.topk_cnt_off + bg] : 0u;
+    uint* topk_idx = AUX + a.topk_off + (uint64_t) bg * a.topk_stride;
+    uint* ret_mask = AUX + a.ret_mask_off + (uint64_t) bg * a.mask_words;
+
+    const uint kk = lane >> 2, pp = lane & 3u;
+
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    // ---- Pass 1: Committed Local Window (KV_COMP) + Verify Tree Nodes (FULL_VER_COMP) ----
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_local; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_local;
+        const uint jc = min(j, max(n_local, 1u) - 1u);
+        const bool is_cur = jc >= n_old_local;
+        const uint c_idx = is_cur ? (jc - n_old_local) : 0u;
+        const uint p = is_cur ? 0u : (local_p0 + jc);
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            if (is_cur) {
+                const uint64_t fv_k = full_ver_vec_idx(a.slot_idx, 0u, g, c_idx);
+                dot_wht_k32_1h_h4<MAX_T>(FULL_VER_COMP, FULL_VER_SC, kb, fv_k * 16ul, fv_k, pp, __getAddress(qs4[0]), T, acc);
+                const uint c_dep = ver_tree_dep(a.depth_lo, a.depth_hi, c_idx);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T && (((gt_anc[t] >> c_idx) & 1u) != 0u)) {
+                        const uint d = gt_dep[t] - c_dep;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            } else {
+                const uint pid = local_pt[(p - local_p0) / a.page_toks];
+                const uint boff = p % a.page_toks;
+                const uint64_t kv_k = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks);
+                const uint64_t kw_k = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks, a.kv_bits);
+                dot_wht_k32_1h_h4<MAX_T>(KV_COMP, KV_SCALES, kb, kw_k, kv_k, pp, __getAddress(qs4[0]), T, acc);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const uint d = (a.p0 + gt_dep[t]) - p;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (is_cur ? (((gt_anc[t] >> c_idx) & 1u) != 0u) : true);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_local) break;
+            float4 v;
+            if (jq >= n_old_local) {
+                const uint qi = jq - n_old_local;
+                const uint64_t fv_v = full_ver_vec_idx(a.slot_idx, 1u, g, qi);
+                v = load_wht_v4(FULL_VER_COMP, FULL_VER_SC, vb, fv_v * 16ul, fv_v, lane);
+            } else {
+                const uint pq = local_p0 + jq;
+                const uint qpid = local_pt[(pq - local_p0) / a.page_toks];
+                const uint qbo = pq % a.page_toks;
+                const uint64_t kv_v = comp_vec_idx(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks);
+                const uint64_t kw_v = comp_word_off(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks, a.kv_bits);
+                v = load_wht_v4(KV_COMP, KV_SCALES, vb, kw_v, kv_v, lane);
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    // ---- Pass 2: Union Top-K Retrieved Far Pages ----
+    if (is_ret && topk_cnt > 0u) {
+        for (uint ri = sp; ri < topk_cnt; ri += nsplit) {
+            const uint lp = topk_idx[ri];
+            const uint pid = far_pt[lp];
+            if (pid == 0xFFFFFFFFu) continue;
+            const uint64_t k_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks);
+            const uint64_t v_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks);
+            const uint64_t k_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks, a.kv_bits);
+            const uint64_t v_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks, a.kv_bits);
+            for (uint jb = (uint) sg * 8u; jb < a.page_toks; jb += 32u) {
+                const uint boff = jb + kk;
+                const bool valid = boff < a.page_toks;
+                float acc[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+                if (valid) dot_wht_k32_1h_h4<MAX_T>(KV_COMP, KV_SCALES, kb, k_page_wbase + (uint64_t) boff * kw, k_page_vbase + (uint64_t) boff, pp, __getAddress(qs4[0]), T, acc);
+                float pr[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    pr[t] = 0.0f;
+                    if (t < T) {
+                        float scv = acc[t];
+                        scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                        scv = valid ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                        const float blk_mx = simd_max(scv);
+                        if (blk_mx > SPARSE_NEG_THR) {
+                            const float mx = max(m[t], blk_mx);
+                            const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                            pr[t] = valid ? exp(scv - mx) : 0.0f;
+                            l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                            m[t] = mx;
+                            o[t] *= sc;
+                        }
+                    }
+                }
+                for (uint q2 = 0; q2 < 8; q2++) {
+                    const uint bo = jb + q2;
+                    if (bo >= a.page_toks) break;
+                    const float4 v = load_wht_v4(KV_COMP, KV_SCALES, vb, v_page_wbase + (uint64_t) bo * vw, v_page_vbase + (uint64_t) bo, lane);
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+                }
+            }
+        }
+    }
+
+    // ---- Pass 3: Non-Retrieved Far Page Centroids (zero-barrier v_mean4 skip when p_unscaled <= 1e-7f!) ----
+    if (a.use_centroids != 0u && nfar > 0u) {
+        for (uint lb = sp * 32u + (uint) sg * 8u; lb < nfar; lb += nsplit * 32u) {
+            const uint lp = lb + kk;
+            bool valid = (lp < nfar);
+            if (valid && is_ret) {
+                const bool in_ret = ((ret_mask[lp >> 5] >> (lp & 31u)) & 1u) != 0u;
+                if (in_ret && far_pt[lp] != 0xFFFFFFFFu) valid = false;
+            }
+            float acc[MAX_T];
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+            float log_cnt = 0.0f, sc_vm = 0.0f;
+            uint spid_l = 0u;
+            if (valid) {
+                spid_l = a.use_sum_pt ? sum_pt[lp] : (a.sum_base + lp);
+                if (a.sum_format != 0u) {
+                    KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                    const float sc_km = float(sm2->sc_kmean);
+                    const uint4 w4 = (*((uint4*) ((&sm2->k_mean4[0]) + (uint) pp * 4u)));
+                    half4 hh[MAX_T];
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                    [unroll]
+                    for (int i = 0; i < 4; i++) {
+                        const uint u = w4[i];
+                        const half4 k0 = half4(int16_t4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8));
+                        const half4 k1 = half4(int16_t4(int((u >> 16) & 0xFu) - 8, int((u >> 20) & 0xFu) - 8, int((u >> 24) & 0xFu) - 8, int((u >> 28) & 0xFu) - 8));
+                        const uint c = (uint) pp * 8u + (uint) i * 2u;
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][c], k0, fma(qs4[t][c + 1u], k1, hh[t]));
+                    }
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) {
+                        if (t < T) acc[t] = ((float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w))) * sc_km;
+                    }
+                    log_cnt = log(float(max(sm2->count, 1u)));
+                    sc_vm = float(sm2->sc_vmean);
+                } else {
+                    KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                    const float sc_km = float(sm->sc_kmean);
+                    int8_t4* km = (int8_t4*) ((&sm->k_mean[0]) + (uint) pp * 32u);
+                    for (int c = 0; c < 8; c++) {
+                        const float4 kf = float4(int8_t4(km[c])) * sc_km;
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8u + c]), kf);
+                    }
+                    log_cnt = log(float(max(sm->count, 1u)));
+                    sc_vm = float(sm->sc_vmean);
+                }
+            }
+            float pr[MAX_T];
+            float max_pu = 0.0f;
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                pr[t] = 0.0f;
+                if (t < T) {
+                    float scv = acc[t];
+                    scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                    scv = valid ? (scv + log_cnt - t_sink[t]) : SPARSE_NEG_INF;
+                    const float blk_mx = simd_max(scv);
+                    if (blk_mx > SPARSE_NEG_THR) {
+                        const float mx = max(m[t], blk_mx);
+                        const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                        const float p_unscaled = valid ? exp(scv - mx) : 0.0f;
+                        max_pu = max(max_pu, p_unscaled);
+                        pr[t] = p_unscaled * sc_vm;
+                        l[t] = l[t] * sc + simd_sum(p_unscaled) * 0.25f;
+                        m[t] = mx;
+                        o[t] *= sc;
+                    }
+                }
+            }
+            const uint vflag = (valid && (max_pu > 1e-7f)) ? 1u : 0u;
+            if (simd_any(vflag != 0u)) {
+                for (uint q2 = 0; q2 < 8; q2++) {
+                    if (simd_shuffle(vflag, q2 * 4) == 0u) continue;
+                    const uint qspid = simd_shuffle(spid_l, q2 * 4);
+                    float4 v;
+                    if (a.sum_format != 0u) {
+                        KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                        const uint u = ((uint16_t*) (&sm2->v_mean4[0]))[lane];
+                        v = float4(int4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8));
+                    } else {
+                        KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                        v = float4(int8_t4(((int8_t4*) (&sm->v_mean[0]))[lane]));
+                    }
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t stride_p = HD + 4u;
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+}
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_attn_wht_verify_sk_8(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    uint* KV_COMP = pc.KV_COMP;
+    WhtVerifyGqaArgs* a = pc.a;
+    half* KV_SCALES = pc.KV_SCALES;
+    uint* META = pc.META;
+    uint8_t* SUM_RAW = pc.SUM_RAW;
+    uint* AUX = pc.AUX;
+    uint* FULL_VER_COMP = pc.FULL_VER_COMP;
+    half* FULL_VER_SC = pc.FULL_VER_SC;
+    uint3 tgp = _sv_gid;
+    uint tid = _sv_tid;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared half4 qs4[MAX_T][HD / 4];
+    static groupshared float rs[MAX_T][NREL];
+    static groupshared float t_sink[MAX_T];
+    static groupshared float ms_[4][MAX_T]; static groupshared float ls_[4][MAX_T];
+    static groupshared half4 os_[4][MAX_T][32];
+
+    const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
+    if (t0 >= a.T) return;
+    const uint T = min(a.T - t0, (uint) MAX_T);
+    const uint nsplit = max(a.nsplit, 1u);
+    const uint local_p0 = a.local_p0_page * a.page_toks;
+    const uint nfar = a.local_p0_page;
+    const uint n_old_local = (a.p0 > local_p0) ? (a.p0 - local_p0) : 0u;
+    const uint n_local = n_old_local + a.T;
+
+    half* qp = (half*) (A + a.qp_off);
+    uint gt_anc[MAX_T], gt_dep[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        const uint gt = min(t0 + t, a.T - 1u);
+        gt_anc[t] = ver_tree_anc(a.anc_mask_lo, a.anc_mask_hi, gt);
+        gt_dep[t] = ver_tree_dep(a.depth_lo, a.depth_hi, gt);
+        if (t < T) {
+            tgv_st1(__getAddress(qs4[t][0]), tid, qp[(uint64_t) gt * (NH * HD) + H * HD + tid]);
+            if (tid < NREL) rs[t][tid] = A[a.rp_off + (uint64_t) gt * (NH * NREL) + H * NREL + tid];
+            if (tid == 0u) t_sink[t] = A[a.sink_off + (uint64_t) gt * NH + H];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float* relb = (float*) (PB + a.relbias_w);
+    uint* local_pt = META + a.local_pt_off;
+    uint* far_pt   = META + a.far_pt_off;
+    uint* sum_pt   = META + a.sum_pt_off;
+    const uint64_t slot_sum_base = (uint64_t) a.slot_idx * (uint64_t) a.sum_pool_cap;
+    KvPageSummary* SUM  = (KvPageSummary*) SUM_RAW;
+    KvPageWht2* SUM2 = (KvPageWht2*) SUM_RAW;
+
+    const uint kb = kv_k_bits(a.kv_bits);
+    const uint vb = kv_v_bits(a.kv_bits);
+    const uint64_t kw = kv_words_per_vec(kb);
+    const uint64_t vw = kv_words_per_vec(vb);
+
+    const uint bg = g;
+    const uint hbit = a.slot_idx * NKV + g;
+    const bool is_ret = (a.use_topk != 0u && nfar > 0u)
+        ? (((AUX[a.head_mask_off + (hbit >> 5)] >> (hbit & 31u)) & 1u) != 0u)
+        : false;
+    const uint topk_cnt = is_ret ? AUX[a.topk_cnt_off + bg] : 0u;
+    uint* topk_idx = AUX + a.topk_off + (uint64_t) bg * a.topk_stride;
+    uint* ret_mask = AUX + a.ret_mask_off + (uint64_t) bg * a.mask_words;
+
+    const uint kk = lane >> 2, pp = lane & 3u;
+
+    float m[MAX_T], l[MAX_T];
+    float4 o[MAX_T];
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) { m[t] = SPARSE_NEG_INF; l[t] = 0.0f; o[t] = 0.0f; }
+
+    // ---- Pass 1: Committed Local Window (KV_COMP) + Verify Tree Nodes (FULL_VER_COMP) ----
+    for (uint jb = sp * 32u + (uint) sg * 8u; jb < n_local; jb += nsplit * 32u) {
+        const uint j = jb + kk;
+        const bool jvalid = j < n_local;
+        const uint jc = min(j, max(n_local, 1u) - 1u);
+        const bool is_cur = jc >= n_old_local;
+        const uint c_idx = is_cur ? (jc - n_old_local) : 0u;
+        const uint p = is_cur ? 0u : (local_p0 + jc);
+        float acc[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+        if (jvalid) {
+            if (is_cur) {
+                const uint64_t fv_k = full_ver_vec_idx(a.slot_idx, 0u, g, c_idx);
+                dot_wht_k32_1h_h4<MAX_T>(FULL_VER_COMP, FULL_VER_SC, kb, fv_k * 16ul, fv_k, pp, __getAddress(qs4[0]), T, acc);
+                const uint c_dep = ver_tree_dep(a.depth_lo, a.depth_hi, c_idx);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T && (((gt_anc[t] >> c_idx) & 1u) != 0u)) {
+                        const uint d = gt_dep[t] - c_dep;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            } else {
+                const uint pid = local_pt[(p - local_p0) / a.page_toks];
+                const uint boff = p % a.page_toks;
+                const uint64_t kv_k = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks);
+                const uint64_t kw_k = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks, a.kv_bits);
+                dot_wht_k32_1h_h4<MAX_T>(KV_COMP, KV_SCALES, kb, kw_k, kv_k, pp, __getAddress(qs4[0]), T, acc);
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const uint d = (a.p0 + gt_dep[t]) - p;
+                        if (d < (uint) EXT) acc[t] += dot(tgv_ld4((__getAddress(rs[t][pp * 4u])), 0), (*((float4*) (relb + d * NREL + pp * 4u))));
+                    }
+                }
+            }
+        }
+        float pr[MAX_T];
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) {
+            pr[t] = 0.0f;
+            if (t < T) {
+                float scv = acc[t];
+                scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                const bool vt = jvalid && (is_cur ? (((gt_anc[t] >> c_idx) & 1u) != 0u) : true);
+                scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                const float blk_mx = simd_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = max(m[t], blk_mx);
+                    const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                    pr[t] = vt ? exp(scv - mx) : 0.0f;
+                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    m[t] = mx;
+                    o[t] *= sc;
+                }
+            }
+        }
+        for (uint q2 = 0; q2 < 8; q2++) {
+            const uint jq = jb + q2;
+            if (jq >= n_local) break;
+            float4 v;
+            if (jq >= n_old_local) {
+                const uint qi = jq - n_old_local;
+                const uint64_t fv_v = full_ver_vec_idx(a.slot_idx, 1u, g, qi);
+                v = load_wht_v4(FULL_VER_COMP, FULL_VER_SC, vb, fv_v * 16ul, fv_v, lane);
+            } else {
+                const uint pq = local_p0 + jq;
+                const uint qpid = local_pt[(pq - local_p0) / a.page_toks];
+                const uint qbo = pq % a.page_toks;
+                const uint64_t kv_v = comp_vec_idx(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks);
+                const uint64_t kw_v = comp_word_off(qpid, a.pool_cap, a.slot_idx, g, 1u, qbo, a.page_toks, a.kv_bits);
+                v = load_wht_v4(KV_COMP, KV_SCALES, vb, kw_v, kv_v, lane);
+            }
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+        }
+    }
+
+    // ---- Pass 2: Union Top-K Retrieved Far Pages ----
+    if (is_ret && topk_cnt > 0u) {
+        for (uint ri = sp; ri < topk_cnt; ri += nsplit) {
+            const uint lp = topk_idx[ri];
+            const uint pid = far_pt[lp];
+            if (pid == 0xFFFFFFFFu) continue;
+            const uint64_t k_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks);
+            const uint64_t v_page_vbase = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks);
+            const uint64_t k_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, 0u, a.page_toks, a.kv_bits);
+            const uint64_t v_page_wbase = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 1u, 0u, a.page_toks, a.kv_bits);
+            for (uint jb = (uint) sg * 8u; jb < a.page_toks; jb += 32u) {
+                const uint boff = jb + kk;
+                const bool valid = boff < a.page_toks;
+                float acc[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+                if (valid) dot_wht_k32_1h_h4<MAX_T>(KV_COMP, KV_SCALES, kb, k_page_wbase + (uint64_t) boff * kw, k_page_vbase + (uint64_t) boff, pp, __getAddress(qs4[0]), T, acc);
+                float pr[MAX_T];
+                [unroll]
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    pr[t] = 0.0f;
+                    if (t < T) {
+                        float scv = acc[t];
+                        scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                        scv = valid ? (scv - t_sink[t]) : SPARSE_NEG_INF;
+                        const float blk_mx = simd_max(scv);
+                        if (blk_mx > SPARSE_NEG_THR) {
+                            const float mx = max(m[t], blk_mx);
+                            const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                            pr[t] = valid ? exp(scv - mx) : 0.0f;
+                            l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                            m[t] = mx;
+                            o[t] *= sc;
+                        }
+                    }
+                }
+                for (uint q2 = 0; q2 < 8; q2++) {
+                    const uint bo = jb + q2;
+                    if (bo >= a.page_toks) break;
+                    const float4 v = load_wht_v4(KV_COMP, KV_SCALES, vb, v_page_wbase + (uint64_t) bo * vw, v_page_vbase + (uint64_t) bo, lane);
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+                }
+            }
+        }
+    }
+
+    // ---- Pass 3: Non-Retrieved Far Page Centroids (zero-barrier v_mean4 skip when p_unscaled <= 1e-7f!) ----
+    if (a.use_centroids != 0u && nfar > 0u) {
+        for (uint lb = sp * 32u + (uint) sg * 8u; lb < nfar; lb += nsplit * 32u) {
+            const uint lp = lb + kk;
+            bool valid = (lp < nfar);
+            if (valid && is_ret) {
+                const bool in_ret = ((ret_mask[lp >> 5] >> (lp & 31u)) & 1u) != 0u;
+                if (in_ret && far_pt[lp] != 0xFFFFFFFFu) valid = false;
+            }
+            float acc[MAX_T];
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
+            float log_cnt = 0.0f, sc_vm = 0.0f;
+            uint spid_l = 0u;
+            if (valid) {
+                spid_l = a.use_sum_pt ? sum_pt[lp] : (a.sum_base + lp);
+                if (a.sum_format != 0u) {
+                    KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                    const float sc_km = float(sm2->sc_kmean);
+                    const uint4 w4 = (*((uint4*) ((&sm2->k_mean4[0]) + (uint) pp * 4u)));
+                    half4 hh[MAX_T];
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) hh[t] = half4(half(0.0));
+                    [unroll]
+                    for (int i = 0; i < 4; i++) {
+                        const uint u = w4[i];
+                        const half4 k0 = half4(int16_t4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8));
+                        const half4 k1 = half4(int16_t4(int((u >> 16) & 0xFu) - 8, int((u >> 20) & 0xFu) - 8, int((u >> 24) & 0xFu) - 8, int((u >> 28) & 0xFu) - 8));
+                        const uint c = (uint) pp * 8u + (uint) i * 2u;
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) hh[t] = fma(qs4[t][c], k0, fma(qs4[t][c + 1u], k1, hh[t]));
+                    }
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) {
+                        if (t < T) acc[t] = ((float(hh[t].x) + float(hh[t].y)) + (float(hh[t].z) + float(hh[t].w))) * sc_km;
+                    }
+                    log_cnt = log(float(max(sm2->count, 1u)));
+                    sc_vm = float(sm2->sc_vmean);
+                } else {
+                    KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) spid_l) * NKV + g;
+                    const float sc_km = float(sm->sc_kmean);
+                    int8_t4* km = (int8_t4*) ((&sm->k_mean[0]) + (uint) pp * 32u);
+                    for (int c = 0; c < 8; c++) {
+                        const float4 kf = float4(int8_t4(km[c])) * sc_km;
+                        [unroll]
+                        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) acc[t] += dot(float4(qs4[t][pp * 8u + c]), kf);
+                    }
+                    log_cnt = log(float(max(sm->count, 1u)));
+                    sc_vm = float(sm->sc_vmean);
+                }
+            }
+            float pr[MAX_T];
+            float max_pu = 0.0f;
+            [unroll]
+            for (uint t = 0u; t < (uint) MAX_T; t++) {
+                pr[t] = 0.0f;
+                if (t < T) {
+                    float scv = acc[t];
+                    scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
+                    scv = valid ? (scv + log_cnt - t_sink[t]) : SPARSE_NEG_INF;
+                    const float blk_mx = simd_max(scv);
+                    if (blk_mx > SPARSE_NEG_THR) {
+                        const float mx = max(m[t], blk_mx);
+                        const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
+                        const float p_unscaled = valid ? exp(scv - mx) : 0.0f;
+                        max_pu = max(max_pu, p_unscaled);
+                        pr[t] = p_unscaled * sc_vm;
+                        l[t] = l[t] * sc + simd_sum(p_unscaled) * 0.25f;
+                        m[t] = mx;
+                        o[t] *= sc;
+                    }
+                }
+            }
+            const uint vflag = (valid && (max_pu > 1e-7f)) ? 1u : 0u;
+            if (simd_any(vflag != 0u)) {
+                for (uint q2 = 0; q2 < 8; q2++) {
+                    if (simd_shuffle(vflag, q2 * 4) == 0u) continue;
+                    const uint qspid = simd_shuffle(spid_l, q2 * 4);
+                    float4 v;
+                    if (a.sum_format != 0u) {
+                        KvPageWht2* sm2 = SUM2 + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                        const uint u = ((uint16_t*) (&sm2->v_mean4[0]))[lane];
+                        v = float4(int4(int(u & 0xFu) - 8, int((u >> 4) & 0xFu) - 8, int((u >> 8) & 0xFu) - 8, int((u >> 12) & 0xFu) - 8));
+                    } else {
+                        KvPageSummary* sm = SUM + (slot_sum_base + (uint64_t) qspid) * NKV + g;
+                        v = float4(int8_t4(((int8_t4*) (&sm->v_mean[0]))[lane]));
+                    }
+                    [unroll]
+                    for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) o[t] = fma(simd_shuffle(pr[t], q2 * 4), v, o[t]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        [unroll]
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+    }
+    [unroll]
+    for (uint t = 0u; t < (uint) MAX_T; t++) {
+        if (t < T) {
+            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(o[t] * inv_l);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t stride_p = HD + 4u;
+    for (uint t = 0u; t < T; t++) {
+        float M = SPARSE_NEG_INF;
+        for (int s2 = 0; s2 < 4; s2++) if (ms_[s2][t] > SPARSE_NEG_THR) M = max(M, ms_[s2][t]);
+        float L = 0.0f, O = 0.0f;
+        if (M > SPARSE_NEG_THR) {
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][t] > SPARSE_NEG_THR) {
+                    const float wl = exp(ms_[s2][t] - M) * ls_[s2][t];
+                    L += wl;
+                    O += wl * float(tgv_ld1(__getAddress(os_[s2][t][0]), tid));
+                }
+            }
+        }
+        float * Ph = A + a.part_off + ((uint64_t) ((t0 + t) * NH + H) * nsplit + sp) * stride_p;
+        if (tid == 0u) { Ph[0] = M; Ph[1] = L; }
+        Ph[4u + tid] = O;
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_wht_verify_sk_4(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_wht_verify_sk_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_wht_verify_sk_4: emitted with template kernel k_attn_wht_verify_sk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_wht_verify_sk_6(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_wht_verify_sk_t<6>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_wht_verify_sk_6: emitted with template kernel k_attn_wht_verify_sk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_attn_wht_verify_sk_8(uniform PC_k_attn_wht_verify_sk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_attn_wht_verify_sk_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_attn_wht_verify_sk_8: emitted with template kernel k_attn_wht_verify_sk_t
 
 
 // ============================================================================================================
@@ -6266,7 +8888,13 @@ struct VerLmTopkArgs {
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_ver_lmhead_q6k_mv_topk_t { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; VerLmTopkArgs* a; };
-void k_ver_lmhead_q6k_mv_topk_t<let MAX_T : int>(PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_ver_lmhead_q6k_mv_topk_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ver_lmhead_q6k_mv_topk_4(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     VerLmTopkArgs* a = pc.a;
@@ -6429,19 +9057,352 @@ void k_ver_lmhead_q6k_mv_topk_t<let MAX_T : int>(PC_k_ver_lmhead_q6k_mv_topk_t p
         }
     }
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (6)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ver_lmhead_q6k_mv_topk_6(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    VerLmTopkArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float tv[MAX_T][8][4];
+    static groupshared uint ti[MAX_T][8][4];
+
+    const uint T = min(a.T, (uint) MAX_T);
+    if (T == 0u) return;
+    if (lane < 4u) {
+        for (uint t = 0u; t < T; t++) {
+            tv[t][sg][lane] = -INFINITY;
+            ti[t][sg][lane] = 0xFFFFFFFFu;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t wbase = (uint64_t(a.w_hi) << 32) | uint64_t(a.w_lo);
+    half* X = (half*) (A + a.xh_off);
+
+    const uint n = lane >> 4;
+    const uint g = (lane >> 2) & 3u;
+    const uint sub = lane & 3u;
+    const uint l0 = sub * 8u;
+    const uint sh4 = (g >> 1) * 4u;
+    const uint sh2 = g * 2u;
+    const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+    const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+    const uint qh_off = 32u * n + l0;
+    const uint x_in_blk = 128u * n + 32u * g + l0;
+    const uint nb = a.K / 256u;
+
+    #define VLM_LOAD(ib) \
+        block_q6_K* b = wb + (ib); \
+        const float df = float(b->d) * float(b->scales[sc_idx]); \
+        const uint16_t4 ql4 = uint16_t4((*((uint16_t4*) ((&b->ql[0]) + ql_off)))); \
+        const uint16_t4 qh4 = uint16_t4((*((uint16_t4*) ((&b->qh[0]) + qh_off)))); \
+        const uint4 l0u = uint4(ql4.x & 0xFFu, ql4.x >> 8, ql4.y & 0xFFu, ql4.y >> 8); \
+        const uint4 l1u = uint4(ql4.z & 0xFFu, ql4.z >> 8, ql4.w & 0xFFu, ql4.w >> 8); \
+        const uint4 h0u = uint4(qh4.x & 0xFFu, qh4.x >> 8, qh4.y & 0xFFu, qh4.y >> 8); \
+        const uint4 h1u = uint4(qh4.z & 0xFFu, qh4.z >> 8, qh4.w & 0xFFu, qh4.w >> 8); \
+        const float4 w0 = float4(int4(((l0u >> sh4) & 0xFu) | (((h0u >> sh2) & 3u) << 4)) - 32); \
+        const float4 w1 = float4(int4(((l1u >> sh4) & 0xFu) | (((h1u >> sh2) & 3u) << 4)) - 32); \
+        const uint xoff = (ib) * 256u + x_in_blk
+
+    #define VLM_ACC(ti_i, sf) do { \
+        half4* xt = (half4*) (X + (uint64_t) (ti_i) * a.K + xoff); \
+        (sf) = fma(dot(w0, float4(xt[0])) + dot(w1, float4(xt[1])), df, (sf)); \
+    } while (0)
+
+    #define VLM_INS(ti_i, sf, min_v) do { \
+        const float _y = simd_sum(sf); \
+        if (lane == 0u && _y >= (min_v)) { \
+            TGPtr<float> _tv = __getAddress(tv[(ti_i)][sg][0]); \
+            TGPtr<uint> _ti = __getAddress(ti[(ti_i)][sg][0]); \
+            uint _mk = 0u; float _mv = _tv[0]; \
+            if (_tv[1] < _mv) { _mv = _tv[1]; _mk = 1u; } \
+            if (_tv[2] < _mv) { _mv = _tv[2]; _mk = 2u; } \
+            if (_tv[3] < _mv) { _mv = _tv[3]; _mk = 3u; } \
+            if (_y > _mv || (_y == _mv && row < _ti[_mk])) { \
+                _tv[_mk] = _y; _ti[_mk] = row; \
+                (min_v) = min(min(_tv[0], _tv[1]), min(_tv[2], _tv[3])); \
+            } \
+        } \
+    } while (0)
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float m0 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); }
+                VLM_INS(0u, s0, m0);
+            }
+        } else if (T == 2u) {
+            float m0 = -INFINITY, m1 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1);
+            }
+        } else if (T == 3u) {
+            float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2);
+            }
+        } else {
+            float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            }
+        }
+    } else if (MAX_T == 6) {
+        const uint t5 = min(5u, T - 1u);
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(t5, s5);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+            if (T > 5u) VLM_INS(5u, s5, m5);
+        }
+    } else {
+        const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY, m7 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(t5, s5); VLM_ACC(t6, s6); VLM_ACC(t7, s7);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+            if (T > 5u) VLM_INS(5u, s5, m5);
+            if (T > 6u) VLM_INS(6u, s6, m6);
+            if (T > 7u) VLM_INS(7u, s7, m7);
+        }
+    }
+    #undef VLM_LOAD
+    #undef VLM_ACC
+    #undef VLM_INS
+
+    GroupMemoryBarrierWithGroupSync();
+    if (sg < T) {
+        float v = tv[sg][lane >> 2][lane & 3u];
+        uint id = ti[sg][lane >> 2][lane & 3u];
+        for (uint k2 = 2u; k2 <= 32u; k2 <<= 1) {
+            for (uint j2 = k2 >> 1; j2 > 0u; j2 >>= 1) {
+                const float ov = simd_shuffle_xor(v, (uint16_t) j2);
+                const uint oi = simd_shuffle_xor(id, (uint16_t) j2);
+                const bool up = ((lane & k2) == 0u);
+                const bool lo = ((lane & j2) == 0u);
+                const bool a_better = (v > ov) || (v == ov && id < oi);
+                if ((up == lo) ? !a_better : a_better) { v = ov; id = oi; }
+            }
+        }
+        if (lane < 8u) {
+            const uint64_t cbase = (uint64_t) a.cand_off + (uint64_t) sg * 2048ul + (uint64_t) tg * 8ul + lane;
+            A[cbase] = v;
+            ((uint *) A)[cbase + 1024ul] = id;
+        }
+    }
+}
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ver_lmhead_q6k_mv_topk_8(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    VerLmTopkArgs* a = pc.a;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    static groupshared float tv[MAX_T][8][4];
+    static groupshared uint ti[MAX_T][8][4];
+
+    const uint T = min(a.T, (uint) MAX_T);
+    if (T == 0u) return;
+    if (lane < 4u) {
+        for (uint t = 0u; t < T; t++) {
+            tv[t][sg][lane] = -INFINITY;
+            ti[t][sg][lane] = 0xFFFFFFFFu;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint64_t wbase = (uint64_t(a.w_hi) << 32) | uint64_t(a.w_lo);
+    half* X = (half*) (A + a.xh_off);
+
+    const uint n = lane >> 4;
+    const uint g = (lane >> 2) & 3u;
+    const uint sub = lane & 3u;
+    const uint l0 = sub * 8u;
+    const uint sh4 = (g >> 1) * 4u;
+    const uint sh2 = g * 2u;
+    const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+    const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+    const uint qh_off = 32u * n + l0;
+    const uint x_in_blk = 128u * n + 32u * g + l0;
+    const uint nb = a.K / 256u;
+
+    #define VLM_LOAD(ib) \
+        block_q6_K* b = wb + (ib); \
+        const float df = float(b->d) * float(b->scales[sc_idx]); \
+        const uint16_t4 ql4 = uint16_t4((*((uint16_t4*) ((&b->ql[0]) + ql_off)))); \
+        const uint16_t4 qh4 = uint16_t4((*((uint16_t4*) ((&b->qh[0]) + qh_off)))); \
+        const uint4 l0u = uint4(ql4.x & 0xFFu, ql4.x >> 8, ql4.y & 0xFFu, ql4.y >> 8); \
+        const uint4 l1u = uint4(ql4.z & 0xFFu, ql4.z >> 8, ql4.w & 0xFFu, ql4.w >> 8); \
+        const uint4 h0u = uint4(qh4.x & 0xFFu, qh4.x >> 8, qh4.y & 0xFFu, qh4.y >> 8); \
+        const uint4 h1u = uint4(qh4.z & 0xFFu, qh4.z >> 8, qh4.w & 0xFFu, qh4.w >> 8); \
+        const float4 w0 = float4(int4(((l0u >> sh4) & 0xFu) | (((h0u >> sh2) & 3u) << 4)) - 32); \
+        const float4 w1 = float4(int4(((l1u >> sh4) & 0xFu) | (((h1u >> sh2) & 3u) << 4)) - 32); \
+        const uint xoff = (ib) * 256u + x_in_blk
+
+    #define VLM_ACC(ti_i, sf) do { \
+        half4* xt = (half4*) (X + (uint64_t) (ti_i) * a.K + xoff); \
+        (sf) = fma(dot(w0, float4(xt[0])) + dot(w1, float4(xt[1])), df, (sf)); \
+    } while (0)
+
+    #define VLM_INS(ti_i, sf, min_v) do { \
+        const float _y = simd_sum(sf); \
+        if (lane == 0u && _y >= (min_v)) { \
+            TGPtr<float> _tv = __getAddress(tv[(ti_i)][sg][0]); \
+            TGPtr<uint> _ti = __getAddress(ti[(ti_i)][sg][0]); \
+            uint _mk = 0u; float _mv = _tv[0]; \
+            if (_tv[1] < _mv) { _mv = _tv[1]; _mk = 1u; } \
+            if (_tv[2] < _mv) { _mv = _tv[2]; _mk = 2u; } \
+            if (_tv[3] < _mv) { _mv = _tv[3]; _mk = 3u; } \
+            if (_y > _mv || (_y == _mv && row < _ti[_mk])) { \
+                _tv[_mk] = _y; _ti[_mk] = row; \
+                (min_v) = min(min(_tv[0], _tv[1]), min(_tv[2], _tv[3])); \
+            } \
+        } \
+    } while (0)
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float m0 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); }
+                VLM_INS(0u, s0, m0);
+            }
+        } else if (T == 2u) {
+            float m0 = -INFINITY, m1 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1);
+            }
+        } else if (T == 3u) {
+            float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2);
+            }
+        } else {
+            float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) { VLM_LOAD(ib); VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3); }
+                VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            }
+        }
+    } else if (MAX_T == 6) {
+        const uint t5 = min(5u, T - 1u);
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(t5, s5);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+            if (T > 5u) VLM_INS(5u, s5, m5);
+        }
+    } else {
+        const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY, m7 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(t5, s5); VLM_ACC(t6, s6); VLM_ACC(t7, s7);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+            if (T > 5u) VLM_INS(5u, s5, m5);
+            if (T > 6u) VLM_INS(6u, s6, m6);
+            if (T > 7u) VLM_INS(7u, s7, m7);
+        }
+    }
+    #undef VLM_LOAD
+    #undef VLM_ACC
+    #undef VLM_INS
+
+    GroupMemoryBarrierWithGroupSync();
+    if (sg < T) {
+        float v = tv[sg][lane >> 2][lane & 3u];
+        uint id = ti[sg][lane >> 2][lane & 3u];
+        for (uint k2 = 2u; k2 <= 32u; k2 <<= 1) {
+            for (uint j2 = k2 >> 1; j2 > 0u; j2 >>= 1) {
+                const float ov = simd_shuffle_xor(v, (uint16_t) j2);
+                const uint oi = simd_shuffle_xor(id, (uint16_t) j2);
+                const bool up = ((lane & k2) == 0u);
+                const bool lo = ((lane & j2) == 0u);
+                const bool a_better = (v > ov) || (v == ov && id < oi);
+                if ((up == lo) ? !a_better : a_better) { v = ov; id = oi; }
+            }
+        }
+        if (lane < 8u) {
+            const uint64_t cbase = (uint64_t) a.cand_off + (uint64_t) sg * 2048ul + (uint64_t) tg * 8ul + lane;
+            A[cbase] = v;
+            ((uint *) A)[cbase + 1024ul] = id;
+        }
+    }
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ver_lmhead_q6k_mv_topk_4(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ver_lmhead_q6k_mv_topk_t<4>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ver_lmhead_q6k_mv_topk_4: emitted with template kernel k_ver_lmhead_q6k_mv_topk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ver_lmhead_q6k_mv_topk_6(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ver_lmhead_q6k_mv_topk_t<6>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ver_lmhead_q6k_mv_topk_6: emitted with template kernel k_ver_lmhead_q6k_mv_topk_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ver_lmhead_q6k_mv_topk_8(uniform PC_k_ver_lmhead_q6k_mv_topk_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ver_lmhead_q6k_mv_topk_t<8>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ver_lmhead_q6k_mv_topk_8: emitted with template kernel k_ver_lmhead_q6k_mv_topk_t
 
 
 #ifndef INK_DECLS_ONLY
@@ -6509,7 +9470,13 @@ struct VerLmDualArgs {
 
 #ifndef INK_DECLS_ONLY
 struct PC_k_ver_lmhead_q6k_dual_t { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3; uint64_t _p4; VerLmDualArgs* a; uint64_t _p6; uint64_t _p7; float* ZR; float* ZREF; half* XREF_H; };
-void k_ver_lmhead_q6k_dual_t<let MAX_T : uint>(PC_k_ver_lmhead_q6k_dual_t pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_ver_lmhead_q6k_dual_t<MAX_T>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define MAX_T (4u)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ver_lmhead_q6k_dual_4(uniform PC_k_ver_lmhead_q6k_dual_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* W = pc.W;
     float* A = pc.A;
     VerLmDualArgs* a = pc.a;
@@ -6644,15 +9611,153 @@ void k_ver_lmhead_q6k_dual_t<let MAX_T : uint>(PC_k_ver_lmhead_q6k_dual_t pc, ui
     #undef VLM_DUAL_ACC
     #undef VLM_DUAL_STORE
 }
+#undef MAX_T
+#endif
+#ifndef INK_DECLS_ONLY
+#define MAX_T (8u)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_ver_lmhead_q6k_dual(uniform PC_k_ver_lmhead_q6k_dual_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* W = pc.W;
+    float* A = pc.A;
+    VerLmDualArgs* a = pc.a;
+    float* ZR = pc.ZR;
+    float* ZREF = pc.ZREF;
+    half* XREF_H = pc.XREF_H;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint T = min(a.T, MAX_T);
+    if (T == 0u) return;
+    const uint64_t wbase = (uint64_t(a.w_hi) << 32) | uint64_t(a.w_lo);
+    half* XR = (half*) (A + a.xh_off);
+
+    const uint n = lane >> 4;
+    const uint g = (lane >> 2) & 3u;
+    const uint sub = lane & 3u;
+    const uint l0 = sub * 8u;
+    const uint sh4 = (g >> 1) * 4u;
+    const uint sh2 = g * 2u;
+    const uint sc_idx = 8u * n + (sub >> 1) + 2u * g;
+    const uint ql_off = 64u * n + (g & 1u) * 32u + l0;
+    const uint qh_off = 32u * n + l0;
+    const uint x_in_blk = 128u * n + 32u * g + l0;
+    const uint nb = a.K / 256u;
+
+    #define VLM_DUAL_LOAD(ib) \
+        block_q6_K* b = wb + (ib); \
+        const float df = float(b->d) * float(b->scales[sc_idx]); \
+        const uint16_t4 ql4 = uint16_t4((*((uint16_t4*) ((&b->ql[0]) + ql_off)))); \
+        const uint16_t4 qh4 = uint16_t4((*((uint16_t4*) ((&b->qh[0]) + qh_off)))); \
+        const uint4 l0u = uint4(ql4.x & 0xFFu, ql4.x >> 8, ql4.y & 0xFFu, ql4.y >> 8); \
+        const uint4 l1u = uint4(ql4.z & 0xFFu, ql4.z >> 8, ql4.w & 0xFFu, ql4.w >> 8); \
+        const uint4 h0u = uint4(qh4.x & 0xFFu, qh4.x >> 8, qh4.y & 0xFFu, qh4.y >> 8); \
+        const uint4 h1u = uint4(qh4.z & 0xFFu, qh4.z >> 8, qh4.w & 0xFFu, qh4.w >> 8); \
+        const float4 w0 = float4(int4(((l0u >> sh4) & 0xFu) | (((h0u >> sh2) & 3u) << 4)) - 32); \
+        const float4 w1 = float4(int4(((l1u >> sh4) & 0xFu) | (((h1u >> sh2) & 3u) << 4)) - 32); \
+        const uint xoff = (ib) * 256u + x_in_blk
+
+    #define VLM_DUAL_ACC(ti, sr_v, sb_v) do { \
+        half4* xrt = (half4*) (XR + (uint64_t) (ti) * a.K + xoff); \
+        half4* xbt = (half4*) (XREF_H + (uint64_t) (ti) * a.K + xoff); \
+        (sr_v) = fma(dot(w0, float4(xrt[0])) + dot(w1, float4(xrt[1])), df, (sr_v)); \
+        (sb_v) = fma(dot(w0, float4(xbt[0])) + dot(w1, float4(xbt[1])), df, (sb_v)); \
+    } while (0)
+
+    #define VLM_DUAL_STORE(ti, sr_v, sb_v) do { \
+        const float vr = simd_sum(sr_v); \
+        const float vb = simd_sum(sb_v); \
+        if (lane == 0u) { \
+            const uint64_t idx = (uint64_t) (ti) * (uint64_t) a.stride + row; \
+            ZR[idx] = vr; \
+            ZREF[idx] = vb; \
+        } \
+    } while (0)
+
+    if (MAX_T <= 4u) {
+        if (T == 4u) {
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float sr0 = 0.0f, sr1 = 0.0f, sr2 = 0.0f, sr3 = 0.0f;
+                float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) {
+                    VLM_DUAL_LOAD(ib);
+                    VLM_DUAL_ACC(0u, sr0, sb0);
+                    VLM_DUAL_ACC(1u, sr1, sb1);
+                    VLM_DUAL_ACC(2u, sr2, sb2);
+                    VLM_DUAL_ACC(3u, sr3, sb3);
+                }
+                VLM_DUAL_STORE(0u, sr0, sb0);
+                VLM_DUAL_STORE(1u, sr1, sb1);
+                VLM_DUAL_STORE(2u, sr2, sb2);
+                VLM_DUAL_STORE(3u, sr3, sb3);
+            }
+        } else if (T == 3u) {
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float sr0 = 0.0f, sr1 = 0.0f, sr2 = 0.0f;
+                float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) {
+                    VLM_DUAL_LOAD(ib);
+                    VLM_DUAL_ACC(0u, sr0, sb0);
+                    VLM_DUAL_ACC(1u, sr1, sb1);
+                    VLM_DUAL_ACC(2u, sr2, sb2);
+                }
+                VLM_DUAL_STORE(0u, sr0, sb0);
+                VLM_DUAL_STORE(1u, sr1, sb1);
+                VLM_DUAL_STORE(2u, sr2, sb2);
+            }
+        } else if (T == 2u) {
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float sr0 = 0.0f, sr1 = 0.0f;
+                float sb0 = 0.0f, sb1 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) {
+                    VLM_DUAL_LOAD(ib);
+                    VLM_DUAL_ACC(0u, sr0, sb0);
+                    VLM_DUAL_ACC(1u, sr1, sb1);
+                }
+                VLM_DUAL_STORE(0u, sr0, sb0);
+                VLM_DUAL_STORE(1u, sr1, sb1);
+            }
+        } else {
+            for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+                block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+                float sr0 = 0.0f, sb0 = 0.0f;
+                for (uint ib = 0u; ib < nb; ib++) {
+                    VLM_DUAL_LOAD(ib);
+                    VLM_DUAL_ACC(0u, sr0, sb0);
+                }
+                VLM_DUAL_STORE(0u, sr0, sb0);
+            }
+        }
+    } else {
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            block_q6_K* wb = (block_q6_K*) (W + wbase + (uint64_t) row * a.row_bytes);
+            float sr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float sb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_DUAL_LOAD(ib);
+                for (uint t = 0u; t < T; t++) {
+                    VLM_DUAL_ACC(t, sr[t], sb[t]);
+                }
+            }
+            for (uint t = 0u; t < T; t++) {
+                VLM_DUAL_STORE(t, sr[t], sb[t]);
+            }
+        }
+    }
+    #undef VLM_DUAL_LOAD
+    #undef VLM_DUAL_ACC
+    #undef VLM_DUAL_STORE
+}
+#undef MAX_T
 #endif
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ver_lmhead_q6k_dual_4(uniform PC_k_ver_lmhead_q6k_dual_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ver_lmhead_q6k_dual_t<4u>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ver_lmhead_q6k_dual_4: emitted with template kernel k_ver_lmhead_q6k_dual_t
 
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_ver_lmhead_q6k_dual(uniform PC_k_ver_lmhead_q6k_dual_t pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_ver_lmhead_q6k_dual_t<8u>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// k_ver_lmhead_q6k_dual: emitted with template kernel k_ver_lmhead_q6k_dual_t
 
 
 struct LoopCdVerApplyTopkArgs {

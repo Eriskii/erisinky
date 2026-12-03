@@ -658,7 +658,15 @@ void k_ctrl_apply_b(uniform PC_k_ctrl_apply_b pc, uint3 _sv_gid : SV_GroupID, ui
 // Specialized on (number of states, number of queries) so every register array is statically indexed.
 #ifndef INK_DECLS_ONLY
 struct PC_k_mix_b { uint64_t _p0; uint8_t* PB; float* A; uint64_t _p3; uint64_t _p4; MixJob* J; };
-void k_mix_b<let NS : int, let NQ : int, let IDENT : bool>(PC_k_mix_b pc, uint3 _sv_gid, uint _sv_tid, uint3 _sv_ltid, uint3 _sv_dtid) {
+#endif
+// template kernel k_mix_b<NS, NQ, IDENT>: one entry point per instantiation
+#ifndef INK_DECLS_ONLY
+#define NS (1)
+#define NQ (1)
+#define IDENT (true)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_id(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
     uint8_t* PB = pc.PB;
     float* A = pc.A;
     MixJob* J = pc.J;
@@ -749,19 +757,1870 @@ void k_mix_b<let NS : int, let NQ : int, let IDENT : bool>(PC_k_mix_b pc, uint3 
         }
     }
 }
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (1)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_1_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (2)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_2_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (3)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_3_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (4)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_4_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (5)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_5_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (6)
+#define NQ (1)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_6_1(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (1)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_1_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (2)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_2_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (3)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_3_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (4)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_4_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (5)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_5_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (6)
+#define NQ (3)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_6_3(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (1)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_1_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (2)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_2_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (3)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_3_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (4)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_4_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (5)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_5_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
+#endif
+#ifndef INK_DECLS_ONLY
+#define NS (6)
+#define NQ (4)
+#define IDENT (false)
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_mix_b_6_4(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) {
+    uint8_t* PB = pc.PB;
+    float* A = pc.A;
+    MixJob* J = pc.J;
+    uint tg = _sv_gid.x;
+    uint sg = (_sv_tid / 32u);
+    uint nsg = (TG / 32u);
+    uint lane = WaveGetLaneIndex();
+
+    const uint tok = tg * nsg + sg;
+    if (tok >= J.pad_t) return;
+    const uint toff = tok * J.tstride;
+    float4* S[NS];
+    [unroll]
+    for (int i = 0; i < NS; i++) S[i] = (float4*) (A + J.s_off[i] + toff);
+    float G[NS][NS], D[NS][NQ];
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = 0; j < NS; j++) G[i][j] = 0;
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = 0;
+    }
+    float4* Q = (float4*) (PB + max(J.q_off, 0));
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        float4 qv[NQ];
+        [unroll]
+        for (int q = 0; q < NQ; q++) qv[q] = IDENT ? float4(0) : Q[q * (E / 4) + k];
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = i; j < NS; j++) G[i][j] += dot(v[i], v[j]);
+            [unroll]
+            for (int q = 0; q < NQ; q++) D[i][q] += dot(v[i], qv[q]);
+        }
+    }
+    [unroll]
+    for (int i = 0; i < NS; i++) {
+        [unroll]
+        for (int j = i; j < NS; j++) { G[i][j] = simd_sum(G[i][j]); G[j][i] = G[i][j]; }
+        [unroll]
+        for (int q = 0; q < NQ; q++) D[i][q] = simd_sum(D[i][q]);
+    }
+    float al[NQ][NS], rn[NQ], rw[NQ];
+    [unroll]
+    for (int q = 0; q < NQ; q++) {
+        if (IDENT) {
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = i == 0 ? 1.0f : 0.0f;
+        } else {
+            float sc[NS], mx = -INFINITY;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = rsqrt(G[i][i] / E + 1e-6f) * D[i][q] * (1.0f / 48.0f); mx = max(mx, sc[i]); }
+            float den = 0;
+            [unroll]
+            for (int i = 0; i < NS; i++) { sc[i] = exp(sc[i] - mx); den += sc[i]; }
+            [unroll]
+            for (int i = 0; i < NS; i++) al[q][i] = sc[i] / den * rsqrt(G[i][i] / E + 1e-6f);
+        }
+        float nn = 0;
+        [unroll]
+        for (int i = 0; i < NS; i++) {
+            [unroll]
+            for (int j = 0; j < NS; j++) nn += al[q][i] * al[q][j] * G[i][j];
+        }
+        rn[q] = rsqrt(nn / E + 1e-6f);
+        rw[q] = rsqrt(nn / E + J.eps);
+    }
+    for (uint k = lane; k < E / 4; k += 32) {
+        float4 v[NS];
+        [unroll]
+        for (int i = 0; i < NS; i++) v[i] = S[i][k];
+        [unroll]
+        for (int q = 0; q < NQ; q++) {
+            float4 o = float4(0);
+            [unroll]
+            for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            [unroll]
+            for (int c2 = 0; c2 < 3; c2++) {
+                if (J.ncopy[q][c2] >= 0) ((float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];
+                if (J.hcopy[q][c2] >= 0) ((half4 *) ((half *) (A + J.hcopy[q][c2]) + (uint64_t) tok * J.hstride))[k] = half4(o * rn[q]);
+            }
+            if (J.norm_off[q] >= 0) o *= rw[q] * ((float4*) (PB + J.norm_off[q]))[k];
+            if (J.hout[q] >= 0) ((half4 *) ((half *) (A + J.hout[q]) + (uint64_t) tok * E))[k] = half4(o);
+            if (!((J.nof32 >> q) & 1)) ((float4 *) (A + J.out_off[q] + toff))[k] = o;
+        }
+    }
+}
+#undef NS
+#undef NQ
+#undef IDENT
 #endif
 
-#ifndef INK_DECLS_ONLY
-#define MIXB(NS, NQ) [shader("compute")] [numthreads(TG, 1, 1)] void k_mix_b_##NS##_##NQ(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mix_b<NS, NQ, false>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#else
-#define MIXB(NS, NQ)
-#endif
-MIXB(1, 1) MIXB(2, 1) MIXB(3, 1) MIXB(4, 1) MIXB(5, 1) MIXB(6, 1)
-MIXB(1, 3) MIXB(2, 3) MIXB(3, 3) MIXB(4, 3) MIXB(5, 3) MIXB(6, 3)
-MIXB(1, 4) MIXB(2, 4) MIXB(3, 4) MIXB(4, 4) MIXB(5, 4) MIXB(6, 4)
-#ifndef INK_DECLS_ONLY
-[shader("compute")] [numthreads(TG, 1, 1)] void k_mix_b_id(uniform PC_k_mix_b pc, uint3 _sv_gid : SV_GroupID, uint _sv_tid : SV_GroupIndex, uint3 _sv_ltid : SV_GroupThreadID, uint3 _sv_dtid : SV_DispatchThreadID) { k_mix_b<1, 1, true>(pc, _sv_gid, _sv_tid, _sv_ltid, _sv_dtid); }
-#endif
+// instantiation macro MIXB: expanded at its uses
+
+// k_mix_b_1_1: emitted with template kernel k_mix_b
+ 
+// k_mix_b_2_1: emitted with template kernel k_mix_b
+ 
+// k_mix_b_3_1: emitted with template kernel k_mix_b
+ 
+// k_mix_b_4_1: emitted with template kernel k_mix_b
+ 
+// k_mix_b_5_1: emitted with template kernel k_mix_b
+ 
+// k_mix_b_6_1: emitted with template kernel k_mix_b
+
+
+// k_mix_b_1_3: emitted with template kernel k_mix_b
+ 
+// k_mix_b_2_3: emitted with template kernel k_mix_b
+ 
+// k_mix_b_3_3: emitted with template kernel k_mix_b
+ 
+// k_mix_b_4_3: emitted with template kernel k_mix_b
+ 
+// k_mix_b_5_3: emitted with template kernel k_mix_b
+ 
+// k_mix_b_6_3: emitted with template kernel k_mix_b
+
+
+// k_mix_b_1_4: emitted with template kernel k_mix_b
+ 
+// k_mix_b_2_4: emitted with template kernel k_mix_b
+ 
+// k_mix_b_3_4: emitted with template kernel k_mix_b
+ 
+// k_mix_b_4_4: emitted with template kernel k_mix_b
+ 
+// k_mix_b_5_4: emitted with template kernel k_mix_b
+ 
+// k_mix_b_6_4: emitted with template kernel k_mix_b
+
+// k_mix_b_id: emitted with template kernel k_mix_b
 
 
 // ======================= fp16-activation tensor GEMMs (activations streamed from device memory as half) =======================

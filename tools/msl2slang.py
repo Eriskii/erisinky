@@ -34,22 +34,19 @@ OUT = ROOT / "shaders" / "gen"
 # Engine::load concatenates these into one library, in this order; dspark.metal is a library of its own.
 CHAIN = ["kernels", "prefill", "batch", "batch_opt", "verify", "kv_share", "bench_kernels", "multistream", "persona"]
 STANDALONE = ["dspark"]
+# Metal sources embedded in Rust (output name, file, how to find the string literal): translated like the .metal files
+INLINE = [
+    ("offload_pack", "offload.rs", r'const MACRO_PACK_METAL_SRC: &str = r#"(.*?)"#;'),
+    ("dev_probe", "main.rs", r'let src = "(#include <metal_stdlib>\\nusing namespace metal;\\nkernel void k_w\(.*?)";'),
+]
 
 # ---------------------------------------------------------------------------------------------- per-source fixes
 # (file, old, new[, count]): exact substitutions applied to the Metal text before translation. `old` must occur `count`
 # times (default 1), so a patch that no longer applies is an error instead of a silent no-op.
 PATCHES = [
-    # quantized dot products: arrays of row pointers and per-row sums are passed as arrays, not thread pointers
-    ("kernels", "inline void dot_q4k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf)",
-                "inline void dot_q4k(device const uchar * w[NR], int nb, device const float * x, ushort lane, INOUT_PARAM float sumf[NR])"),
-    ("kernels", "inline void dot_q6k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf)",
-                "inline void dot_q6k(device const uchar * w[NR], int nb, device const float * x, ushort lane, INOUT_PARAM float sumf[NR])"),
-    ("kernels", "inline void dot_bf16(device const uchar * const * w, int K, device const float * x, ushort lane, thread float * sumf)",
-                "inline void dot_bf16(device const uchar * w[NR], int K, device const float * x, ushort lane, INOUT_PARAM float sumf[NR])"),
-    # the 6-bit scales/mins as bytes of four ushorts (MSL reads them through a byte pointer into the ushort array)
-]
-PATCHES += [
+    # MoE down rows: the 8 activation float4s and the NR per-row sums are arrays, not thread pointers
     ("kernels", "int b, thread const float4 * xv, float wk, thread float * acc)", "int b, const float4 xv[8], float wk, INOUT_PARAM float acc[NR])"),
+    ("bench_kernels", "int b, thread const float4 * xv, float wk, thread float * acc)", "int b, const float4 xv[8], float wk, INOUT_PARAM float acc[NR])"),
 ]
 # source-level macros the patched code relies on (emitted right after the includes of the named file)
 EXTRA_DECLS = {}
@@ -289,21 +286,66 @@ class Kernel:
                 ms.append(f"uint64_t _p{i};")
         return f"struct PC_{self.name} {{ {' '.join(ms)} }};\n"
 
-    def emit(self):
+    def entry(self, ename):
         pro = "".join(f"    {l}\n" for l in self.prologue)
         body = self.body.strip()
         assert body.startswith("{") and body.endswith("}")
         body = "{\n" + pro + body[1:]
+        return f'[shader("compute")]\n[numthreads(TG, 1, 1)]\nvoid {ename}(uniform PC_{self.name} pc, {ENTRY_PARAMS}) ' + body + "\n"
+
+    def emit(self):
         if self.tparams is None:
-            head = f'[shader("compute")]\n[numthreads(TG, 1, 1)]\nvoid {self.name}(uniform PC_{self.name} pc, {ENTRY_PARAMS}) '
-        else:
-            head = f"void {self.name}<{generic_params(self.tparams)}>(PC_{self.name} pc, {IMPL_PARAMS}) "
-        return "#ifndef INK_DECLS_ONLY\n" + self.pc_struct() + head + body + "\n#endif\n"
+            return "#ifndef INK_DECLS_ONLY\n" + self.pc_struct() + self.entry(self.name) + "#endif\n"
+        # template kernels: one concrete entry point per instantiation (instance()), not a generic function - slang
+        # 2026.21 merges same-typed `static groupshared` variables of generic functions into one
+        # (emitted here, where the macros the body uses are defined: they are often #undef'd before the instantiations)
+        TEMPLATES[self.name] = self
+        inst = "".join(self.instance(h, a) for h, a in PENDING.get(self.name, []))
+        for h, a in PENDING.get(self.name, []):
+            EMITTED.add(h)
+        return (f"#ifndef INK_DECLS_ONLY\n{self.pc_struct()}#endif\n"
+                f"// template kernel {self.name}<{', '.join(self.tnames())}>: one entry point per instantiation\n" + inst)
+
+    def tnames(self):
+        return [" ".join(tp.split()).split()[1] for tp in split_top(self.tparams)]
+
+    def instance(self, host, targs):
+        vals = [v.strip() for v in split_top(targs)]
+        names = self.tnames()
+        assert len(vals) == len(names), (self.name, targs)
+        defs = "".join(f"#define {n} ({v})\n" for n, v in zip(names, vals))
+        undefs = "".join(f"#undef {n}\n" for n in names)
+        return "#ifndef INK_DECLS_ONLY\n" + defs + self.entry(host) + undefs + "#endif\n"
+
+
+TEMPLATES = {}       # template kernel name -> Kernel (all files: an instantiation may live in a later file)
+PENDING = {}         # template kernel -> [(host name, template args)] of the file being translated (pre-scanned)
+EMITTED = set()      # host names already emitted at their template's definition
 
 
 def instance_entry(host, base, targs):
-    return (f'[shader("compute")] [numthreads(TG, 1, 1)] void {host}(uniform PC_{base} pc, {ENTRY_PARAMS}) '
-            f'{{ {base}<{targs}>(pc, {ENTRY_ARGS}); }}')
+    if host in EMITTED:
+        return f"// {host}: emitted with template kernel {base}\n"
+    return TEMPLATES[base].instance(host, targs)
+
+
+def prescan_instances(code, msk):
+    """all instantiations in a (masked) file: explicit ones and invocations of instantiation macros"""
+    PENDING.clear()
+    for m in INST.finditer(code):
+        if "#" in code[max(0, code.rfind("\n", 0, m.start())):m.start()]:
+            continue                                   # inside a #define
+        host = msk.strings_only(m.group("host")).strip().strip('"')
+        PENDING.setdefault(m.group("base"), []).append((host, m.group("targs")))
+    for mm in re.finditer(r"#\s*define\s+(\w+)\(([^)]*)\)\s*(template\s*\[\[\s*host_name.*)", code):
+        params = [a.strip() for a in mm.group(2).split(",")]
+        mi = INST.search(mm.group(3))
+        host_expr, base, targs = msk.strings_only(mi.group("host")), mi.group("base"), mi.group("targs")
+        for inv in re.finditer(r"(?<![#\w])" + mm.group(1) + r"\s*\(([^()]*)\)", code[mm.end():]):
+            env = dict(zip(params, [a.strip() for a in split_top(inv.group(1))]))
+            host = "".join(s if q else env[a] for q, s, a in ((x[0] != "", x[0], x[1]) for x in re.findall(r'"([^"]*)"|#\s*(\w+)', host_expr)))
+            ta = re.sub(r"\b(" + "|".join(params) + r")\b", lambda n: env[n.group(1)], targs)
+            PENDING.setdefault(base, []).append((host, ta))
 
 
 def host_name_tokens(expr):
@@ -326,6 +368,12 @@ def convert_param_decl(p, generic_names):
     assert m, s
     ty, nm, arr = m.group(1), m.group(2), "".join(m.group(3).split())
     bt = base_type(ty.replace("*", " ").replace("&", " "))
+    if "NR" in generic_names and "*" in ty and not arr:
+        # row-blocked helpers (template <int NR>): `const * const * w` = NR row pointers, `thread T * acc` = NR sums
+        if ty.count("*") == 2:
+            return f"{bt}* {nm}[NR]"
+        if re.search(r"\bthread\b", ty):
+            return f"{'' if re.search(chr(92) + 'bconst' + chr(92) + 'b', ty) else 'inout '}{bt} {nm}[NR]"
     if arr:      # array parameters decay to pointers in MSL
         dims = re.findall(r"\[[^\]]*\]", arr)
         if "*" in ty:            # an array of pointers (in thread memory), read-only in the callee
@@ -811,7 +859,8 @@ def translate_block(ctx, head, body, tail):
         return h2 + " " + map_types_memory(body) + tail
     mf = FUNC_HEAD.match(h)
     if mf and "=" not in h:
-        params = ", ".join(convert_param_decl(p, ()) for p in split_top(mf.group("params")) if strip_comments(p).strip())
+        tnames = [" ".join(x.split()).split()[-1] for x in split_top(mf.group("tp"))] if mf.group("tp") else []
+        params = ", ".join(convert_param_decl(p, tnames) for p in split_top(mf.group("params")) if strip_comments(p).strip())
         if ctx.needs_hand_port(body) or "FIXME" in params or THREAD_PTR.search(strip_comments(body)):
             ctx.skipped.append(mf.group("name"))
             return f"// {mf.group('name')}: hand port (shaders/*.slang)\n"
@@ -831,17 +880,32 @@ def translate_pp(ctx, line):
     md = re.match(r"#\s*define\s+(\w+)", line)
     if md and ctx.needs_hand_port(line[md.end():]):
         ctx.hand_macros.append(md.group(1))
-    # host_name instantiations inside macros
-    def inst(m):
-        if m.group("base") in ctx.skipped:
-            return ""
-        host = host_name_tokens(ctx.msk.strings_only(m.group("host")))
-        return instance_entry(host, m.group("base"), m.group("targs"))
-    if INST.search(line):
-        mname = re.match(r"#\s*define\s+(\w+)(\([^)]*\))?", line)
-        body = INST.sub(inst, line)
-        return (f"#ifndef INK_DECLS_ONLY\n{body}\n#else\n#define {mname.group(1)}{mname.group(2) or ''}\n#endif")
+    # host_name instantiations inside macros: expanded at the invocations (see expand_inst_macros)
+    mi = INST.search(line)
+    if mi:
+        mname = re.match(r"#\s*define\s+(\w+)\(([^)]*)\)", line)
+        INST_MACROS[mname.group(1)] = ([a.strip() for a in mname.group(2).split(",")], ctx.msk.strings_only(mi.group("host")),
+                                       mi.group("base"), mi.group("targs"))
+        return f"// instantiation macro {mname.group(1)}: expanded at its uses"
     return convert_body(line, ctx.fname)
+
+
+INST_MACROS = {}     # macro -> (params, host_name expression, template kernel, template arguments)
+
+
+def expand_inst_macros(ctx, text):
+    """`MIXB(1, 3)` -> the instantiation the macro stands for, with `"k_mix_b_" #NS "_" #NQ` evaluated"""
+    def one(m):
+        params, host_expr, base, targs = INST_MACROS[m.group(1)]
+        args = [a.strip() for a in split_top(m.group(2))]
+        env = dict(zip(params, args))
+        if base in ctx.skipped or base in SKIPPED_GLOBAL or base not in TEMPLATES:
+            return f"// {m.group(0)}: hand port\n"
+        host = "".join(s if s is not None and s != "" and q else env[a]
+                       for q, s, a in ((x[0] != "", x[0], x[1]) for x in re.findall(r'"([^"]*)"|#\s*(\w+)', host_expr)))
+        ta = re.sub(r"\b(" + "|".join(params) + r")\b", lambda n: env[n.group(1)], targs)
+        return "\n" + instance_entry(host, base, ta)
+    return re.sub(r"\b(" + "|".join(INST_MACROS) + r")\s*\(([^()]*)\)", one, text)
 
 
 def translate_decl(ctx, text):
@@ -852,7 +916,7 @@ def translate_decl(ctx, text):
                 return f"// {m.group('base')}<{m.group('targs')}>: hand port\n"
             host = ctx.msk.strings_only(m.group("host")).strip()
             assert re.fullmatch(r'"\w+"', host), host
-            return "#ifndef INK_DECLS_ONLY\n" + instance_entry(host.strip('"'), m.group("base"), m.group("targs")) + "\n#endif\n"
+            return instance_entry(host.strip('"'), m.group("base"), m.group("targs"))
         return INST.sub(inst, t)
     s = strip_comments(t).strip()
     if ctx.needs_hand_port(s):
@@ -888,12 +952,15 @@ def translate(fname, text):
     code = re.sub(r"^\s*using\s+namespace\s+metal\s*;[ \t]*$", "", code, flags=re.M)
     code = rename_reserved(code)
     ctx = Ctx(fname, msk)
+    prescan_instances(code, msk)
     out = []
     macros = re.findall(r"#\s*define\s+(\w+)\([^)]*\)\s*template\s*\[\[\s*host_name", code)
     for it in items(code, macros):
         kind = it[0]
-        if kind in ("ws", "raw"):
+        if kind == "ws":
             out.append(it[1])
+        elif kind == "raw":
+            out.append(expand_inst_macros(ctx, it[1]))
         elif kind == "pp":
             out.append(translate_pp(ctx, it[1]))
         elif kind == "decl":
@@ -938,6 +1005,20 @@ def main():
                           (f", {len(ctx.skipped)} hand-ported: {' '.join(ctx.skipped)}" if ctx.skipped else ""))
             for w in ctx.warnings:
                 report.append(f"  warning: {w}")
+    for name, rs, pat in INLINE:
+        m = re.search(pat, (SRC / rs).read_text(), re.S)
+        assert m, f"inline Metal source {name} not found in src/{rs}"
+        text = m.group(1).replace("\\n", "\n") if "\\n" in m.group(1) else m.group(1)
+        body, ctx = translate(name, text)
+        out = (f"// GENERATED by tools/msl2slang.py from the Metal source embedded in src/{rs} - edit that, not this file.\n"
+               f"#pragma once\n#include \"_common.slang\"\n" + body)
+        path = OUT / f"{name}.slang"
+        if check:
+            if not path.exists() or path.read_text() != out:
+                stale.append(str(path.relative_to(ROOT)))
+        else:
+            path.write_text(out)
+        report.append(f"{name} (src/{rs}): {len([k for k in ctx.kernels if k])} kernels")
     if check:
         if stale:
             sys.exit("msl2slang: stale (rerun tools/msl2slang.py): " + " ".join(stale))
