@@ -12,6 +12,111 @@ the tensor cores, 320 GB/s memory bandwidth), driver 620.73, CUDA 12.4 container
 "The expert pool with the stock model" below. "A current card: RTX 5080" has the same measurements on a
 card from 2025.
 
+## Optimization round 1: prefill (2026-12)
+
+Card for every number in this section: RTX 4090 (24 GB, secure cloud), driver 595.112, NVRTC 12.4. Model:
+`Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf`, every expert on the GPU, exact path. The sections after this one
+describe the state before these changes (Tesla T4, RTX 5080); their analysis of the multiply is superseded by
+"What was slow" below.
+
+### Result
+
+Prefill and decode against the length of the context (text: `src/engine.rs`, Rust source), 64 generated tokens:
+
+| Context | Prefill before | Prefill now | Decode before | Decode now |
+|---:|---:|---:|---:|---:|
+| 23 tokens | 30 tokens/s (0.76 s) | 366 tokens/s (0.06 s) | 56 tokens/s | 95 tokens/s |
+| 216 tokens | 137 tokens/s (1.58 s) | 1,371 tokens/s (0.16 s) | 65 tokens/s | 86 tokens/s |
+| 1,820 tokens | 329 tokens/s | 3,138 tokens/s | 89 tokens/s | 92 tokens/s |
+| 7,783 tokens | 346 tokens/s (22.5 s) | 3,278 tokens/s (2.4 s) | 84 tokens/s | 86 tokens/s |
+| 15,642 tokens | 337 tokens/s (46.4 s) | 3,207 tokens/s (4.9 s) | 77 tokens/s | 79 tokens/s |
+| 29,355 tokens | 325 tokens/s (90.4 s) | 3,057 tokens/s (9.6 s) | 67 tokens/s | 69 tokens/s |
+
+(These rows are from before the Q2_K weight staging change, which adds about 5%: 3,300 tokens/s at 2,394 tokens.)
+The stock `Q4_K_M` model, every expert on the GPU: 285 -> 2,779 tokens/s at 2,394 tokens; 2,905 tokens/s at 1,820
+tokens and 3,074 tokens/s at 7,783 tokens.
+
+With a precomputed `.ikv` cartridge (`inkling-ikv`, files from `tokio/src`; the cartridge replaces the prefill of
+the files, the system prompt and the question are still prefilled):
+
+| Tokens in the cartridge | Prefill without it, before -> now | Pack (once), before -> now | Time to first token with it, before -> now | Decode after the mount, before -> now |
+|---:|---:|---:|---:|---:|
+| 8,667 | 25.3 s -> 2.7 s | 28 s -> 3.7 s | 3.3 s -> 0.97 s | 45 -> 71 tokens/s |
+| 15,088 | 44.2 s -> 4.7 s | 48 s -> 6.3 s | 3.5 s -> 1.23 s | 42 -> 66 tokens/s |
+| 34,897 | 109.2 s -> 11.8 s | 118 s -> 15.0 s | 4.2 s -> 1.92 s | 38 -> 56 tokens/s |
+
+### What was slow
+
+1. **The accumulators were in stack memory.** `matmul2d::run` indexed the 32 accumulators of a thread with a loop
+   variable. With a variable index anywhere in a kernel the compiler cannot keep the array in registers, so every
+   multiply-add went through a load from and a store to the thread's stack (`ld.local` / `st.local` in the PTX). That
+   traffic was the limit, not the arithmetic: a hand-written scalar loop and the tensor-core instruction first both
+   measured 13 TFLOPS. This also means that the experiment with `INK_MATMUL_NOP` below overstated the multiply: with
+   the multiply gone the compiler also removed the weight staging, whose result nobody read.
+2. **The multiply was a scalar loop.** Tensor cores were not used.
+3. **A cold expert pool.** A new process loaded experts on first use, and every fault made the driver run the
+   launches after it again. A prefill of 14 tokens took 1.4 s, and the first tokens decoded at half speed.
+
+### What changed
+
+- **Compile-time dispatch, no fallback at run time** (`src/gpu/rt/ink_rt.h`, `matmul2d::run`). The hot shapes have
+  their own code, chosen with `if constexpr`; a short last k-step is handled with zeros. No variable index into the
+  accumulators is left in those kernels. The loops of the kernels over their accumulators have unroll hints.
+  How to check a kernel: no `ld.local` in its PTX (`INK_KEEP_PTX=1 python3 tools/nvrtc_check.py FILE`).
+- **Tensor cores** (NVIDIA, compute capability 8.0 and newer; `INK_TC=0` switches them off). The multiplies are the
+  PTX instruction `mma.sync.aligned.m16n8k16` with f16 inputs and f32 accumulators: the fp16 GEMM of `k_gemm_sg` and
+  `k_moe_sg`, and in `k_attn_h` the products Q.K^T and P.V. The register layout of that instruction is the "pair"
+  layout the kernels already support for Apple M1-M4 (`INK_ACC_WIDTH 2`), so the kernels did not have to change.
+  The accumulation order of the instruction is not that of the scalar loop: prefill logits differ in the low bits.
+  Decode is not affected.
+- **Other devices** (older NVIDIA cards, ROCm, the emulator): a scalar loop for the GEMM shape with the arithmetic
+  of the old one. Same logit hashes as before; 963 tokens/s on the RTX 4090 with `INK_TC=0`.
+- **The expert pool loads every expert at start** when it has room for all of them (`INK_XPOOL_PRELOAD=0` keeps
+  the loading on demand): 6.8 GiB in 2.7 s for the Q2_K model, once per process.
+- **Q2_K weight staging**: each weight picks one of the four values of its sub-block (same bits).
+
+`inkling bench-mm` (the GEMM loop alone, no model): generic loop 4.6 TFLOPS, scalar loop 14.4, tensor cores 50.8.
+
+| Prefill path, 2,394 tokens | Tokens/s | Logits |
+|---|---:|---|
+| Generic loop (before) | 329 | reference |
+| Scalar loop, accumulators in registers (`INK_TC=0`) | 1,002 | the same bits |
+| Tensor cores: GEMM | 2,048 | low bits differ |
+| Tensor cores: GEMM and attention | 3,128 | low bits differ |
+| + Q2_K weight staging | 3,300 | the same bits as the row above |
+
+Parity with tensor cores (`tools/gpu_test.sh`): stock model decode 39/39, prefill 21/21 and long prompt 23/23 against
+llama.cpp, verify path 32/32; Q2_K model decode 39/39 (same logit hash as before), prefill 21/21, verify path 32/32.
+
+### Where the time goes now
+
+Prefill of 2,394 tokens (0.74 s):
+
+| Kernel | Share | What is left to do |
+|---|---:|---|
+| `k_gemm_sg8` | 20% | runs at about the 50 TFLOPS of `bench-mm`; more needs a different tile structure (two barriers per 32-k step) |
+| `k_moe_sg8`, `k_moe_sg4` | 33% | the same, plus token groups that are not full |
+| `k_attn_h` | 13% | 25% at 29,355 tokens. A few queries over a long context run in one threadgroup per head: 17 question tokens over 34,897 mounted tokens take 0.3 s. The key range should be split over threadgroups, as decode does |
+| `k_tohalf` | 8% | 4 values per thread and about 90 instructions for them |
+| `k_kvcopy`, `k_postconv_b`, `k_kvprep_b` | 18% | small kernels with a lot of index arithmetic per element |
+
+Decode (10.8 ms per token at a short context, 533 launches): `k_mv` 31%, `k_moe_gu_q2k` 23%, `k_mix` 13%,
+`k_attn` 13% (33% at 29,355 tokens), `k_moe_down_q2k` 9%. About 40% of the time is the fixed cost of the launches.
+The fast mode is still slower than exact decode (73 against 93 tokens/s at a short prompt): a verify step costs
+three decode steps.
+
+Time to first token with a cartridge of 34,897 tokens (1.9 s): the mount is 1.3 s and runs on the CPU (no kernel
+launches), the question prefill is 0.5 s (attention, see above), the system prompt 0.16 s.
+
+### Next, in order
+
+1. Decode: fewer launches per token, and the Q2_K dot products (`k_mv`, `k_moe_gu_q2k`).
+2. The verify step of the fast mode (small-batch kernels in `verify.metal` that still use the generic multiply).
+3. `k_attn_h` with few queries over a long context; `k_attn` at long contexts.
+4. The mount of a cartridge (CPU decode and copies into managed memory).
+5. The small prefill kernels, then the tile structure of the GEMMs.
+6. Kernel compile time at the first start (245 s with tensor cores, 406 s for the scalar library).
+
 ## How to measure
 
 ```sh
@@ -151,7 +256,9 @@ Short prompt (23 tokens), `run` against `run --slow`, 48 tokens: Q2_K model 18.5
 
 Not measured yet: `bench --fast` with the stock model.
 
-## Where to work, in order
+## Where to work, in order (before the optimization round)
+
+Items 1 and 2 are done and item 7 (b) is done (see "Optimization round 1" at the top); the current list is there.
 
 1. **The tensor multiply in `ink_rt.h` (`matmul2d::run`, `ink_coop`).** 98.7% of prefill and the
    verify step of the fast mode go through it, and the multiply itself is about 96% of the prefill
