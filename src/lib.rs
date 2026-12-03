@@ -8,6 +8,7 @@ pub mod linalg;
 pub mod loopcd;
 pub mod mechinterp;
 pub mod klibs;
+pub mod msl2c;
 pub mod metal;
 pub mod platform;
 pub mod models;
