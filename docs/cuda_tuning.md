@@ -159,24 +159,69 @@ notes of that round) that the drafter accepts fewer tokens with the compressed m
 
 - **The host waits.** `INK_GPU_HOST=1`, decode of 256 tokens: 76% of the wall time in waits for the GPU, 12% in
   the launch calls (2.5 microseconds each), 11% in the rest of the host. Decode is limited by the GPU.
-- **A launch is cheap, threadgroups are not.** `inkling bench-launch` (2,000 launches queued, one wait):
+- **A launch is cheap, and so are threadgroups.** `inkling bench-launch` (2,000 launches queued, one wait), a
+  kernel that does nothing:
 
-  | Kernel that does nothing | Time per launch |
-  |---|---:|
-  | 1 threadgroup of 32 threads | 2.5 to 3 us |
-  | 262,144 threads as 8,192 threadgroups of 32 | 53 us |
-  | ... as 2,048 threadgroups of 128 (the grid of `k_moe_gu_q2k`) | 20 us |
-  | ... as 256 threadgroups of 1,024 | 9.5 us |
+  | Grid | With the fault check at kernel entry | Without it |
+  |---|---:|---:|
+  | 1 threadgroup of 32 threads | 2.5 to 3 us | 2.6 us |
+  | 262,144 threads as 8,192 threadgroups of 32 | 53 us | 5.4 us |
+  | ... as 2,048 threadgroups of 128 (the grid of `k_moe_gu_q2k`) | 20 us | 2.8 us |
+  | ... as 256 threadgroups of 1,024 | 9.5 us | 2.7 us |
+
+  The first column is what this section said first, under the heading "threadgroups are not cheap". It measured
+  something else: a kernel of a pool that can fault starts with a check, and thread 0 of every threadgroup wrote
+  the number of the launch into one word. Thousands of writes of one word from all processors of the GPU take that
+  long. The engine's kernels do not have the check when every expert is resident (item 6 below), so in the engine
+  the grid costs nothing, and that is why packing threadgroups (below) gained in the microbenchmark and not in the
+  engine. The check now writes the word only where it is not there yet (item 12).
 
   The earlier figure of 8 us per launch came from the profile, which waits after every launch. Merging the 48
   `k_attn_combine` launches of a token into `k_attn` (`INK_FUSE_COMB=1`) changed nothing (92.2 against 92.3
   tokens/s): the merged kernel does the same serial work.
-- **Memory.** The same benchmark reads memory that is not in the cache of the device at about 900 GB/s (12.6 MB in 16
-  us, 403 MB in 461 us). One token reads 2.42 GB of weights (0.85 GB of experts: 48 layer passes x 8 experts; 1.15 GB
-  of dense matrices; 0.38 GB for the output head). That is 2.7 ms; the three kernels that read the weights take 6.8 ms.
-  The other kernels of a token (stream mix, attention at a short context, controllers) take 4.0 ms in about 245
-  launches, which is 0.7 ms at the cost of an empty launch. So the limit of this card for exact decode is near
-  3.4 ms per token (290 tokens/s) against 10.8 ms now.
+- **Memory.** Without the entry check the same benchmark reads 12.6 MB that no cache holds in 15.3 us from launch
+  to launch, for every grid from 512 threadgroups of 128 threads to 256 of 1,024, and 100.7 MB in 108 us: about
+  1,000 GB/s after the 2.7 us of a launch. One token reads 2.42 GB of weights (0.85 GB of experts: 48 layer passes
+  x 8 experts; 1.15 GB of dense matrices; 0.38 GB for the output head): 2.4 ms. So the limit of this card for exact
+  decode is near 3.5 ms per token (290 tokens/s).
+- **What an instruction costs** (the same benchmark with other kernel bodies, `INK_KSRC` and `INK_BENCH_CASES`;
+  no entry check):
+
+  | In one simdgroup | Time |
+  |---|---:|
+  | multiply-add in a chain | about 1 ns |
+  | a read of device memory whose result the next instruction needs: memory in no cache / in the L2 cache / in the cache of the processor | 58 / 30 / 5 ns |
+  | four reads issued one after the other, then the first use | 48 ns for the four |
+  | one read of 16 bytes per lane (`ld.global.v4`) | 150 ns (slower than four reads of 4 bytes) |
+  | eight single bytes of one line | 111 ns |
+  | a shuffle between lanes | 16 ns |
+  | `simd_sum` (five shuffles) | 57 ns; 82 ns with 24 simdgroups on one processor |
+  | threadgroup barrier | 28 ns; 42 ns with 24 simdgroups |
+  | simdgroup barrier | 12 ns |
+  | device fence (`__threadfence`, in `last_tg`) | 250 ns |
+  | 1,000 multiply-adds in each of 24 simdgroups of one threadgroup | 1.6 us (one simdgroup alone: 1.0 us) |
+
+  A simdgroup stops at the first instruction that needs a value that is still on its way, and reads that it issued
+  before that point are in flight together. So the time of a small kernel is the number of such stops times 30 to
+  60 ns, plus its reductions and fences, and not its arithmetic.
+- **What a kernel costs in the pipeline** (`INK_KSKIP=k_mix` leaves a kernel out, `INK_KNOP=k_mix` launches an empty
+  kernel on its grid; the output is garbage, the time is what is asked for). At 144 tokens/s (7.0 ms per token):
+
+  | Kernel | Launches per token | Per launch | Per token |
+  |---|---:|---:|---:|
+  | `k_moe_gu_q2k` | 48 | 21.1 us | 1.01 ms |
+  | `k_mv`, Q, K, V and gates (137,600 threads) | 48 | 21 us | 1.00 ms |
+  | `k_mix` | 97 | 9.9 us | 0.96 ms |
+  | `k_moe_down_q2k` | 48 | 18.5 us | 0.89 ms |
+  | `k_mv`, router (leaving it out changes the routing: an upper bound) | 48 | 15.6 us | 0.75 ms |
+  | `k_mv`, attention output (36,864 threads) | 48 | 10.6 us | 0.51 ms |
+  | `k_mv`, controllers (3,072 and 1,024 threads) | 48 | 10 us | 0.48 ms |
+  | `k_attn`, `k_attn_combine` | 96 | 4.8 us | 0.46 ms |
+  | `k_mv`, output head | 1 | 430 us | 0.43 ms |
+  | `k_ctrl_apply` | 48 | 7.1 us | 0.34 ms |
+  | every kernel replaced by an empty one | 533 | 2.4 us | 1.6 ms (the host's launch calls) |
+
+  An empty kernel in place of a small one costs 1 to 2 us in the pipeline.
 - **The drafter is as good on the compressed models as on the stock model.** Tokens accepted per step (E[L]) at a
   fixed draft length of 7, Rust AVL prompt, effort low: stock 2.84, Healed Q2_K 3.39, QAD Q2_K 3.49. The fast mode
   was slower than exact decode because a verify step cost 42 ms against 10.8 ms for a decode step, not because of
