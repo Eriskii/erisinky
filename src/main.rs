@@ -506,6 +506,8 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
                 think_id,
                 end_msg_id,
                 text_id,
+                dyn_mode: false,
+                extend_scale: 0.0,
             });
             eprintln!(
                 "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{src}`, 0.000% outside thinking)",
@@ -1262,6 +1264,32 @@ fn main() {
         "serve" => run_serve(&o),
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
+        "varloop-bench" => {
+            let eng = Engine::load_with_passes(&o.model, o.ctx, engine::KV8.load(std::sync::atomic::Ordering::Relaxed), Some(5));
+            if !o.eris.is_empty() && o.eris != "none" && std::path::Path::new(&o.eris).exists() {
+                let ad0 = persona::PersonaAdapter::load(&eng, &o.eris).expect("load --eris .ilora");
+                let ad1 = persona::PersonaAdapter::empty(&eng, "none");
+                eng.attach_persona(persona::PersonaHook::new(&eng, ad0, ad1));
+                eng.set_persona_blend(0.0, 1.0, persona::PersonaParts::All);
+            }
+            let tk = Tokenizer::load(&eng.g);
+            let _ = apply_think_compress_opts(&o, &eng, &tk);
+            let mut ds_opt = if o.dspark_on || (!o.dspark.is_empty() && std::path::Path::new(&o.dspark).exists()) {
+                match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
+                    Ok(ds) => Some(ds),
+                    Err(e) => { eprintln!("[varloop-bench] DSpark load failed ({e}); running without DSpark"); None }
+                }
+            } else {
+                None
+            };
+            let max_new = if o.n_set { o.n } else { 1536 };
+            let eff = effort_str(&o.effort);
+            let temp = if o.temp_set { o.temp } else { 0.0 };
+            inkling::varloop_bench::run_prompts_eval(
+                &eng, &tk, ds_opt.as_mut(), &o.prompts_file, &o.policy, &eff, max_new,
+                temp, o.top_p, o.top_k, o.seed,
+            );
+        }
         "bench" => {
             if o.fast_explicit {
                 apply_fast_defaults(&mut o);

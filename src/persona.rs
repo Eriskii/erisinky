@@ -568,7 +568,8 @@ impl PersonaHook {
     #[inline]
     pub fn has_moe_lora(&self) -> bool {
         let (s0, s1) = self.moe_scales();
-        s0 != 0.0 || s1 != 0.0
+        (s0 != 0.0 && self.ad0.layers.iter().any(|l| l.moe.present()))
+            || (s1 != 0.0 && self.ad1.layers.iter().any(|l| l.moe.present()))
     }
 
     /// Update live blend weights: `mix` in [0, 1] (0 = ad0/Eris, 1 = ad1/Ziz), `strength` in [0, 3].

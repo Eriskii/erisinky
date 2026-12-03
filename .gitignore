@@ -8,3 +8,19 @@
 /ref/*.log
 /tools/ref_logits
 .DS_Store
+__pycache__/
+*.pyc
+# local VarLoop experiment outputs, checkpoints & scratch scripts
+/runs/
+/benchmarks/
+*.ilora
+/*.json
+/*.jsonl
+/bench_public.py
+/bench_targeted.py
+/build_4l_skill_port_data.py
+/build_mixed_suite.py
+/build_track2_pool.py
+/collect_track2_rollouts.py
+/public_sample_check.py
+/train_varloop_grpo.py

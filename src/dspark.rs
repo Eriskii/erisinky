@@ -1843,6 +1843,105 @@ impl AdaptiveK {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum L17Event {
+    #[default]
+    None,
+    DropTo3L,
+    SpikeTo4L,
+    WhiteboardSwap,
+    GracefulFinish,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct L17CtrlCfg {
+    pub drop_delta: f32,
+    pub spike_delta: f32,
+    pub basin_cos: f32,
+    pub min_wave_toks: usize,
+    pub max_wave_toks: usize,
+    pub wave_allowed: bool,
+    pub hb_interval: usize,
+    pub hb_toks: usize,
+}
+
+pub struct L17CtrlState {
+    pub ema_delta: f32,
+    pub ema_fast: [f32; 288],
+    pub ema_slow: [f32; 288],
+    pub ema_inited: bool,
+    pub stay_toks: usize,
+    pub wave_think_toks: usize,
+    pub low_cert_streak: usize,
+    pub gray_stall_toks: usize,
+    pub gray_or_stall_3l: usize,
+    pub basin_lock_toks: usize,
+    pub in_heartbeat: bool,
+    pub in_think: bool,
+    pub dyn_ring: [bool; 64],
+    pub dyn_ring_pos: usize,
+    pub dyn_think_seen: usize,
+    pub dyn_scale: f32,
+    pub last_basin_cos: f32,
+    pub last_lm_frac: f32,
+    pub diag_bucket: usize,
+    pub n_drops: usize,
+    pub n_spikes: usize,
+    pub n_hb_ret: usize,
+    pub n_hb_pro: usize,
+}
+
+impl Default for L17CtrlState {
+    fn default() -> Self {
+        Self {
+            ema_delta: 0.0,
+            ema_fast: [0.0; 288],
+            ema_slow: [0.0; 288],
+            ema_inited: false,
+            stay_toks: 0,
+            wave_think_toks: 0,
+            low_cert_streak: 0,
+            gray_stall_toks: 0,
+            gray_or_stall_3l: 0,
+            basin_lock_toks: 0,
+            in_heartbeat: false,
+            in_think: false,
+            dyn_ring: [false; 64],
+            dyn_ring_pos: 0,
+            dyn_think_seen: 0,
+            dyn_scale: 0.0,
+            last_basin_cos: 0.0,
+            last_lm_frac: 0.0,
+            diag_bucket: 0,
+            n_drops: 0,
+            n_spikes: 0,
+            n_hb_ret: 0,
+            n_hb_pro: 0,
+        }
+    }
+}
+
+impl L17CtrlState {
+    pub fn reset_wave(&mut self) {
+        let (nd, ns, nhr, nhp) = (self.n_drops, self.n_spikes, self.n_hb_ret, self.n_hb_pro);
+        *self = Self::default();
+        self.n_drops = nd;
+        self.n_spikes = ns;
+        self.n_hb_ret = nhr;
+        self.n_hb_pro = nhp;
+    }
+    pub fn on_depth_switch(&mut self) {
+        self.stay_toks = 0;
+        self.ema_delta = 0.0;
+    }
+    pub fn on_fresh_tool(&mut self) {
+        self.low_cert_streak = 0;
+        self.gray_stall_toks = 0;
+        self.gray_or_stall_3l = 0;
+        self.in_heartbeat = false;
+    }
+}
+
 // ----------------------------------------------------------------------------- Lossless Speculative Decoding Drivers
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
@@ -1860,6 +1959,13 @@ pub struct SpecStats {
     pub end_pos: usize,
     /// Final emitted token sitting uncommitted right at `end_pos` (ready to be passed as `pending` on the next turn).
     pub pending_tok: Option<u32>,
+    /// Number of uncertain tokens escalated from `min_l` to `max_l` (under `emargin` Floodgates mode).
+    pub escalated_steps: usize,
+    /// Zero-cost logit-margin uncertainty telemetry from DSpark's `cur_top64` (used by `cascade` depth router).
+    pub low_margin_toks: usize,
+    pub margin_toks: usize,
+    pub probe_escalated: bool,
+    pub l17_event: L17Event,
 }
 
 impl SpecStats {
@@ -1953,6 +2059,31 @@ pub fn prefill_dense_with_dspark(
 pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     eng: &Engine,
     dspark: &mut DSpark,
+    sam: Option<&mut DualSamDrafter>,
+    p0: usize,
+    anchor_tok: u32,
+    max_new_toks: usize,
+    n_spec: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+    on_token: F,
+) -> (Vec<u32>, SpecStats) {
+    generate_spec_dense_varloop(
+        eng, dspark, sam, p0, anchor_tok, max_new_toks, n_spec,
+        temp, top_p, top_k, rng, None, None, None, on_token,
+    )
+}
+
+/// VarLoop-aware Dense speculative generation:
+/// - `emargin_cfg = Some((min_l, max_l, margin_thr))`: verifies batches at `min_l` and escalates only uncertain tokens to `max_l`.
+/// - `probe_cfg = Some((early_toks, max_probe_toks, max_low_margin_frac))`: fast shallow probe that sets `stats.probe_escalated = true`
+///   and stops early whenever uncertainty spikes or generation exceeds `max_probe_toks` (zero KV poisoning!).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
+    eng: &Engine,
+    dspark: &mut DSpark,
     mut sam: Option<&mut DualSamDrafter>,
     mut p0: usize,
     mut anchor_tok: u32,
@@ -1962,8 +2093,14 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     top_p: f32,
     top_k: usize,
     rng: &mut u64,
+    emargin_cfg: Option<(usize, usize, f32)>,
+    probe_cfg: Option<(usize, usize, f32)>,
+    mut l17_ctrl: Option<(L17CtrlCfg, &mut L17CtrlState)>,
     mut on_token: F,
 ) -> (Vec<u32>, SpecStats) {
+    if let Some((min_l, _, _)) = emargin_cfg {
+        eng.set_loops(min_l);
+    }
     let t_wall = Instant::now();
     let mut out = vec![anchor_tok];
     let mut stats = SpecStats { end_pos: p0, pending_tok: Some(anchor_tok), ..Default::default() };
@@ -1976,14 +2113,29 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     let auto_k = n_spec == 0;
     let fixed_k = n_spec.clamp(1, DS_MAX_SPEC);
     let ts_cfg = eng.think_steer_cfg.get();
-    let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
-    let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
-    let set_ts = |in_th: bool| {
+    let ts_on = (ts_cfg.scale.abs() > 1e-6 || (ts_cfg.dyn_mode && ts_cfg.extend_scale.abs() > 1e-6)) && ts_cfg.think_id != 0;
+    let mut in_think = if let Some((_, ref lst)) = l17_ctrl {
+        lst.in_think || (ts_cfg.think_id != 0 && anchor_tok == ts_cfg.think_id)
+    } else {
+        ts_on && anchor_tok == ts_cfg.think_id
+    };
+    let mut dyn_ring = l17_ctrl.as_ref().map_or([false; 64], |(_, lst)| lst.dyn_ring);
+    let mut dyn_ring_pos = l17_ctrl.as_ref().map_or(0usize, |(_, lst)| lst.dyn_ring_pos);
+    let mut dyn_think_seen = l17_ctrl.as_ref().map_or(0usize, |(_, lst)| lst.dyn_think_seen);
+    let mut dyn_scale = l17_ctrl.as_ref().map_or(0.0f32, |(_, lst)| lst.dyn_scale);
+    let set_ts = |in_th: bool, d_sc: f32| {
         if ts_on {
-            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+            let sc = if !in_th {
+                0.0
+            } else if ts_cfg.dyn_mode {
+                d_sc
+            } else {
+                ts_cfg.scale
+            };
+            eng.think_steer_scales.set([sc; 8]);
         }
     };
-    set_ts(in_think);
+    set_ts(in_think, dyn_scale);
     let mut adapt = AdaptiveK::new(false, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
     eng.reserve(p0 + max_new_toks + 16, true);
@@ -2036,17 +2188,185 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
 
+        // Optional Floodgates `min_l -> max_l` uncertainty check using the free GPU-verified top-64 logits!
+        let esc_idx = if let Some((_, _, mthr)) = emargin_cfg {
+            (0..n_commit_full).find(|&i| {
+                let tk64 = &cur_top64[i];
+                tk64.k >= 2 && (tk64.vals[0] - tk64.vals[1]) < mthr
+            })
+        } else {
+            None
+        };
+
+        if let (Some((min_l, max_l, _)), Some(ei)) = (emargin_cfg, esc_idx) {
+            // 1. Emit & commit the confident prefix `0..ei` at `min_l`, mirroring Pass (min_l-1) -> max_l.
+            let mut stop = false;
+            if ei > 0 {
+                let mut emit_pre = 0usize;
+                let mut last_pre = anchor_tok;
+                for &tok in &cur_prop.tokens[..ei] {
+                    out.push(tok);
+                    emit_pre += 1;
+                    last_pre = tok;
+                    if ts_on {
+                        if tok == ts_cfg.think_id { in_think = true; }
+                        else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+                    }
+                    if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
+                    if !on_token(tok) || out.len() >= max_new_toks {
+                        stop = true;
+                        break;
+                    }
+                }
+                let cb_pre = eng.gpu.cmd();
+                let e_pre = Enc::new(&cb_pre);
+                eng.encode_commit_verify_dense(&e_pre, p0, emit_pre);
+                let taps_buf = eng.verify_taps_buf();
+                dspark.encode_ingest_context_kv_chunk(&e_pre, &taps_buf, 8, 0, emit_pre, p0, true);
+                e_pre.end();
+                cb_pre.commit();
+                cb_pre.waitUntilCompleted();
+                stats.ingest_ms += (cb_pre.GPUEndTime() - cb_pre.GPUStartTime()) * 1e3;
+                eng.mirror_pass_kv_cs_range(p0, emit_pre, min_l - 1, max_l, true);
+                p0 += emit_pre;
+                anchor_tok = last_pre;
+                stats.tokens_accepted += emit_pre;
+                stats.tokens_emitted += emit_pre;
+                stats.end_pos = p0;
+                stats.pending_tok = Some(anchor_tok);
+                if stop { break; }
+            } else {
+                eng.mirror_pass_kv_cs_range(p0, 0, min_l - 1, max_l, true);
+            }
+
+            // 2. Escalate the single uncertain token at `p0` to `max_l` (5L)!
+            eng.set_loops(max_l);
+            let (top64_hi, v_hi_ms) = eng.verify_tokens_dense(p0, &[anchor_tok], true);
+            stats.verify_ms += v_hi_ms;
+            let tok_hi = if temp <= 0.0 {
+                top64_hi[0].ids[0]
+            } else {
+                let mut tk = top64_hi[0].clone();
+                tk.k = top_k.clamp(1, 64);
+                let dist = filtered_target_dist(&tk, temp, top_p, tk.k, eng.effective_decode_softcap());
+                sample_dist(&dist, rng)
+            };
+            out.push(tok_hi);
+            if ts_on {
+                if tok_hi == ts_cfg.think_id { in_think = true; }
+                else if tok_hi == ts_cfg.end_msg_id || tok_hi == ts_cfg.text_id { in_think = false; }
+            }
+            if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok_hi); }
+            if !on_token(tok_hi) || out.len() >= max_new_toks {
+                stop = true;
+            }
+            set_ts(in_think && !stop, dyn_scale);
+            stats.escalated_steps += 1;
+            stats.steps += 1;
+            stats.tokens_drafted += k_act;
+            stats.tokens_emitted += 1;
+
+            let next_p0 = p0 + 1;
+            let next_anchor = tok_hi;
+            let (next_sam_prop, next_gpu_k) = if stop {
+                (None, None)
+            } else {
+                let rem_next = max_new_toks - out.len();
+                let max_k = if auto_k { DS_MAX_SPEC } else { fixed_k };
+                if let Some(prop) = try_sam(&sam, max_k, rem_next) {
+                    stats.sam_hits += 1;
+                    (Some(prop), None)
+                } else {
+                    let k_next = if auto_k { adapt.choose_k(rem_next.min(DS_MAX_SPEC)) } else { fixed_k.min(rem_next) };
+                    (None, Some(k_next.max(1).min(rem_next)))
+                }
+            };
+
+            // Switch back to fast `min_l` (4L) before encoding next verify batch!
+            eng.set_loops(min_l);
+            if let Some(ref prop) = next_sam_prop {
+                batch.clear();
+                batch.push(next_anchor);
+                batch.extend_from_slice(&prop.tokens);
+                eng.set_tokens(next_p0, &batch);
+            }
+            let cb_hi = eng.gpu.cmd();
+            let e_hi = Enc::new(&cb_hi);
+            eng.encode_commit_verify_dense(&e_hi, p0, 1);
+            let taps_buf = eng.verify_taps_buf();
+            dspark.encode_ingest_context_kv_chunk(&e_hi, &taps_buf, 8, 0, 1, p0, true);
+            if let Some(ref prop) = next_sam_prop {
+                e_hi.barrier();
+                eng.encode_verify_tokens_dense(&e_hi, next_p0, prop.tokens.len() + 1, true);
+            } else if let Some(nk) = next_gpu_k {
+                e_hi.barrier();
+                dspark.encode_draft(eng, &e_hi, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
+                dspark.encode_copy_verify_toks(&e_hi, eng.toks_buf(), next_p0, next_anchor, nk);
+                eng.encode_verify_tokens_dense(&e_hi, next_p0, nk + 1, true);
+            }
+            e_hi.end();
+            cb_hi.commit();
+            cb_hi.waitUntilCompleted();
+            let fused_ms = (cb_hi.GPUEndTime() - cb_hi.GPUStartTime()) * 1e3;
+
+            p0 = next_p0;
+            anchor_tok = next_anchor;
+            stats.end_pos = p0;
+            stats.pending_tok = Some(anchor_tok);
+            if stop {
+                stats.ingest_ms += fused_ms;
+                break;
+            }
+            if let Some(prop) = next_sam_prop {
+                stats.verify_ms += fused_ms;
+                cur_ver_ms = fused_ms;
+                cur_top64 = eng.read_verify_topk(prop.tokens.len() + 1);
+                cur_prop = prop;
+                cur_used_sam = true;
+            } else if let Some(nk) = next_gpu_k {
+                let est_d = adapt.est_draft_ms(nk).min(fused_ms * 0.35);
+                let est_v = (fused_ms - est_d).max(1.0);
+                stats.draft_ms += est_d;
+                stats.verify_ms += est_v;
+                cur_ver_ms = est_v;
+                cur_prop = dspark.read_draft_result(nk, temp, top_p, top_k);
+                cur_top64 = eng.read_verify_topk(nk + 1);
+                cur_used_sam = false;
+            }
+            continue;
+        }
+
         // Emit accepted tokens in exact order, stopping cleanly before committing past EOS / cancel / max_new_toks!
         let mut emit_count = 0usize;
         let mut last_emitted = outcome.next_token;
         let mut stop = false;
-        for &tok in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)) {
+        for (slot_i, &tok) in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)).enumerate() {
+            let mut tok_low_m = false;
+            if slot_i < cur_top64.len() && cur_top64[slot_i].k >= 2 {
+                stats.margin_toks += 1;
+                if (cur_top64[slot_i].vals[0] - cur_top64[slot_i].vals[1]) < 2.0 {
+                    stats.low_margin_toks += 1;
+                    tok_low_m = true;
+                }
+            }
             out.push(tok);
             emit_count += 1;
             last_emitted = tok;
-            if ts_on {
-                if tok == ts_cfg.think_id { in_think = true; }
-                else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+            if ts_on || l17_ctrl.is_some() {
+                if ts_cfg.think_id != 0 && tok == ts_cfg.think_id {
+                    in_think = true;
+                    dyn_think_seen = 0;
+                    dyn_ring = [false; 64];
+                    dyn_ring_pos = 0;
+                    dyn_scale = 0.0;
+                } else if (ts_cfg.end_msg_id != 0 && tok == ts_cfg.end_msg_id) || (ts_cfg.text_id != 0 && tok == ts_cfg.text_id) {
+                    in_think = false;
+                    dyn_scale = 0.0;
+                } else if in_think && (ts_cfg.dyn_mode || l17_ctrl.is_some()) {
+                    dyn_ring[dyn_ring_pos] = tok_low_m;
+                    dyn_ring_pos = (dyn_ring_pos + 1) & 63;
+                    dyn_think_seen += 1;
+                }
             }
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
@@ -2054,7 +2374,166 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                 break;
             }
         }
-        set_ts(in_think && !stop);
+        if ts_on && ts_cfg.dyn_mode && in_think && dyn_think_seen >= 192 {
+            let low_cnt = dyn_ring.iter().filter(|&&b| b).count();
+            let lm_frac = low_cnt as f32 / 64.0;
+            dyn_scale = if lm_frac < 0.04 {
+                ts_cfg.scale
+            } else if lm_frac > 0.14 {
+                ts_cfg.extend_scale
+            } else {
+                0.0
+            };
+        }
+        if let Some((early_toks, max_probe_toks, m_frac)) = probe_cfg {
+            let lm_frac = if stats.margin_toks > 0 { stats.low_margin_toks as f32 / stats.margin_toks as f32 } else { 0.0 };
+            if !stop && stats.margin_toks >= early_toks && lm_frac > m_frac * 1.35 {
+                stats.probe_escalated = true;
+                stop = true;
+            } else if !stop && out.len() >= max_probe_toks {
+                stats.probe_escalated = true;
+                stop = true;
+            } else if stop && !stats.probe_escalated && stats.margin_toks >= 24 && lm_frac > m_frac {
+                stats.probe_escalated = true;
+            }
+        }
+        if let Some((_, ref mut lst)) = l17_ctrl {
+            lst.in_think = in_think;
+            lst.dyn_ring = dyn_ring;
+            lst.dyn_ring_pos = dyn_ring_pos;
+            lst.dyn_think_seen = dyn_think_seen;
+            lst.dyn_scale = dyn_scale;
+        }
+        if !stop {
+            if let Some((lcfg, ref mut lst)) = l17_ctrl {
+                if in_think && emit_count > 0 {
+                    let mut fin_u = [0.0f32; 288];
+                    if let Some(raw_d) = eng.read_l17_metrics(n_draft_acc.min(7), &mut fin_u) {
+                        if !lst.ema_inited {
+                            lst.ema_delta = raw_d;
+                            lst.ema_fast = fin_u;
+                            lst.ema_slow = fin_u;
+                            lst.ema_inited = true;
+                        } else {
+                            lst.ema_delta = if lst.ema_delta == 0.0 { raw_d } else { 0.88 * lst.ema_delta + 0.12 * raw_d };
+                            for j in 0..288 {
+                                lst.ema_fast[j] = 0.92 * lst.ema_fast[j] + 0.08 * fin_u[j];
+                                lst.ema_slow[j] = 0.996 * lst.ema_slow[j] + 0.004 * fin_u[j];
+                            }
+                        }
+                        let (mut dot, mut nf, mut ns) = (0.0f64, 0.0f64, 0.0f64);
+                        for j in 0..288 {
+                            let a = lst.ema_fast[j] as f64;
+                            let b = lst.ema_slow[j] as f64;
+                            dot += a * b;
+                            nf += a * a;
+                            ns += b * b;
+                        }
+                        let bcos = (dot / (nf.sqrt() * ns.sqrt()).max(1e-12)) as f32;
+                        lst.last_basin_cos = bcos;
+                        lst.stay_toks += emit_count;
+                        lst.wave_think_toks += emit_count;
+                        let lm_frac = if dyn_think_seen >= 64 {
+                            dyn_ring.iter().filter(|&&b| b).count() as f32 / 64.0
+                        } else {
+                            0.10
+                        };
+                        lst.last_lm_frac = lm_frac;
+                        let cur_passes = eng.n_pass_override.get().clamp(1, eng.max_passes);
+                        let is_uncertain = lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta);
+                        if is_uncertain {
+                            lst.low_cert_streak += emit_count;
+                        } else {
+                            lst.low_cert_streak = lst.low_cert_streak.saturating_sub(emit_count * 2);
+                        }
+                        if cur_passes >= 4 && !lst.in_heartbeat && lm_frac >= 0.08 && bcos >= lcfg.basin_cos {
+                            lst.gray_stall_toks += emit_count;
+                        } else if lm_frac < 0.06 || bcos < lcfg.basin_cos - 0.01 {
+                            lst.gray_stall_toks = lst.gray_stall_toks.saturating_sub(emit_count * 2);
+                        }
+                        if cur_passes == 3 {
+                            if lm_frac >= 0.08 || bcos >= 0.980 {
+                                lst.gray_or_stall_3l += emit_count;
+                            } else if lm_frac < 0.06 && bcos < 0.975 {
+                                lst.gray_or_stall_3l = lst.gray_or_stall_3l.saturating_sub(emit_count);
+                            }
+                        }
+                        if lst.wave_think_toks >= 1024 {
+                            if bcos >= 0.990 {
+                                lst.basin_lock_toks += emit_count;
+                            } else if bcos < 0.985 {
+                                lst.basin_lock_toks = lst.basin_lock_toks.saturating_sub(emit_count / 2 + 1);
+                            }
+                        }
+                        let diag_on = std::env::var_os("ERISINKY_L17_DIAG").is_some();
+                        if diag_on && lst.wave_think_toks / 256 > lst.diag_bucket {
+                            lst.diag_bucket = lst.wave_think_toks / 256;
+                            eprintln!(
+                                "[l17-diag] L={} hb={} wtok={} stay={} lm={:.3} d={:.4} ema_d={:.4} bcos={:.4} lcs={} gs={} bl={} g3={}",
+                                cur_passes, lst.in_heartbeat as u8, lst.wave_think_toks, lst.stay_toks, lm_frac, raw_d, lst.ema_delta, bcos, lst.low_cert_streak, lst.gray_stall_toks, lst.basin_lock_toks, lst.gray_or_stall_3l
+                            );
+                        }
+                        // Priority 1: Pure L17-geometry Whiteboard Swap (no blind token-count wall on healthy runs!)
+                        if lcfg.wave_allowed && lst.wave_think_toks >= lcfg.min_wave_toks {
+                            let stall_hi = cur_passes >= 4 && !lst.in_heartbeat && lst.low_cert_streak >= 384 && bcos >= lcfg.basin_cos;
+                            let stall_gray = cur_passes >= 4 && !lst.in_heartbeat && lst.gray_stall_toks >= 640 && bcos >= lcfg.basin_cos;
+                            let stall_basin = lst.basin_lock_toks >= 2048 && bcos >= 0.988;
+                            let emerg_cap = lcfg.max_wave_toks > 0 && lst.wave_think_toks >= lcfg.max_wave_toks && bcos >= 0.975;
+                            if stall_hi || stall_gray || stall_basin || emerg_cap {
+                                stats.l17_event = L17Event::WhiteboardSwap;
+                                stop = true;
+                            }
+                        } else if !lcfg.wave_allowed && lst.wave_think_toks >= lcfg.min_wave_toks && lst.basin_lock_toks >= 3072 && bcos >= 0.990 {
+                            // Final-wave L17 basin-lock graceful synthesis: emit complete valid code instead of crashing into 32K truncation!
+                            stats.l17_event = L17Event::GracefulFinish;
+                            stop = true;
+                        }
+                        // Priority 2: Resolve brief 4L Heartbeat Check-In (stay at 4L if 4L disagrees/uncertain, else free zero-mirror DropTo3L!)
+                        if !stop && cur_passes >= 4 && lst.in_heartbeat && lst.stay_toks >= lcfg.hb_toks.max(32) {
+                            let need_4l = lm_frac >= 0.10
+                                || (lcfg.drop_delta > 0.0 && lst.ema_delta >= lcfg.drop_delta)
+                                || (bcos >= lcfg.basin_cos && lm_frac >= 0.08);
+                            lst.in_heartbeat = false;
+                            if need_4l {
+                                lst.n_hb_pro += 1;
+                            } else {
+                                lst.n_hb_ret += 1;
+                                lst.gray_or_stall_3l = 0;
+                                stats.l17_event = L17Event::DropTo3L;
+                                stop = true;
+                            }
+                        }
+                        // Priority 3: At full 4L (at ANY token count), converged -> zero-mirror Drop to 3L!
+                        if !stop && cur_passes >= 4 && !lst.in_heartbeat && lst.stay_toks >= 192 && dyn_think_seen >= 192 {
+                            if lm_frac < 0.06 && (lcfg.drop_delta <= 0.0 || lst.ema_delta < lcfg.drop_delta) {
+                                lst.n_drops += 1;
+                                lst.gray_or_stall_3l = 0;
+                                stats.l17_event = L17Event::DropTo3L;
+                                stop = true;
+                            }
+                        }
+                        // Priority 4: At 3L -> fast uncertainty spike to full 4L, OR gray-zone/basin Heartbeat Check-In!
+                        if !stop && cur_passes == 3 {
+                            if lst.stay_toks >= 128 && dyn_think_seen >= 128 && (lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta)) {
+                                lst.in_heartbeat = false;
+                                lst.n_spikes += 1;
+                                stats.l17_event = L17Event::SpikeTo4L;
+                                stop = true;
+                            } else if lcfg.hb_interval > 0
+                                && lst.stay_toks >= lcfg.hb_interval
+                                && dyn_think_seen >= 192
+                                && (lm_frac >= 0.08 || bcos >= 0.980 || lst.gray_or_stall_3l >= 256)
+                            {
+                                lst.in_heartbeat = true;
+                                stats.l17_event = L17Event::SpikeTo4L;
+                                stop = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_ts(in_think && !stop, dyn_scale);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
@@ -2068,10 +2547,14 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                 (Some(prop), None, false)
             } else if auto_k {
                 let k_next = adapt.choose_k_or_zero(rem_next.min(DS_MAX_SPEC));
-                if k_next == 0 {
+                let cur_passes = eng.n_pass_override.get().clamp(1, eng.max_passes);
+                // On 4L/5L VarLoop, target verify is 33-67% deeper than 3L so DSpark K>=2 beats B=1 K=0;
+                // also keep K>=2 during `probe_cfg` so `cur_top64` margin telemetry stays continuous.
+                if k_next == 0 && emargin_cfg.is_none() && probe_cfg.is_none() && cur_passes <= 3 {
                     (None, None, true)
                 } else {
-                    (None, Some(k_next), false)
+                    let min_k = if cur_passes >= 4 || probe_cfg.is_some() { 2 } else { 1 };
+                    (None, Some(k_next.max(min_k).min(rem_next)), false)
                 }
             } else {
                 (None, Some(fixed_k.min(rem_next)), false)
@@ -2103,6 +2586,9 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
         cb.commit();
         cb.waitUntilCompleted();
         let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        if let Some((min_l, max_l, _)) = emargin_cfg {
+            eng.mirror_pass_kv_cs_range(p0, emit_count, min_l - 1, max_l, false);
+        }
 
         stats.steps += 1;
         stats.tokens_drafted += k_act;
@@ -2309,12 +2795,13 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
     let ts_cfg = eng.think_steer_cfg.get();
     let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
     let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
-    let set_ts = |in_th: bool| {
+    let dyn_scale = ts_cfg.scale;
+    let set_ts = |in_th: bool, d_sc: f32| {
         if ts_on {
-            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+            eng.think_steer_scales.set(if in_th { [d_sc; 8] } else { [0.0; 8] });
         }
     };
-    set_ts(in_think);
+    set_ts(in_think, dyn_scale);
 
     let try_sam = |sam: &Option<&mut DualSamDrafter>, max_k: usize, rem: usize| -> Option<DraftProposal> {
         let s = sam.as_deref()?;
@@ -2382,7 +2869,7 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
                 break;
             }
         }
-        set_ts(in_think && !stop);
+        set_ts(in_think && !stop, dyn_scale);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;

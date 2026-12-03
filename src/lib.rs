@@ -17,6 +17,7 @@ pub mod spec;
 pub mod dspark;
 pub mod tokenizer;
 pub mod unicode_tables;
+pub mod varloop_bench;
 pub mod webui;
 pub mod ws_calib;
 pub mod ws_edit;

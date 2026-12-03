@@ -6,6 +6,7 @@ Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5
 
 - **Part 1 — KV Cartridges & Sparse Paging:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 - **Part 2 — Faster Decoding & Mechanistic Compression:** [Accelerating Inkling 2 Mini (`eriskii.net/research/inkling-turbo`)](https://eriskii.net/research/inkling-turbo)
+- **Part 3 — Variable-Loop (`1..5` Loops), Layer 17 Control & Thinking-Time Execution:** [`docs/varloop/`](docs/varloop/) ([System Card](docs/varloop/system_card.html) · [Layer 17](docs/varloop/README.md#layer-17-latent-steering-looped-heartbeat--basin-lock) · [Thinking-Time Execution & Post-Training](docs/varloop/README.md#thinking-time-execution--on-policy-post-training) · [Full Report](docs/varloop/varloop_report.md))
 
 ---
 
@@ -234,17 +235,18 @@ On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` 
 - **Causal short convolutions (width 4):** Recurrent state on K/V (input-dependent taps on full-attention layers) and residual branch outputs (`1.83 MiB` FP16 total).
 - **5:1 SWA / full attention:** 40 sliding-window (`1,024`-token) layers + 8 global full-attention layers, with sigmoid output gating.
 - **128-expert top-8 MoE:** Sigmoid routing with selection bias and SiTU activation (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`).
-- **Loop controllers:** Low-rank gating in passes 2 and 3 driven by messages mixed from the previous pass.
+- **Loop controllers:** Low-rank gating in passes 2 and 3 (or passes `2..5` on `TML-d24-varloop-research`) driven by messages mixed from the previous pass.
 
 ---
 
 ## Repository Layout
 
 ```text
-src/main.rs             CLI entry point (chat, run, bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
+src/main.rs             CLI entry point (chat, run, bench, varloop-bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
 src/lib.rs              Library exports consumed by companion crates (e.g. ../inkling-ikv)
-src/engine.rs           Weight binding, demand-sized GPU memory layout, fused decode & prefill schedules
-src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse & Tree)
+src/engine.rs           Weight binding, demand-sized GPU memory layout, 1..5 loop-pass schedules, DSpark LoRA hook & KV mirroring
+src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse, Tree & VarLoop)
+src/varloop_bench.rs    VarLoop harness (+ws5p, +loopcd, +dyn_think, +l17_ctrl, +ramp, +frontload, +fast_emit, +sample_check, +wave, python_exec)
 src/spec.rs             Exact/relaxed rejection sampling, EARS, Dual-SAM drafter, and TreeSpec
 src/loopcd.rs           Loop-wise Contrastive Decoding (Hidden / Logits / Adaptive + APC)
 src/ws_edit.rs          Weight-space editing (.ipatch, Plato's Key Procrustes bridge, AlphaEdit, QuaRot WHT32)
@@ -269,6 +271,10 @@ src/metal.rs            Minimal objc2-metal compute wrapper
 src/gguf.rs             Zero-copy mmapped GGUF reader
 src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
 src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
+assets/                 Portable 9 KiB VarLoop Layer-17 steering direction (varloop_think_effort_l17.f32)
+docs/varloop/           Variable-Loop docs: README, Swiss System Card (system_card.html), full report (varloop_report.md) & card image
+tools/public_sample_check.py    Blind prompt-only public sample execution guard for +sample_check
+tools/varloop/          NativeQuant KL-GRPO trainer, LiveBench coding harness & persistent Rust whiteboard CLI (inkling_wb.rs)
 tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
 ```
 
