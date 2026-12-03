@@ -114,6 +114,9 @@ pub struct CudaDrv {
     /// [kernels compiled in this process, kernels read from the cache]
     lazy_stat: Cell<[u32; 2]>,
     probe_fn: Cell<Option<u64>>,
+    /// every expert is on the device and stays there (set by the expert pool after its preload): kernels compiled from
+    /// now on have no residency checks (INK_XALL in the runtime header)
+    xall: Cell<bool>,
     /// kernel handle -> name (for error messages)
     names: RefCell<HashMap<u64, String>>,
     /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
@@ -348,7 +351,7 @@ impl CudaDrv {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
             lazy: vendor == Vendor::Cuda && std::env::var("INK_KERNEL_WHOLE").is_err(), lazy_libs: Default::default(), lazy_fns: Default::default(),
-            lazy_stat: Default::default(), probe_fn: Cell::new(None),
+            lazy_stat: Default::default(), probe_fn: Cell::new(None), xall: Cell::new(false),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
             host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(),
@@ -503,7 +506,15 @@ impl CudaDrv {
             o.push("-DINK_TC=1".into());
             if !o.iter().any(|x| x.starts_with("-arch") || x.starts_with("--gpu-architecture")) { o.insert(0, "--gpu-architecture=sm_80".into()); }
         }
+        if self.xall.get() { o.push("-DINK_XALL=1".into()); }
         o
+    }
+
+    /// The expert pool holds every expert and never evicts: kernels need no residency checks. Only a driver that
+    /// compiles kernels when they are first launched can use this (the libraries are loaded before the pool exists);
+    /// `INK_XALL=0` keeps the checks.
+    pub fn set_all_resident(&self) {
+        if self.lazy && std::env::var("INK_XALL").map_or(true, |v| v != "0") { self.xall.set(true); }
     }
 
     pub fn compile_options(vendor: Vendor) -> Vec<String> {
@@ -595,7 +606,7 @@ impl CudaDrv {
         if let Some(f) = self.lazy_fns.borrow().get(&(lib, name.to_string(), pk_t)) { return Some(*f); }
         let libs = self.lazy_libs.borrow();
         let (head, lkey) = libs.get(&lib)?;
-        let path = self.cache_path(crate::msl2c::fnv1a(&format!("{lkey:016x}\u{0}{name}\u{0}{pk_t}")));
+        let path = self.cache_path(crate::msl2c::fnv1a(&format!("{lkey:016x}\u{0}{name}\u{0}{pk_t}\u{0}{}", self.xall.get() as u8)));
         let mut code = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         let mut st = self.lazy_stat.get();
         if code.is_empty() {

@@ -294,7 +294,11 @@ impl XPool {
         // A cold pool costs more than these copies. Every fault makes the driver run the launches after it again:
         // a decode of 61 tokens from a cold pool loaded 4.6 GiB in 0.9 s and ran 318,000 launches a second time,
         // and a prefill of 14 tokens took 2.5 s. `INK_XPOOL_PRELOAD=0` keeps the loading on demand.
-        if n_units == nl * xp.plan.nexp && std::env::var("INK_XPOOL_PRELOAD").map_or(true, |v| v != "0") { xp.preload(gpu); }
+        if n_units == nl * xp.plan.nexp && std::env::var("INK_XPOOL_PRELOAD").map_or(true, |v| v != "0") {
+            xp.preload(gpu);
+            // every expert is on the device now and none will leave: the kernels can skip their residency checks
+            gpu.set_all_resident();
+        }
         xp
     }
 

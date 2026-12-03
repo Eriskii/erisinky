@@ -142,6 +142,12 @@ impl Gpu {
     pub fn has_kernel(&self, name: &str) -> bool { self.lib.newFunctionWithName(&NSString::from_str(name)).is_some() }
     /// wait for all committed work (Metal: callers wait on their command buffers)
     pub fn sync(&self) {}
+    /// (the CUDA driver compiles kernels at their first launch and can load the ones it has from a cache)
+    pub fn preload_kernels(&self) {}
+    /// (the CUDA driver's expert pool; Apple GPUs address the whole model file)
+    pub fn set_all_resident(&self) {}
+    /// Apple GPUs share memory with the CPU
+    pub fn unified_memory(&self) -> bool { true }
     /// (see the CUDA / ROCm driver: there a threadgroup runs on one of many processors)
     pub fn spreads_threadgroups(&self) -> bool { false }
     /// kernels compiled at their first launch (the CUDA driver does that); none on Metal

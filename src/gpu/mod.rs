@@ -362,8 +362,8 @@ impl Gpu {
         let lib = Self::load(&sh, &format!("{prefix}{src}"));
         // (the prefix says how many consecutive rows a thread holds in a tensor accumulator: 4, or 2 on tensor cores)
         let g = Gpu { sh, accumulator_width: if prefix.contains("INK_ACC_WIDTH 2") { 2 } else { 4 }, metal4: true, lib, psos: Default::default() };
-        // kernels that an earlier run compiled are loaded now; the others when they are first launched
-        for k in kernels { g.pso(k).preload(); }
+        // (nothing is compiled or loaded here: see `preload_kernels`)
+        for k in kernels { g.pso(k); }
         g
     }
 
@@ -494,6 +494,25 @@ impl Gpu {
         self.sh.sync();
         self.sh.pending.lock().unwrap().fault = h;
     }
+    /// Load the kernels of the main library that an earlier run compiled (from the cache on disk); the others are
+    /// compiled when they are first launched. Call it when the device set-up is complete: what the kernels are
+    /// compiled with can depend on it (`set_all_resident`).
+    pub fn preload_kernels(&self) { for p in self.psos.borrow().values() { p.preload(); } }
+
+    /// The expert pool holds every expert for the whole run (see the driver).
+    pub fn set_all_resident(&self) {
+        match &self.sh.drv {
+            Drv::Cuda(d) => d.set_all_resident(),
+            #[cfg(feature = "emu")]
+            _ => {}
+        }
+    }
+
+    /// false on a GPU with memory of its own (CUDA / ROCm): a buffer that the CPU and the GPU both address is managed
+    /// memory there, which moves between the two page by page. Large amounts of data go to such a GPU with `write`
+    /// (one copy), not through `contents()`.
+    pub fn unified_memory(&self) -> bool { !matches!(&self.sh.drv, Drv::Cuda(_)) }
+
     /// true on a device that runs a threadgroup on one of many processors (NVIDIA, AMD): a kernel that does its work in
     /// a few large threadgroups uses a small part of such a GPU, and the engine spreads that work where it can.
     pub fn spreads_threadgroups(&self) -> bool { matches!(&self.sh.drv, Drv::Cuda(_)) }

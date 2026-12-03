@@ -112,9 +112,14 @@ namespace INK_NS {
 // (the emulator samples the flag once per block, as the threads of a block start together on a GPU)
 #define INK_ENTER(b) do { if (ink_emu_cur->skip) return; if (threadIdx.x == 0 && (b)->ctx) (b)->ctx[2] = (unsigned int) (b)->seq + 1u; } while (0)
 #else
+#if defined(INK_XALL)
+// (no faults in this run: nothing to check and nothing to record at the start of a kernel)
+#define INK_ENTER(b) do { INK_PK_ENTER(b) } while (0)
+#else
 #define INK_ENTER(b) do { if ((b)->ctx) { if (*(const volatile unsigned int *) (b)->ctx) return; \
                                          if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } \
                          INK_PK_ENTER(b) } while (0)
+#endif
 #endif
 
 typedef unsigned char uchar;
@@ -515,8 +520,21 @@ INK_FN bool ink_xguard(const uchar * W, ulong tbase, const float * sel, uint n) 
     }
     return ok;
 }
+#if defined(INK_XALL)
+// Every expert is on the device for the whole run (the pool holds all of them; the driver sets INK_XALL after the
+// preload): there are no faults, so a thread does not check the residency of the experts of its token (16 table
+// reads per thread in the MoE kernels) and does not mark the expert it reads as used.
+INK_FN ulong ink_xw_all(const uchar * W, ulong tbase, uint e, ulong ebytes) {
+    if (!(tbase & INK_XTAG)) return tbase + (ulong) e * ebytes;
+    const uint * tab = (const uint *) (W + 4096);
+    return (ulong) tab[((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u + e] << 8;
+}
+#define INK_XW(W, tbase, e, ebytes) ink_xw_all((const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
+#define INK_XGUARD(W, tbase, sel, n)
+#else
 #define INK_XW(W, tbase, e, ebytes) ink_xw((const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
 #define INK_XGUARD(W, tbase, sel, n) do { if (!ink_xguard((const uchar *) (W), (tbase), (sel), (uint) (n))) return; } while (0)
+#endif
 
 // ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the

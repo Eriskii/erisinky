@@ -703,6 +703,9 @@ pub struct Engine {
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    /// while set, `shrink_kv` keeps the K/V buffers (a caller that fills and empties them many times in a row sets it:
+    /// on a GPU with memory of its own every new buffer costs page moves between host and device)
+    pub kv_hold: std::cell::Cell<bool>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -929,6 +932,7 @@ impl Engine {
                 (xp.img.clone(), Some(xp))
             }
         };
+        gpu.preload_kernels();
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
@@ -978,7 +982,7 @@ impl Engine {
             // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
             tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -1793,9 +1797,18 @@ impl Engine {
             let eb = self.kvb;
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
             // every (slot, K|V, group) row block moves to its place in the larger layout
-            unsafe {
-                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
-                for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+            if !self.gpu.unified_memory() {
+                // (a GPU with memory of its own: copies through the driver. A CPU that touches these buffers makes the
+                //  driver move them to the host and back, whole, for the few pages it reads and writes)
+                let n = old * HD * eb;
+                let mut all = vec![0u8; nslots * 2 * NKV * n];
+                self.gpu.read(&buf.borrow(), 0, &mut all);
+                for blk in 0..nslots * 2 * NKV { self.gpu.write(&nb, blk * cap * HD * eb, &all[blk * n..(blk + 1) * n]); }
+            } else {
+                unsafe {
+                    let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                    for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+                }
             }
             *buf.borrow_mut() = nb;
             capc.set(cap);
@@ -1835,6 +1848,7 @@ impl Engine {
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
+        if self.kv_hold.get() { return; }
         let n_swa = self.geom.n_swa;
         let cap0 = KV_CAP0.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
