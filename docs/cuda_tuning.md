@@ -433,13 +433,44 @@ model at its precision. The Metal backend has the same two paths and should show
 
 ### Another CUDA port to compare with
 
-`antstanley/inky-lambda` (GPL-3, like this repository) is a port of the same engine with kernels written in CUDA C.
-Its decode kernels have the structure of the ones here (the same grids, the same dot products). It reports 119.6
-tokens/s for exact decode of the stock `Q4_K_M` model on an L40S; the translated kernels here gave 75 tokens/s for
-that model on an RTX 4090 at the start of this round and give 113 at its end. Differences that remain: its kernels
-get their argument struct by value (here the buffer addresses are, the arguments are read from device memory); it
-has no expert pool; it replays a token's launches as a CUDA graph (its own table: 113.2 -> 119.6 tokens/s). Its
-cartridges are the pool's own format and are uploaded, not converted: 160 ms for 25,234 tokens.
+`antstanley/inky-lambda` (GPL-3, like this repository; read at its commit `fce8754`) is a second port of the same
+engine: about 5,200 lines of kernels written in CUDA C and compiled with `nvcc` when the program is built, made for
+AWS (an L40S with 48 GB, several streams per GPU). All of its numbers are for the stock `Q4_K_M` model on an L40S,
+so only the first row of this table compares like with like:
+
+| | inky-lambda (L40S, stock `Q4_K_M`) | Here (RTX 4090) |
+|---|---:|---:|
+| Exact decode, short context | 119.6 tokens/s with a CUDA graph, 113.2 without | 113 (stock), 157 (Q2_K) |
+| Prefill | 3,154 tokens/s (3,616 tokens), 3,467 (2,423 tokens) | 4,430 (Q2_K, 2,394 tokens) |
+| Sparse decode near 256k tokens | 71 tokens/s at 240k | 108 at 258k (Q2_K) |
+| Mount of a cartridge of 25k tokens | 25 ms | about 1.2 s at the rate of the 258k mount |
+
+**Taken from it:** the residency checks (item 6 above: 93 -> 111 tokens/s) and the bind block by value (item 8).
+Its decode kernels have the structure of the ones here (the same grids, the same dot products) and none of the
+checks; that difference was the first thing to test.
+
+**In both, made separately:** the sparse attention spread over up to 16 threadgroups with a combine kernel (its
+`nsplit=16`; item 3 here), tensor cores for the prefill multiply, quantized blocks read in words before the
+arithmetic.
+
+**In it and not here** (candidates, none of them tried):
+
+1. A token's launches replayed as a CUDA graph: 113.2 -> 119.6 tokens/s in its own table (6%).
+2. `k_sample_filter`: a kernel leaves the sampler's candidates (softcapped score within 18 x temperature of the
+   maximum), and the host reads about 320 bytes instead of the 800 KiB of logits. Exact decode with sampling here
+   reads all logits every token (`eng.logits()` in `src/session.rs`): 143 tokens/s against 157 greedy, 0.6 ms per
+   token.
+3. Attention on tensor cores in prefill (`k_attn_wmma`) and a stream mix for a batch without barriers
+   (`k_mix_b`): the forms to compare `k_attn_verify_dense_4` (2.3 ms of a verify step) and `k_mix_verify` with.
+4. Cartridges in the pool's own format, copied into the pool (the last row of the table). Its files were not
+   checked against `inkling-ikv`'s.
+5. Outside the aim of this port: several streams that share one mounted cartridge, an HTTP / Lambda server, a model
+   loader with pinned double buffers (16.28 GiB in 1.7 s), contexts up to 3.25M tokens in 48 GB.
+
+**Here and not in it:** Q2_K (its loader asserts Q4_K for the experts' gate/up matrices and it has no Q2_K
+kernels, so the compressed models do not load); the expert pool (its model must fit in VRAM whole, 16.3 GB for the
+stock model, so no 12 GB or 16 GB card); the drafter and the verify path (no fast mode); one kernel source for
+Metal, CUDA and ROCm with the logit hashes of the Metal engine (it checks against llama.cpp).
 
 ### Next, in order
 
@@ -451,6 +482,8 @@ cartridges are the pool's own format and are uploaded, not converted: 160 ms for
    1.1 ms), the output head (1.9 ms), `k_mix_verify` (121 launches).
 3. **Decode.** `k_moe_gu_q2k` (20 us against 15); the router and controller `k_mv` (reads first in `dot_bf16`; the
    top-k in the last threadgroup has 16 reductions; `last_tg` has two device fences of 250 ns); `k_attn`.
+   From the comparison above: a candidate filter on the GPU for sampling (0.6 ms per token), and a CUDA graph for
+   the launches of a token.
 4. **The mount**: copy a cartridge's pages into the pool without the round trip through fp16.
 
 ## How to measure
