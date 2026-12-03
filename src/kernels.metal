@@ -302,6 +302,30 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
     device const block_q4_K * row = (device const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
+#ifdef INK_RT_H
+    // NVIDIA / AMD: the row is 9 blocks of memory that nothing has read lately, and a thread that reads them one after
+    // the other waits for each. Read the two words a thread needs of every block first (the waits then overlap); the
+    // scales are in the cache line of the first one. The arithmetic is unchanged.
+    uint hd[9]; uchar q8[9];
+    #pragma unroll
+    for (int k = 0; k < 9; k++) {
+        const int pair = tid / 64, l = tid % 64;
+        hd[k] = *(device const uint *) &row[k];
+        q8[k] = row[k].qs[pair * 32 + (l & 31)];
+    }
+    #pragma unroll
+    for (int k = 0; k < 9; k++) {
+        const int j = tid, pair = j / 64, l = j % 64;
+        device const block_q4_K & b = row[k];
+        const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+        const uchar q = q8[k];
+        const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+        float sc, m;
+        scale_min_k4(sub, b.scales, sc, m);
+        v[k] = float(as_type<half>((ushort) (hd[k] & 0xFFFFu))) * sc * qv - float(as_type<half>((ushort) (hd[k] >> 16))) * m;
+        ss += v[k] * v[k];
+    }
+#else
     for (int k = 0; k < 9; k++) {
         const int j = tid, pair = j / 64, l = j % 64;
         device const block_q4_K & b = row[k];
@@ -313,6 +337,7 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
         v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
         ss += v[k] * v[k];
     }
+#endif
     ss = tg_sum(ss, sh, sg, lane, 8);
     const float r = rsqrt(ss / E + a.eps);
     device const float * w = (device const float *) (PB + a.norm_off);
@@ -342,6 +367,9 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
     threadgroup float part[24][32];
     threadgroup float red[32];
     threadgroup float sh2[24][4];
+#ifdef INK_RT_H
+    threadgroup float wsh[4][6];
+#endif
     const uint nS = J.nS, nQ = J.nQ;
     float s[6][3];
     #pragma unroll
@@ -373,6 +401,29 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 30) { float t = 0; for (int g = 0; g < 24; g++) t += part[g][tid]; red[tid] = t; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef INK_RT_H
+        // NVIDIA / AMD: this threadgroup runs on one processor of the GPU, and the 24 softmax weights are the same for
+        // all 768 threads: four threads compute them (one per query), the others read them. Same arithmetic, same bits.
+        if (tid < 4) {
+            const uint q = tid;
+            float rr[6], sc[6], mx = -INFINITY;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) rr[i] = rsqrt(red[i * 5] / E + 1e-6f);
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY; mx = max(mx, sc[i]); }
+            float den = 0;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? exp(sc[i] - mx) : 0.0f; den += sc[i]; }
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) wsh[q][i] = sc[i] / den * rr[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            #pragma unroll
+            for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += wsh[q][i] * s[i][k]; o[q][k] = acc; }
+        }
+#else
         float rr[6];
         #pragma unroll
         for (uint i = 0; i < 6; i++) rr[i] = rsqrt(red[i * 5] / E + 1e-6f);
@@ -389,6 +440,7 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             #pragma unroll
             for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
         }
+#endif
     }
     const uint nOut = J.q_off < 0 ? 1 : nQ;
     // optional RMSNorm per output: one reduction round for all outputs
