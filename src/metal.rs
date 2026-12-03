@@ -159,6 +159,13 @@ impl Gpu {
 /// true if the command buffer ran to completion without an error (call after `waitUntilCompleted`)
 pub fn cmd_completed(cb: &CmdBuf) -> bool { cb.status() == MTLCommandBufferStatus::Completed }
 
+/// A copy from a buffer to host memory (Apple GPUs share memory with the CPU; the CUDA / ROCm backend copies through
+/// the driver)
+pub fn buf_read(b: &Buf, off: usize, dst: &mut [u8]) {
+    assert!(off + dst.len() <= b.length());
+    unsafe { std::ptr::copy_nonoverlapping((b.contents().as_ptr() as *const u8).add(off), dst.as_mut_ptr(), dst.len()); }
+}
+
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
 }

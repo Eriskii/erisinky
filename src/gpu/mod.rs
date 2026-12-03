@@ -180,6 +180,18 @@ impl PsoInner {
 }
 pub type Pso = Arc<PsoInner>;
 
+/// `Gpu::read` for code that has the buffer and no `Gpu` at hand: a copy to host memory after all committed work,
+/// through the driver on a GPU with memory of its own (never through `contents()`, which moves pages).
+pub fn buf_read(b: &Buf, off: usize, dst: &mut [u8]) {
+    assert!(off + dst.len() <= b.len);
+    b.sh.sync();
+    match &b.sh.drv {
+        Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
+        #[cfg(feature = "emu")]
+        _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
+    }
+}
+
 /// State that buffers, command buffers and the `Gpu` share.
 pub(crate) struct Shared {
     pub(crate) drv: Drv,

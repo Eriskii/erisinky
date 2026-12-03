@@ -706,8 +706,8 @@ pub struct Engine {
     /// while set, `shrink_kv` keeps the K/V buffers (a caller that fills and empties them many times in a row sets it:
     /// on a GPU with memory of its own every new buffer costs page moves between host and device)
     pub kv_hold: std::cell::Cell<bool>,
-    /// host copy of the token buffer on a GPU with memory of its own (see `set_tokens`)
-    toks_host: RefCell<Vec<i32>>,
+    /// host copy of the last logits on such a GPU (see `logits`)
+    logits_host: RefCell<Vec<f32>>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -984,7 +984,7 @@ impl Engine {
             // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
             tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), toks_host: RefCell::new(Vec::new()),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), logits_host: RefCell::new(Vec::new()),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -2453,22 +2453,17 @@ impl Engine {
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
         assert!(start + toks.len() <= self.max_ctx + 8, "set_tokens out of bounds: {}..{} > {}", start, start + toks.len(), self.max_ctx + 8);
         if !self.gpu.unified_memory() {
-            // A GPU with memory of its own: one copy through the driver, and a host copy for `token_at`. Written through
-            // `contents()` the page of the token moved to the host at every token and back when the embedding kernel
-            // read it (0.25 to 0.4 ms per token on an RTX 4090).
+            // A GPU with memory of its own: one copy through the driver. Written through `contents()` the page of the
+            // token moved to the host at every token and back when the embedding kernel read it (0.25 to 0.4 ms per
+            // token on an RTX 4090).
             let v: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
             self.gpu.write(&self.toks, start * 4, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
-            let mut h = self.toks_host.borrow_mut();
-            if h.len() < start + v.len() { h.resize(start + v.len(), 0); }
-            h[start..start + v.len()].copy_from_slice(&v);
             return;
         }
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
-    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
-    }
+    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> { self.arena_host(off as usize, n) }
     /// expert ids chosen by each of the layer executions of the last decode step
     pub fn routes(&self) -> Vec<[u8; TOPK]> {
         let n_slot = self.geom.n_slot;
@@ -2534,11 +2529,38 @@ impl Engine {
         true
     }
     pub fn token_at(&self, i: usize) -> u32 {
-        if !self.gpu.unified_memory() { return self.toks_host.borrow().get(i).copied().unwrap_or(0) as u32; }
+        if !self.gpu.unified_memory() {
+            // (the greedy path writes the next token on the GPU: the buffer on the device is the only copy)
+            let mut b = [0u8; 4];
+            self.gpu.read(&self.toks, i * 4, &mut b);
+            return i32::from_le_bytes(b) as u32;
+        }
         unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
     }
     pub fn logits(&self) -> &[f32] {
+        if !self.gpu.unified_memory() {
+            // A GPU with memory of its own: one copy through the driver into a host buffer (0.8 MB). Read through
+            // `contents()` the logits moved to the host page by page for every sampled token, and the arena pages
+            // moved back when the next token wrote them (see `set_tokens`). The slice is valid until the next call.
+            let mut h = self.logits_host.borrow_mut();
+            h.resize(self.n_vocab, 0.0);
+            let bytes = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, self.n_vocab * 4) };
+            self.gpu.read(&self.act.borrow(), self.ar.logits as usize * 4, bytes);
+            return unsafe { std::slice::from_raw_parts(h.as_ptr(), self.n_vocab) };
+        }
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    }
+    /// `n` floats of the arena at float offset `off`, copied to the host (through the driver on a GPU with memory of
+    /// its own: see `logits`)
+    fn arena_host(&self, off: usize, n: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        if !self.gpu.unified_memory() {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+            self.gpu.read(&self.act.borrow(), off * 4, bytes);
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping((self.act.borrow().contents().as_ptr() as *const f32).add(off), v.as_mut_ptr(), n); }
+        }
+        v
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
@@ -3362,14 +3384,11 @@ impl Engine {
     /// Read back GPU-extracted top-64 logits for slot 0 after `encode_step_with_taps(..., logits=true, argmax=false, Some(..))`.
     pub fn read_ver_topk0(&self) -> crate::spec::TopKLogits {
         let b = self.ba.get();
-        let act_ptr = self.act.borrow().contents().as_ptr() as *const f32;
+        let row = self.arena_host(b.ver_topk as usize, 128);
         let mut tk = crate::spec::TopKLogits { k: crate::spec::SPEC_TOP_K, ..Default::default() };
-        unsafe {
-            let row = act_ptr.add(b.ver_topk as usize);
-            for j in 0..crate::spec::SPEC_TOP_K {
-                tk.vals[j] = *row.add(j);
-                tk.ids[j] = (*row.add(64 + j)).to_bits();
-            }
+        for j in 0..crate::spec::SPEC_TOP_K {
+            tk.vals[j] = row[j];
+            tk.ids[j] = row[64 + j].to_bits();
         }
         tk
     }
@@ -4419,17 +4438,15 @@ impl Engine {
     /// Read back tiny `[T][128]` top-64 buffer (`<= 4 KiB`) after `encode_verify_tokens_dense` completes.
     pub fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
         let b = self.ba.get();
-        let act_ptr = self.act.borrow().contents().as_ptr() as *const f32;
+        let rows = self.arena_host(b.ver_topk as usize, t * 128);
         let mut out = Vec::with_capacity(t);
         for i in 0..t {
             let mut tk = crate::spec::TopKLogits::default();
             tk.k = crate::spec::SPEC_TOP_K;
-            unsafe {
-                let row = act_ptr.add(b.ver_topk as usize + i * 128);
-                for j in 0..crate::spec::SPEC_TOP_K {
-                    tk.vals[j] = *row.add(j);
-                    tk.ids[j] = (*row.add(64 + j)).to_bits();
-                }
+            let row = &rows[i * 128..(i + 1) * 128];
+            for j in 0..crate::spec::SPEC_TOP_K {
+                tk.vals[j] = row[j];
+                tk.ids[j] = row[64 + j].to_bits();
             }
             out.push(tk);
         }

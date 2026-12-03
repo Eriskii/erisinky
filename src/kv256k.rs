@@ -5419,8 +5419,20 @@ impl<'a> Kv256kPool<'a> {
             }
         }
 
-        let mp = self.meta[meta_idx].contents().as_ptr() as *mut u32;
-        let tp = self.toks[tok_in_idx].contents().as_ptr() as *mut i32;
+        // A GPU with memory of its own: the tables and the token are read into host vectors, changed there and written
+        // back, all through the driver. Written through `contents()` their pages moved to the host at every step
+        // and back when the first kernel read them (see `Engine::set_tokens`).
+        let unified = self.eng.gpu.unified_memory();
+        let (mut meta_h, mut tok_h): (Vec<u32>, Vec<i32>) = (Vec::new(), Vec::new());
+        let (mp, tp) = if unified {
+            (self.meta[meta_idx].contents().as_ptr() as *mut u32, self.toks[tok_in_idx].contents().as_ptr() as *mut i32)
+        } else {
+            meta_h.resize(self.meta[meta_idx].length() / 4, 0);
+            tok_h.resize(self.toks[tok_in_idx].length() / 4, 0);
+            self.eng.gpu.read(&self.meta[meta_idx], 0, unsafe { std::slice::from_raw_parts_mut(meta_h.as_mut_ptr() as *mut u8, meta_h.len() * 4) });
+            self.eng.gpu.read(&self.toks[tok_in_idx], 0, unsafe { std::slice::from_raw_parts_mut(tok_h.as_mut_ptr() as *mut u8, tok_h.len() * 4) });
+            (meta_h.as_mut_ptr(), tok_h.as_mut_ptr())
+        };
         let ml = self.ml;
         unsafe {
             for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
@@ -5472,6 +5484,10 @@ impl<'a> Kv256kPool<'a> {
                     }
                 }
             }
+        }
+        if !unified {
+            self.eng.gpu.write(&self.meta[meta_idx], 0, unsafe { std::slice::from_raw_parts(meta_h.as_ptr() as *const u8, meta_h.len() * 4) });
+            self.eng.gpu.write(&self.toks[tok_in_idx], 0, unsafe { std::slice::from_raw_parts(tok_h.as_ptr() as *const u8, tok_h.len() * 4) });
         }
 
         let cb = self.eng.gpu.cmd();
@@ -6349,7 +6365,13 @@ impl<'a> Kv256kPool<'a> {
         cb.waitUntilCompleted();
         self.unpin_pids(&pinned);
         let pred = if compute_argmax {
-            unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
+            if self.eng.gpu.unified_memory() {
+                unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
+            } else {
+                let mut b = [0u8; 4];
+                self.eng.gpu.read(&self.toks[1], 0, &mut b);
+                i32::from_le_bytes(b) as u32
+            }
         } else {
             0
         };
