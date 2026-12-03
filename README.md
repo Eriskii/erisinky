@@ -2,6 +2,8 @@
 
 A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
 
+**Linux port (work in progress):** the same kernels also build for **NVIDIA CUDA** and **AMD ROCm (HIP)**, with an expert pool for cards with 12-16 GB of memory. See [CUDA and ROCm](#cuda-and-rocm-linux) below and [`docs/cuda_rocm_port.md`](docs/cuda_rocm_port.md).
+
 Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5 Pro), `erisinky` implements **Zero-RoPE KV caching, sparse long-context paging, speculative Turbo decoding, and mechanistic thinking compression** (`Kv256kPool`, DSpark + `WS3P` + `L17-Coda`, TokenDance/KVCOMM multi-agent KV sharing, and the companion [`inkling-ikv`](https://github.com/Eriskii/inkling-ikv) pre-compiled `.ikv` cartridge harness & OpenAI API server):
 
 - **Part 1 — KV Cartridges & Sparse Paging:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
@@ -73,6 +75,7 @@ Supports **Apple Silicon M1–M5**:
 - **macOS 26+ (Metal 4.0) on M1–M5:** Full engine including tensor-core prefill, `Kv256kPool` (`.ikv` / 256K–10M), batched decode, multi-stream `serve`, and DSpark / `--fast` speculative decoding (`INK_ACC_WIDTH = 4` on Apple10 / M5, `2` on Apple7/8/9 / M1–M4).
 - **macOS 15 Sequoia (Metal 3.2 fallback):** Race-free standalone `run` / `chat` / `bench` via non-tensor prefill and fused decode kernels (set `INK_METAL3=1` to force the Metal 3.2 path on macOS 26 for testing).
 - **Compressed & variable-loop checkpoints:** Native `Q2_K` and `Q3_K` MoE kernels plus per-`Engine` dynamic geometry (`FF=1024`, pruned experts e.g. `96E`, `--loops N` for `loop.varying=true` GGUFs). Pre-built compressed checkpoints for 16 GB Macs (`7.74 GiB` `Q2_K` and `9.80 GiB` `Q3_K`) are published at [`jakemannix/Inkling-2-Mini-Compressed-GGUF`](https://huggingface.co/jakemannix/Inkling-2-Mini-Compressed-GGUF).
+- **Linux with an NVIDIA or AMD GPU:** see [CUDA and ROCm](#cuda-and-rocm-linux).
 
 ```sh
 # 1. Build the core engine (this repo)
@@ -81,6 +84,20 @@ cargo build --release
 # 2. Optional: build the companion .ikv cartridge & agent harness (sibling checkout)
 cargo build --release --manifest-path ../inkling-ikv/Cargo.toml
 ```
+
+### CUDA and ROCm (Linux)
+
+```sh
+cargo build --release                        # no GPU SDK needed to build
+./target/release/inkling gpu-selftest        # 12 backend checks, no model file needed: run this first
+./target/release/inkling check-tokens        # argmax parity with llama.cpp on ref/haiku.tokens
+./target/release/inkling run --slow -p "Explain NoPE" --vram 12
+```
+
+- **Run-time libraries:** NVIDIA: the driver (`libcuda.so.1`) and NVRTC (CUDA toolkit, or `pip install nvidia-cuda-nvrtc-cu12`). AMD: ROCm with `libamdhip64.so` and hiprtc. One binary serves both; `INK_BACKEND=cuda|hip|emu` forces a backend.
+- **12-16 GB cards:** the dense weights (1.1 GiB) stay on the GPU and the MoE experts (94% of the 16.3 GiB file) live in a pool sized by `--vram GB` (default: the free memory of the device). Experts that are not in the pool load on demand; the output is exact. A 16 GB budget holds about 86% of the experts, a 12 GB budget about 61%.
+- **How:** the Metal kernels stay the single source. `src/msl2c.rs` translates them at load time, `src/gpu/rt/ink_rt.h` supplies the Metal library (including the Metal 4 tensor operations) for NVRTC and hiprtc.
+- **Status:** verified in a CPU emulator of the GPU execution model with the real `Q4_K_M` weights (decode and prefill argmax parity with llama.cpp; a 3 GiB budget gives bit-identical logits). All kernels compile with NVRTC 12.9 and ROCm 7.2 clang. On a real NVIDIA Tesla T4 (16 GB) the compressed `FF1024 Q2_K` model passes the self-test, decode, prefill and verify checks (prefill 53 tok/s, decode 28 tok/s; a 6 GiB budget gives the same logit hash). **Not yet run on a real AMD GPU; the stock model is not yet run on a real NVIDIA GPU.** Tuning notes: [`docs/cuda_tuning.md`](docs/cuda_tuning.md). Details, limits and the test list: [`docs/cuda_rocm_port.md`](docs/cuda_rocm_port.md).
 
 ### Core Engine (`./target/release/inkling`)
 
@@ -269,7 +286,16 @@ src/batch.metal         Batched paged-KV decode kernels
 src/batch_opt.metal     Optimized B=1/batched Kv256kPool WHT quantize, sketch-scan, and sparse-attention kernels
 src/kv_share.metal      Fused TokenDance Master-Mirror + sparse-diff attention kernels
 src/bench_kernels.metal Matvec & GEMM micro-benchmark kernels
-src/metal.rs            Minimal objc2-metal compute wrapper
+src/metal.rs            Minimal objc2-metal compute wrapper (macOS backend)
+src/gpu/mod.rs          The same API on other platforms: CUDA, ROCm (HIP), CPU emulator
+src/gpu/cudalike.rs     CUDA + HIP driver (dlopen), run-time kernel compilation and cache, launch log and fault replay
+src/gpu/xpool.rs        Weight image and budgeted expert pool for GPUs with their own memory
+src/gpu/emu.rs          CPU emulator backend (cargo feature `emu`); rt/ink_emu.cpp is its executor
+src/gpu/rt/ink_rt.h     Metal standard library + Metal 4 tensor operations for the translated kernels
+src/msl2c.rs            Metal Shading Language -> portable C++ translator
+src/selftest.rs         `gpu-selftest`: backend checks that need no model file (kernels in selftest.metal)
+src/linalg.rs           Plain Rust BLAS / LAPACK subset (replaces Apple Accelerate outside macOS)
+src/platform.rs         OS differences (page cache control, memory footprint)
 src/gguf.rs             Zero-copy mmapped GGUF reader
 src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
 src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
