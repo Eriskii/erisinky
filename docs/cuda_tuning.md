@@ -128,27 +128,33 @@ Card for every number in this section: RTX 4090 (24 GB, secure cloud), 80-core X
 
 | What | Before this round | Now |
 |---|---:|---:|
-| Exact decode, short context (`bench`, greedy) | 92 tokens/s | 144 tokens/s |
-| Exact decode after a prompt of 2,394 tokens | 94 tokens/s | 124 tokens/s |
-| Exact decode at 29,355 tokens (dense engine) | 69 tokens/s | 85 tokens/s |
-| `run --slow`, temperature 1.0 (sampling) | 58 tokens/s (measured late in the round) | 135 tokens/s |
-| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 141 tokens/s |
-| `run`, default fast mode, temperature 1.0, the same prompt | not measured at the start | 126 tokens/s |
-| One verify step at K=7 / K=3 | 42.0 / 33.1 ms | 24.1 / 17.0 ms |
-| Stock `Q4_K_M` model: exact decode / fast mode | 75 / 76 tokens/s | 109 / 129 tokens/s |
-| Prefill of 2,394 tokens | 3,300 tokens/s | 4,410 tokens/s |
+| Exact decode, short context (`bench`, greedy) | 92 tokens/s | 157 tokens/s |
+| Exact decode after a prompt of 2,394 tokens | 94 tokens/s | 135 tokens/s |
+| Exact decode at 29,355 tokens (dense engine) | 69 tokens/s | 89 tokens/s |
+| `run --slow`, temperature 1.0 (sampling) | 58 tokens/s (measured late in the round) | 143 tokens/s |
+| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 137 tokens/s (141 before item 13, see there) |
+| Fast mode on four other prompts, 300 tokens | 101 to 136 tokens/s before item 13 | 111 to 155 tokens/s |
+| `run`, default fast mode, temperature 1.0, the AVL prompt | not measured at the start | 137 tokens/s |
+| One verify step at K=7 / K=auto (about 3) | 42.0 / 33.1 ms | 18.6 / 13.6 ms |
+| Stock `Q4_K_M` model: exact decode / fast mode | 75 / 76 tokens/s | 113 / 128 tokens/s |
+| Prefill of 2,394 tokens | 3,300 tokens/s | 4,430 tokens/s |
 | Prefill of 23 tokens | 62 ms | 51 ms |
 | First run with a model on a device (kernels are compiled) | about 300 s | 5.6 s (decode), 18 s (decode + prefill) |
-| `bench-256k`, one stream at 262,144 tokens | 39.5 tokens/s | 121.9 tokens/s |
-| `inkling-ikv read --sparse`, cartridges mounted, decode at 62,828 tokens | 34.5 tokens/s | 114 tokens/s |
-| ... at 119,854 tokens | 31.3 tokens/s | 110 tokens/s |
-| ... at 257,586 tokens | 25.7 tokens/s | 102 tokens/s |
-| `check-spec`, sparse greedy (speculative decoding in the sparse engine) | not measured | 159 tokens/s (plain 60, E[L] 4.70) |
-| Mount of 257,555 tokens in 133 cartridges (`read --sparse`) | 58.7 s | 12.0 s (8.3 to 8.9 s with `INK_IKV_THREADS=16`) |
-| Dense `read` of one cartridge of 34,897 tokens: decode | 56 tokens/s | 81 tokens/s |
+| `bench-256k`, one stream at 262,144 tokens | 39.5 tokens/s | 128 tokens/s |
+| `inkling-ikv read --sparse`, cartridges mounted, decode at 62,828 tokens | 34.5 tokens/s | 117 tokens/s |
+| ... at 119,854 tokens | 31.3 tokens/s | 114 tokens/s |
+| ... at 257,586 tokens | 25.7 tokens/s | 108 tokens/s |
+| `check-spec`, speculative decoding: dense greedy / sparse greedy | not measured | 178 / 170 to 210 tokens/s (plain 145 / 60; E[L] 3.94 / 4.70) |
+| Mount of 257,555 tokens in 133 cartridges (`read --sparse`) | 58.7 s | 12.0 s (8.3 to 9.4 s with `INK_IKV_THREADS=16`) |
+| Dense `read` of one cartridge of 34,897 tokens: decode | 56 tokens/s | 85 tokens/s |
+
+On this card fast mode is now slower than exact decode on most prompts: a verify step costs 13.6 ms and the drafter gets
+2.2 to 2.9 tokens accepted per step at K=auto, against 6.4 ms per token for exact decode. It was the other way
+round only while exact decode lost a third of its time to page moves (item 9).
 
 Checks after the changes: logit hash of the Q2_K model (`c05cd0e659d28a5a`) and of the stock model (`32ccfc93b79efdaa`)
-unchanged for exact decode; prefill 21/21; verify path 32/32 in batches of 8, 4 and 3 on both models; `check-spec`
+unchanged for exact decode; prefill 21/21 (hash `f61627736e05dfdb`); verify path 38/38 in batches of 1, 3, 4 and 8
+(Q2_K) and of 8 (stock); the stock model in a 12 GB pool gives the reference tokens; `check-spec`
 passes on dense and sparse; `bench-256k` KL against the exact engine in the range it had (mean 0.012 to 0.017, argmax
 16/16); the answer of `read --sparse` at 258k tokens is the same text with the faster mount as with the complete one.
 
@@ -293,69 +299,139 @@ notes of that round) that the drafter accepts fewer tokens with the compressed m
    the mount of 258k tokens 25.4 -> 12.0 s (its "GPU time" was page moves); decode at 258k tokens 98 -> 102.
    One bug on the way, fixed in the next commit: a host copy of the token buffer for `token_at` missed the tokens
    that the greedy path writes on the GPU.
+10. **Reads before arithmetic in `dot_q2k` and `dot_q4k`** (`src/kernels.metal`, CUDA / ROCm forms). The forms read
+    a block's bytes where the arithmetic wants them (per row and block: two words of fields, eight scale bytes one
+    by one, d and dmin), and each of those is a stop. The new forms issue every read of a block first, as words,
+    and then do the same arithmetic. Same bits. 144 -> 149 tokens/s (`dot_q2k`: `k_moe_down_q2k` 18.0 -> 14 us per
+    launch, `k_moe_gu_q2k` unchanged at 20 us), then 155 -> 158 (`dot_q4k`: the Q4_K matrices of the attention;
+    stock model 113 -> 115).
+11. **Fewer reductions in `k_mix`, batched reads in `k_ctrl_apply`.** `k_mix` did 34 `simd_sum` per simdgroup (60 to
+    80 ns each), most of them over streams and queries that the job does not have, which are zeros: those are
+    skipped (6 to 17 remain). The last threadgroup of `k_ctrl_apply` read 72 partial sums one per stop: now 24 at a
+    time, added in the same order. Same bits. `k_mix` 0.96 -> 0.64 ms per token, `k_ctrl_apply` 0.34 -> 0.25;
+    149 -> 155.5 tokens/s.
+12. **The fault check at kernel entry writes its word once** (`INK_ENTER` in the runtime header; only kernels of a
+    pool that can fault have it). An empty kernel with 2,048 threadgroups: 20 -> 13 us; with a stream of reads the
+    check costs 1.2 us instead of 7. No measurable change for the stock model in a 12 GB budget, where loading
+    experts is the cost (2,275 faults in 279 tokens, 27 tokens/s).
+13. **The verify step's Q2_K expert kernels on tensor cores, with integers as the weight operand** (`utc_q2k_block`,
+    `ugu_tc_q2k`, `udn_tc_q2k` in `src/verify.metal`). A Q2_K weight is d * (sc * q) - dmin * m with small integers
+    and one (sc, m) per 16 weights, so a row times a token over a block of 256 is d * sum((sc q) x) - dmin * sum(m x),
+    and both sums are tensor multiplies. The integer n goes into the bits of a half with exponent field 1
+    (`0x0400 | n` is 2^-14 + n * 2^-24, exactly): a pair of weights becomes a register with a shift, a mask, a
+    multiply and an OR, with no conversion; a third multiply with 2^-14 alone gives the part to subtract. Thread
+    (g, t) of the first simdgroup holds gate row g and up row g for two tokens of the tile, so the activation needs
+    no reduction over lanes. `k_moe_u_gu_p_q2k` 147 -> 82 us per launch, `k_moe_u_dn_p_q2k` 88 -> 39 us; the verify
+    step 24.1 / 17.3 -> 18.6 / 13.6 ms (K=7 / K=auto). `check-spec` passes with the tokens and E[L] it had (dense
+    greedy 139 -> 178 tokens/s, sparse 161 -> 170 to 210). On five prompts fast mode at K=auto is 5 to 14% faster
+    (101-136 -> 111-155 tokens/s). The verify output changes in the last digits, a near-tie falls differently here
+    and there, and the generated text and with it the acceptance changes: on the Rust AVL prompt E[L] went from 2.84
+    to 2.25 and that row from 141 to 137 tokens/s; where the text is the same, E[L] is the same. See "Verify
+    against exact decode" below for what the accuracy checks can and cannot show.
+14. **Measuring switches.** `INK_KSKIP=kernel[@threads],...` leaves kernels out and `INK_KNOP=...` launches an empty
+    kernel on their grid. `INK_KSRC=dir` reads `*.metal` and `ink_rt.h` from files instead of the copies in the
+    binary, so a kernel variant runs on a GPU without a build (a changed library compiles its kernels again, about
+    a second each). `INK_BENCH_CASES=threadgroups:threads:multiply-adds:reads,...` for `bench-launch`.
 
 ### What did not work
 
 - **Packing several threadgroups into one device block** (`PACKED` in `src/gpu/mod.rs`, `INK_PACK=1`). A copy of the
-  expert gate/up kernel in `inkling bench-dot` goes from 32 to 26 us per launch in blocks of 512 threads. In the
-  engine the same kernel stayed at 63 us, `k_mv` and `k_moe_down_q2k` got slower, and decode went from 91 to 86
-  tokens/s. Off by default; not explained.
-- **Other forms of the Q2_K dot product in `bench-dot`:** loads of the next block issued before the arithmetic of
-  this one (no gain for the one-pair-per-simdgroup form, 24 -> 20 us for four pairs per simdgroup), the input
-  vector in threadgroup memory (slower), block headers read as words (2 us). The best form is 20 us against 32
-  for the engine's, with the bandwidth limit at 16. None of them is in the engine yet.
-- **`k_embed`** takes 250 to 390 us for one row of the embedding table. Reading all blocks of the row before the
-  arithmetic did not change that.
+  expert gate/up kernel in `inkling bench-dot` went from 32 to 26 us per launch in blocks of 512 threads; in the
+  engine decode went from 91 to 86 tokens/s. Explained since: the microbenchmark's kernels had the fault check at
+  kernel entry, whose cost grows with the number of threadgroups, and the engine's kernels do not. There is nothing
+  for packing to gain. Off by default.
+- **Other forms of the Q2_K dot product in `bench-dot`.** The numbers of that benchmark (32 us for the engine's
+  form, 20 us for the best, "limit" 16) all contain the same entry check and say little about the engine. What did
+  carry over is item 10.
+- **One simdgroup per expert in the down kernels** (rows of an expert's product left in threadgroup memory and added
+  in the order of the experts): the same bits, 153.9 against 155.1 tokens/s, 122.9 against 126.0 at 256k. Removed.
+- **`ld.global.v4`** (one read of 16 bytes per lane): 150 ns against 48 ns for four reads of 4 bytes.
+- **Integer operands for the Q4_K matrices of the verify step's dense multiply** (`k_gemm_tc16_bk64_4l`: 40 -> 27 us
+  per launch, the verify step another 0.3 to 1.1 ms shorter). Four forms, all less close to exact decode on the
+  38-token check than the existing one (largest top-1 logit difference 0.02 with the existing kernel): sc * q on
+  the 2^-14 offset 0.54; the nibble alone on the offset with the scale outside 2.4 and, with the min term on the
+  offset too, 0.17; true fp16 integers without offset 2.2. The tensor cores round the running sum toward zero, and a
+  difference of two sums is only as good as their rounding is alike. Not kept (0.17 is where the verify step was
+  before item 13, and on the long sequence below it makes no difference, but the stock model went from 0.14 to
+  0.35). The same holds for the Q2_K expert kernels with true fp16 integers (2.0 for the down kernel): item 13 uses
+  the offset form, where the three sums are within 5% of each other.
+- **Subnormal fp16 operands**: the tensor cores read them as zero.
+- **`k_embed`** took 250 to 390 us for one row of the embedding table; reading all blocks of the row first did not
+  change that. It was the page of the token id (item 9): 64 us in the profile now.
 
 ### Where the time goes now
 
-Exact decode at a short context: 7.0 ms per token (144 tokens/s). The host waits for the GPU 75% of that time,
-is in launch calls 19% (533 launches of 2.5 us) and does other work 5%. The profile below is from before item 9
-(9.6 ms per token in the profile), so `k_embed` is now 0.07 ms and the rest is as it was:
+Exact decode at a short context: 6.4 ms per token (157 tokens/s). The host waits for the GPU about 70% of that
+time; its 533 launch calls take 1.3 to 1.7 ms (2.4 to 3.1 us each) and overlap with the GPU's work. The table of
+costs per kernel is in "What was measured first" (taken at 144 tokens/s); since then `k_mix` is 0.64 ms per token,
+`k_ctrl_apply` 0.25 ms and `k_moe_down_q2k` about 0.7 ms. Reading the weights of a token takes 2.4 ms at the rate
+of this card; `k_moe_gu_q2k` takes 20 us per launch where its 12.4 MB are 12.4 us plus a launch, which is not
+explained yet.
 
-| Kernel | Per token | One launch |
-|---|---:|---:|
-| `k_mv` (dense matrices, output head) | 3.7 ms | 19 us average; the output head is one launch of about 470 us |
-| `k_mix` | 1.4 ms | 14 us |
-| `k_moe_gu_q2k` | 1.2 ms | 26 us |
-| `k_moe_down_q2k` | 1.1 ms | 24 us |
-| `k_attn` | 0.9 ms | 20 us |
-| `k_ctrl_apply`, `k_attn_combine` | 1.0 ms | |
+A verify step at K=7 (18.6 ms; from the profile): `k_moe_u_gu_p_q2k` 3.9 ms (48 launches of 82 us),
+`k_gemm_tc16_bk64_4l` 3.9 ms (96 of 40 us), `k_attn_verify_dense_4` 2.3 ms, the drafter's `k_ds_lin_q4` 2.0 ms,
+`k_moe_u_dn_p_q2k` 1.9 ms, the output head 1.9 ms, `k_mix_verify` 1.7 ms (121 launches), the router 1.4 ms,
+`k_mv_t_bf16_8` 1.3 ms, `k_ds_markov_gate_step` 1.1 ms.
 
-A verify step at K=7 (31.9 ms in the profile, with the drafter): `k_moe_u_gu_p_q2k` 7.1 ms, `k_moe_u_dn_p_q2k`
-4.5 ms, `k_gemm_tc16_bk64_4l` 3.6 ms, `k_attn_verify_dense_4` 2.2 ms, output head 2.0 ms, drafter kernels 4.3 ms,
-`k_mix_verify` 1.9 ms. (After item 7: 29.3 ms in the profile; the two expert kernels 7.0 and 4.2 ms, the multiply 3.9 ms,
-the output head 2.1 ms. One stop per layer is left: the grid of the expert kernels comes from the router.)
-
-Decode at 258k tokens with cartridges mounted (13.7 ms per token in the profile): the same order as at a short
-context (`k_mv` 23%, `k_moe_gu_q2k` 17%, `k_mix` 11%, `k_moe_down_hcs` 9%), then sparse attention 8%, tiered
-sliding-window attention 8% + 4% for its combine kernel, page scoring 6%.
+Decode at 258k tokens with cartridges mounted is 9.3 ms per token. In the profile before items 9 to 11 (13.7 ms)
+the order was the one of a short context (`k_mv` 23%, `k_moe_gu_q2k` 17%, `k_mix` 11%, `k_moe_down_hcs` 9%), then
+sparse attention 8%, tiered sliding-window attention 8% + 4% for its combine kernel, page scoring 6%.
 
 Mount of 257,555 tokens in 133 cartridges (12.0 s with 8 decoder threads): 8.5 s of it is the CPU decoding the
 cartridges into fp16 (7.86 GiB; 5.9 s with 16 threads), the GPU waits are 0.3 s. The cartridge's WHT-KV4 is decoded
 to fp16 and encoded again into the pool's WHT-KV4.
 
+### Verify against exact decode
+
+`inkling check-verify-tokens` decodes the tokens of a file step by step, runs the same tokens through the verify
+path (what fast mode generates from) and compares every position. Q2_K model:
+
+| Sequence | Before item 13 | With item 13 |
+|---|---|---|
+| the first 38 tokens of `ref/haiku` | argmax 38/38, largest top-1 logit difference 0.201 | 38/38, 0.025 |
+| the first 200 tokens of `ref/long` (a prompt) | 186/200; where the argmax agrees, the top-1 logit differs by 0.39 (median), 0.94 (mean) | 185/200; 0.33, 1.19 |
+| its first 600 tokens | 461/600; median 0.66 | 465/600; median 0.77 |
+
+On the long sequence the verify path and exact decode are far apart, and that is not from this round: every build
+of this port back to the first gives 186/200 to 189/200, also without tensor cores (189/200), with the residency
+checks (186/200), in batches of 1 (186/200), and for the stock model (178/200). Of 18 positions looked at, the 6
+where the model is sure (top-1 logit 35 to 50) have the same token in decode, verify and prefill, though the logit
+of that token differs by 4 to 31 between decode and verify (50.6 against 19.1 at position 236). At the 12 unsure
+ones (top-1 logit near 10) the paths go their own ways: prefill agrees with decode at 6, with verify at 3, with
+neither at 3, and prefill with and without tensor cores disagree with each other at 7.
+
+A likely cause, not shown: the routing. A layer takes the 8 experts with the highest router scores, the paths
+compute those scores from fp32 (decode) or fp16 (verify, prefill) inputs, and where the 8th and 9th score are close
+they take different experts, after which the hidden states differ for good and the K/V cache carries the
+difference on. That would also explain why the differences come in jumps and at other positions for other kernels.
+What follows for now: the 38-token check measures how close the arithmetic is and nothing else; on a long text a
+kernel of the verify path cannot be told from its predecessor by these numbers; and fast mode writes a different
+text than exact decode after a few hundred tokens, with either set of kernels. Whether the Metal backend shows the
+same on `ref/long` is not known: no Metal run was possible during this work.
+
 ### Another CUDA port to compare with
 
 `antstanley/inky-lambda` (GPL-3, like this repository) is a port of the same engine with kernels written in CUDA C.
 Its decode kernels have the structure of the ones here (the same grids, the same dot products). It reports 119.6
-tokens/s for exact decode of the stock `Q4_K_M` model on an L40S; the translated kernels here give 75 tokens/s for
-that model on an RTX 4090 at the start of this round and 109 at its end (items 6 and 9). Differences that can be checked one at a time: its kernels get their buffer addresses
-and their argument struct by value (parameter space), here every thread reads both from device memory; it reads
-quantized data in words of 8 and 16 bytes; it has no expert pool and so no residency checks; it replays a token's
-launches as a CUDA graph (its own table: 113.2 -> 119.6 tokens/s). Its cartridges are the pool's own format and are
-uploaded, not converted: 160 ms for 25,234 tokens.
+tokens/s for exact decode of the stock `Q4_K_M` model on an L40S; the translated kernels here gave 75 tokens/s for
+that model on an RTX 4090 at the start of this round and give 113 at its end. Differences that remain: its kernels
+get their argument struct by value (here the buffer addresses are, the arguments are read from device memory); it
+has no expert pool; it replays a token's launches as a CUDA graph (its own table: 113.2 -> 119.6 tokens/s). Its
+cartridges are the pool's own format and are uploaded, not converted: 160 ms for 25,234 tokens.
 
 ### Next, in order
 
-1. The expert kernels of the verify step (`k_moe_u_gu_p_q2k`, `k_moe_u_dn_p_q2k`): they convert the token rows
-   from fp16 for every weight row and keep 16 unpacked weights in stack memory; a tensor-core form unpacks a
-   weight once for up to 8 tokens.
-2. The weight-reading kernels of decode, `k_mv` first: arguments by value and wider loads (see the comparison
-   above), then the faster dot-product form of `bench-dot`. For a pool that does not hold every expert: plain loads
-   instead of volatile ones in the residency check, or one check per threadgroup.
-3. The mount: copy a cartridge's pages into the pool without the round trip through fp16.
-4. The one wait per layer that is left in the verify step (the driver has to know the grid of the expert kernels).
+1. **Verify against decode on a long text** (the section above): run `check-verify-tokens --ref ref/long -n 600`
+   on the Metal backend. If Metal agrees much better, the verify path of this port has a fault that only long
+   sequences show; if not, it is a property of the fp16 paths. For the routing explanation: compare the experts
+   that decode and verify take, per layer and position.
+2. **Fast mode.** It needs a verify step well under 13 ms to be worth having on this card. `k_gemm_tc16_bk64_4l`
+   (3.9 ms: integer operands are faster and less accurate, see above; a form whose sums round alike for sc * q up to
+   945 is missing), `k_attn_verify_dense_4` (2.3 ms), the drafter (`k_ds_lin_q4` 2.0 ms, `k_ds_markov_gate_step`
+   1.1 ms), the output head (1.9 ms), `k_mix_verify` (121 launches).
+3. **Decode.** `k_moe_gu_q2k` (20 us against 15); the router and controller `k_mv` (reads first in `dot_bf16`; the
+   top-k in the last threadgroup has 16 reductions; `last_tg` has two device fences of 250 ns); `k_attn`.
+4. **The mount**: copy a cartridge's pages into the pool without the round trip through fp16.
 
 ## How to measure
 
