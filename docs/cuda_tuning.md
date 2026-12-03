@@ -637,6 +637,11 @@ The stock model on 16 GB is in the slow case (see "all or nothing" above); the Q
   slower (more registers per thread): 127.9 -> 119.8 tokens/s. With 5 steps: no change in the total.
 - **`k_mv` without the Q2_K and Q3_K paths** (a kernel with fewer branches): no change.
 - **`k_attn_combine` merged into `k_attn`** (`INK_FUSE_COMB=1`, 48 launches fewer per token): 127.9 -> 126.8.
+- **The batched copy (`write_many`) for the sliding-window tail of a dense stitch**, in place of 640 single
+  copies: a stitch of 12 cartridges 570 -> 880 ms. Page-locking two buffers of 64 MiB per call costs more than the
+  copies; the batched form stays for the weights, which are loaded once. (The dense stitch is about 130 ms slower
+  than at the start of the round on a time to first token of 2 s: the single copies against writes through a host
+  pointer. The pool path, which the guide recommends, does not use either.)
 - **An fp16 sliding-window pool instead of the tiered one** (`use_tiered_swa: false`): 96.6 -> 93.5 tokens/s at 63k
   tokens, 93.9 -> 90.7 at 120k.
 

@@ -971,6 +971,12 @@ impl Engine {
                           gpu.device_name(), gib(dev_total), if budget == usize::MAX { gib(dev_total) } else { gib(budget) }, gib(xp.plan.dense_end), gib(xp.pool_bytes),
                           xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve),
                           if extra > 0 || rctx < max_ctx { format!(" (dense K/V for {rctx} tokens, {:.2} GiB for the caller's pool)", gib(extra)) } else { String::new() });
+                if xp.n_units < n_phys * nexp {
+                    // (measured: an RTX 4070 Ti with 96% of the Q2_K experts decodes at 56 tok/s, with all of them at 94;
+                    // an RTX 4090 limited to 15 GiB with 85% of the stock model's at 57, with all of them at 125)
+                    eprintln!("[inkling] not every expert fits: the kernels check where each expert is and a missing one is loaded when a token needs it, \
+                               which about halves the decode speed. A smaller context (-c), a model with smaller experts, or more free GPU memory avoids it.");
+                }
                 (xp.img.clone(), Some(xp))
             }
         };
