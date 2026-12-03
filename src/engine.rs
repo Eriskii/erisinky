@@ -624,6 +624,9 @@ pub struct Engine {
     pub ws_bridge: RefCell<Option<crate::ws_edit::WsBridgeGpu>>,
     /// Offline-only activation/MoE harvest buffers during `calibrate-loopcd` (`None` during normal inference).
     pub ws_harvest: RefCell<Option<crate::ws_edit::WsHarvestGpu>>,
+    /// Lightweight 144 KiB unified-RAM buffer holding `[h_L17^(ref), h_L17^(final)]` for zero-cost `L17` certainty/spike control.
+    pub l17_probe_on: std::cell::Cell<bool>,
+    pub l17_pair: RefCell<Option<Buf>>,
     /// Opt-in Mechanistic Thinking-Only Effort-Circuit steering buffer `[E]` F32 (`None` = zero-flag lossless).
     pub think_steer: RefCell<Option<Buf>>,
     /// Opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort-Circuit residual steering buffer `[E]` F32.
@@ -852,7 +855,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1490,6 +1493,41 @@ impl Engine {
             params: self.gpu.buffer(8 * 16),
             vocab_stride,
         });
+    }
+
+    pub fn enable_l17_probe(&self, on: bool) {
+        self.l17_probe_on.set(on);
+        if on && self.l17_pair.borrow().is_none() {
+            *self.l17_pair.borrow_mut() = Some(self.gpu.buffer(16 * E * 4));
+        }
+    }
+
+    /// Read raw inter-pass relative drift `‖h_final − h_ref‖ / ‖h_final‖` and unit-normalized
+    /// stride-8 `h_final` (288 floats) from `l17_pair` in `<0.5 µs` on unified RAM.
+    pub fn read_l17_metrics(&self, slot: usize, out_fin_unit: &mut [f32; 288]) -> Option<f32> {
+        if !self.l17_probe_on.get() || slot >= 8 { return None; }
+        let lp_ref = self.l17_pair.borrow();
+        let lp = lp_ref.as_ref()?;
+        let base = lp.contents().as_ptr() as *const f32;
+        let mut diff2 = 0.0f64;
+        let mut norm2 = 0.0f64;
+        let r_off = slot * E;
+        let f_off = (8 + slot) * E;
+        unsafe {
+            for j in 0..288 {
+                let c = j * 8;
+                let r = *base.add(r_off + c);
+                let f = *base.add(f_off + c);
+                let d = (f - r) as f64;
+                diff2 += d * d;
+                norm2 += (f as f64) * (f as f64);
+                out_fin_unit[j] = f;
+            }
+        }
+        let nrm = norm2.sqrt().max(1e-6);
+        let inv = (1.0 / nrm) as f32;
+        for v in out_fin_unit.iter_mut() { *v *= inv; }
+        Some((diff2.sqrt() / nrm) as f32)
     }
 
     /// Extrapolate looped-core block outputs `(b0, b1)` in-place for `LoopCD-Hidden`:
@@ -3032,6 +3070,16 @@ impl Engine {
         if let Some((rb0, rb1)) = ref_bank {
             let final_b0 = *blocks.get(prelude_blocks.len() + 1).unwrap_or(&0);
             let final_b1 = cur;
+            if self.l17_probe_on.get() {
+                if let Some(ref lp) = *self.l17_pair.borrow() {
+                    let n_f32 = E as u32;
+                    cx.e.buf(lp, 0, 8);
+                    let bc_r = BufCopyArgs { a_off: Arena::vec(rb1), ext_off: 0, n: n_f32, to_a: 0 };
+                    self.go(&cx.e, C_OMIX, "k_buf_copy_f32", &bc_r, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                    let bc_f = BufCopyArgs { a_off: Arena::vec(final_b1), ext_off: (8 * E) as u32, n: n_f32, to_a: 0 };
+                    self.go(&cx.e, C_OMIX, "k_buf_copy_f32", &bc_f, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                }
+            }
             if use_bridge {
                 self.encode_replaceme_bridge_pair(&cx.e, 1, Arena::vec(final_b0), Arena::vec(rb0), Arena::vec(final_b1), Arena::vec(rb1));
                 cap_tap(&cx.e, Arena::vec(final_b1), 2);
@@ -4066,6 +4114,16 @@ impl Engine {
         if let Some((rb0, rb1)) = ref_bank {
             let final_b0 = *blocks.get(prelude_blocks.len() + 1).unwrap_or(&0);
             let final_b1 = cur;
+            if self.l17_probe_on.get() {
+                if let Some(ref lp) = *self.l17_pair.borrow() {
+                    let n_f32 = (t * E) as u32;
+                    e.buf(lp, 0, 8);
+                    let bc_r = BufCopyArgs { a_off: b.vec(rb1), ext_off: 0, n: n_f32, to_a: 0 };
+                    self.go(e, C_OMIX, "k_buf_copy_f32", &bc_r, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                    let bc_f = BufCopyArgs { a_off: b.vec(final_b1), ext_off: (8 * E) as u32, n: n_f32, to_a: 0 };
+                    self.go(e, C_OMIX, "k_buf_copy_f32", &bc_f, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                }
+            }
             if use_bridge {
                 self.encode_replaceme_bridge_pair(e, t, b.vec(final_b0), b.vec(rb0), b.vec(final_b1), b.vec(rb1));
                 cap_tap(e, b.vec(final_b1), 2);

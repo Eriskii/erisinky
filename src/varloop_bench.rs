@@ -130,7 +130,7 @@ impl RepetitionGuard {
     }
 }
 
-const TOOL_DECLARE_PYTHON: &str = "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Execute Python 3 code (math, fractions, itertools, numpy, sympy available) and return stdout/stderr. Use this to compute, brute-force small cases, check algebra, or test edge cases.\",\"name\":\"python_exec\",\"parameters\":{\"properties\":{\"code\":{\"description\":\"Python 3 source code to execute\",\"type\":\"string\"}},\"required\":[\"code\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>";
+const TOOL_DECLARE_PYTHON: &str = "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Execute Python 3 code (math, fractions, itertools, collections, heapq, bisect, random, plus pre-imported wb_check(brute, fast, examples, gen, max_sz=5, per_sz=12) and wb_bench(fast, big_args, max_ms=500.0)) and return stdout/stderr. Use this to verify algorithms against brute-force small cases, benchmark N_max latency, check algebra, or test edge cases.\",\"name\":\"python_exec\",\"parameters\":{\"properties\":{\"code\":{\"description\":\"Python 3 source code to execute\",\"type\":\"string\"}},\"required\":[\"code\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>";
 
 fn is_stop(tk: &Tokenizer, id: u32) -> bool { id == tk.eos }
 
@@ -571,24 +571,36 @@ fn extract_python_tool_code(turn_text: &str) -> Option<String> {
 }
 
 /// Extract the last ```python ... ``` code block from the `<|content_text|>` section.
+/// Preserves leading indentation on line 1 (needed for completion-style prompts).
 fn extract_final_python_code(turn_text: &str) -> Option<String> {
     let body = turn_text.rsplit("<|content_text|>").next().unwrap_or(turn_text);
     let start_tag = body.rfind("```python")?;
     let after_tag = &body[start_tag + 9..];
     let after_nl = after_tag.find('\n').map(|i| &after_tag[i + 1..]).unwrap_or(after_tag);
-    let code = after_nl.split("```").next().unwrap_or(after_nl).trim();
-    if code.is_empty() { None } else { Some(code.to_string()) }
+    let code = after_nl.split("```").next().unwrap_or(after_nl).trim_matches(|c| c == '\r' || c == '\n');
+    if code.trim().is_empty() { None } else { Some(code.to_string()) }
 }
 
 /// Pure AST syntax check (zero code execution, <15ms) on the final ```python ... ``` block.
 /// Returns `Some(reason)` if the code block is missing, empty, or has a SyntaxError/IndentationError.
-fn check_final_python_syntax(turn_text: &str) -> Option<String> {
+fn check_final_python_syntax(prompt_text: &str, turn_text: &str) -> Option<String> {
     if turn_text.contains("<|content_invoke_tool_json|>") && !turn_text.contains("<|content_text|>") {
         return Some("Previous turn ended on an unexecuted tool call instead of a final answer".to_string());
     }
-    let Some(code) = extract_final_python_code(turn_text) else {
+    let Some(mut code) = extract_final_python_code(turn_text) else {
         return Some("No non-empty ```python ... ``` code block found in final response".to_string());
     };
+    if prompt_text.contains("Only write the missing portion") {
+        if code.contains("class Solution") {
+            return Some("Prompt asks ONLY for the missing continuation lines to append directly after the partial starter code — do NOT repeat `class Solution` or the already-written prefix".to_string());
+        }
+        if let Some(st) = prompt_text.rfind("```python") {
+            let after = &prompt_text[st + 9..];
+            let body = after.find('\n').map(|i| &after[i + 1..]).unwrap_or(after);
+            let pre = body.split("```").next().unwrap_or(body).trim_end_matches(|c| c == '\r' || c == '\n');
+            code = format!("{pre}\n{code}");
+        }
+    }
     let py = std::env::var("ERISINKY_PYTHON").unwrap_or_else(|_| "python3".to_string());
     let Ok(mut child) = Command::new(&py)
         .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
@@ -665,18 +677,63 @@ fn check_public_samples(prompt_text: &str, turn_text: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy, Default)]
+struct RampSchedule {
+    start_l: usize,
+    max_l: usize,
+    steps: [(usize, usize); 3], // (think_tok_threshold, target_loops)
+    n_steps: usize,
+}
+
+#[derive(Clone, Copy, Default)]
 struct CodingTurboCfg {
     wave: Option<(usize, usize)>,
-    ramp: Option<(usize, usize, usize)>, // (lo_loops, hi_loops, think_tok_threshold)
-    fast_emit: bool,                     // drop to 3L when emitting <|content_text|>
-    sample_check: bool,                  // run blind public-sample check on final python block
+    ramp: Option<RampSchedule>,
+    frontload: Option<(usize, usize, usize, f32)>, // (hi_l, lo_l, plan_toks, acc_thr): start @ hi_l, drop to lo_l if plan_acc >= acc_thr
+    l17_ctrl: Option<(f32, f32, f32, usize, usize, usize, usize, usize)>, // (drop_delta, spike_delta, basin_cos, min_wave, max_wave, max_waves, hb_interval, hb_toks)
+    fast_emit_loops: Option<usize>,                // drop to this loop count (e.g. 3L or 2L) on <|content_text|>
+    sample_check: bool,                            // run blind public-sample check on final python block
 }
+
+const PYTHON_TOOL_PRELUDE: &str = r#"import math, random, time, heapq, bisect, itertools, functools, collections, sys
+from collections import defaultdict, Counter, deque
+from functools import lru_cache, cache
+from bisect import bisect_left, bisect_right
+from heapq import heappush, heappop
+def wb_check(brute, fast, examples=(), gen=None, max_sz=5, per_sz=12):
+    t0 = time.perf_counter(); n_ok = 0; random.seed(42)
+    for idx, item in enumerate(examples):
+        args, exp = item
+        if not isinstance(args, tuple): args = (args,)
+        b, f = brute(*args), fast(*args)
+        if exp is not None and b != exp:
+            print(f"ORACLE_BUG: example#{idx} args={repr(args)[:160]} brute={b!r} exp={exp!r}"); return False
+        if b != f:
+            print(f"COUNTEREXAMPLE: example#{idx} args={repr(args)[:160]} brute={b!r} fast={f!r}"); return False
+        n_ok += 1
+    if gen is not None:
+        for sz in range(1, max_sz + 1):
+            for _ in range(per_sz):
+                args = gen(sz)
+                if not isinstance(args, tuple): args = (args,)
+                b, f = brute(*args), fast(*args)
+                if b != f:
+                    print(f"COUNTEREXAMPLE: sz={sz} args={repr(args)[:160]} brute={b!r} fast={f!r}"); return False
+                n_ok += 1
+    print(f"ALL_OK ({n_ok} cases in {(time.perf_counter()-t0)*1000:.1f}ms)"); return True
+def wb_bench(fast, big_args, max_ms=500.0):
+    if not isinstance(big_args, tuple): big_args = (big_args,)
+    t0 = time.perf_counter(); _ = fast(*big_args); ms = (time.perf_counter()-t0)*1000
+    if ms > max_ms:
+        print(f"TLE_RISK: fast took {ms:.1f}ms > limit {max_ms:.1f}ms at N_max"); return False
+    print(f"BENCH_OK ({ms:.1f}ms <= {max_ms:.1f}ms)"); return True
+"#;
 
 fn run_python_tool(code: &str) -> String {
     let py = std::env::var("ERISINKY_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let wrapped = format!("{PYTHON_TOOL_PRELUDE}\n{code}\n");
     let mut child = match Command::new(&py)
         .arg("-c")
-        .arg(code)
+        .arg(&wrapped)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -719,6 +776,7 @@ fn run_python_tool(code: &str) -> String {
     combined
 }
 
+#[derive(Default)]
 struct EvalRun {
     text: String,
     gen_toks: usize,
@@ -729,6 +787,12 @@ struct EvalRun {
     tool_calls: usize,
     mean_acc: f64,
     think_closed: bool,
+    l17_drp: usize,
+    l17_spk: usize,
+    l17_hb_ret: usize,
+    l17_hb_pro: usize,
+    wb_waves: usize,
+    wb_notes: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,25 +870,71 @@ fn run_policy_dspark_inner(
         _ => None,
     };
     let ramp_cfg = if emargin_cfg.is_none() {
-        turbo.ramp.map(|(lo, hi, thr)| {
-            let hi_c = hi.clamp(2, eng.max_passes);
-            let lo_c = lo.clamp(2, hi_c);
-            (lo_c, hi_c, thr)
+        turbo.ramp.map(|mut r| {
+            r.max_l = r.max_l.clamp(2, eng.max_passes);
+            r.start_l = r.start_l.clamp(2, r.max_l);
+            for i in 0..r.n_steps {
+                r.steps[i].1 = r.steps[i].1.clamp(r.start_l, r.max_l);
+            }
+            r
         })
     } else {
         None
     };
-    let init_l = if let Some((_, hi, _)) = ramp_cfg {
-        hi
+    let frontload_cfg = if emargin_cfg.is_none() {
+        turbo.frontload.map(|(hi, lo, ptoks, athr)| {
+            let hi_c = hi.clamp(2, eng.max_passes);
+            let lo_c = lo.clamp(2, hi_c);
+            (hi_c, lo_c, ptoks.max(16), athr)
+        })
     } else {
-        policy.init_loops(eng.max_passes)
+        None
     };
+    let init_l = {
+        let base_init = if let Some(r) = ramp_cfg {
+            r.max_l
+        } else {
+            policy.init_loops(eng.max_passes)
+        };
+        frontload_cfg.map_or(base_init, |(hi, _, _, _)| base_init.max(hi))
+    };
+    let l17_ctrl_cfg = if emargin_cfg.is_none() { turbo.l17_ctrl } else { None };
     let base_l = match policy {
         PolicyKind::Emargin(min_l, _, _) => min_l,
-        _ => ramp_cfg.map_or(init_l, |(lo, _, _)| lo),
+        _ => {
+            if l17_ctrl_cfg.is_some() {
+                init_l
+            } else if let Some((hi, _, _, _)) = frontload_cfg {
+                hi
+            } else {
+                ramp_cfg.map_or(init_l, |r| r.start_l)
+            }
+        }
     };
-    // Always prefill prompt at full `init_l` (`hi` when ramping) so all loop passes hold exact prompt KV.
-    eng.set_loops(init_l);
+    if l17_ctrl_cfg.is_some() {
+        eng.enable_l17_probe(true);
+    }
+    let fast_emit_target = if emargin_cfg.is_none() {
+        turbo.fast_emit_loops.map(|fl| fl.clamp(2, init_l))
+    } else {
+        None
+    };
+    let base_lc = eng.loopcd_cfg();
+    let base_moe = eng.per_pass_moe.get();
+    let apply_loops = |eng: &Engine, new_l: usize| {
+        eng.set_loops(new_l);
+        if new_l < 3 {
+            eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
+            if base_moe.is_some() {
+                eng.per_pass_moe.set(Some(preset_ws5p(false)));
+            }
+        } else {
+            eng.set_loopcd(base_lc);
+            eng.per_pass_moe.set(base_moe);
+        }
+    };
+    // Always prefill prompt at full `init_l` (`max_l` when ramping) so all loop passes hold exact prompt KV.
+    apply_loops(eng, init_l);
 
     let think_id = tk.encode("<|content_thinking|>", true).last().copied().unwrap_or(0);
     let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
@@ -841,17 +951,19 @@ fn run_policy_dspark_inner(
     let answer_reserve: usize = if max_ctx <= 6144 { 1280 } else { 2048 };
     let wave_cfg = turbo.wave;
 
+    let need_wave_snap = wave_cfg.is_some() || l17_ctrl_cfg.is_some_and(|(_, _, _, _, _, mw, _, _)| mw > 1);
     let t_pf = Instant::now();
-    if wave_cfg.is_some() {
+    if need_wave_snap {
         // Pin `swa_cap == EXT` before prompt prefill so Zero-RoPE SWA snapshot/restore is a single <1ms memcpy.
         eng.reserve(crate::engine::EXT.min(max_ctx), false);
     }
     let mut cur_tok = dspark::prefill_dense_with_dspark(eng, ds, ptoks, temp, top_p, top_k, rng);
     let mut prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
     if max_new == 0 {
-        return (EvalRun { text: String::new(), gen_toks: 0, prefill_ms, gen_ms: 0.0, avg_loops: base_l as f64, early_pct: 0.0, tool_calls: 0, mean_acc: 0.0, think_closed: false }, false);
+        eng.enable_l17_probe(false);
+        return (EvalRun { prefill_ms, avg_loops: base_l as f64, ..Default::default() }, false);
     }
-    let wave_snap: Option<(Vec<u8>, Vec<u8>)> = if wave_cfg.is_some() {
+    let wave_snap: Option<(Vec<u8>, Vec<u8>)> = if need_wave_snap {
         let cs_bytes = unsafe {
             std::slice::from_raw_parts(eng.cs.contents().as_ptr() as *const u8, eng.cs.length()).to_vec()
         };
@@ -865,13 +977,15 @@ fn run_policy_dspark_inner(
     };
     let prompt_end_pos = ptoks.len();
     let mut cur_loops = base_l;
-    let mut synced_hi_pos = prompt_end_pos;
+    let mut synced_pos: [usize; 6] = [prompt_end_pos; 6];
     if cur_loops != init_l {
-        eng.set_loops(cur_loops);
+        apply_loops(eng, cur_loops);
     }
     let mut wave_idx = 0usize;
     let mut wave_think_toks = 0usize;
     let mut total_think_toks = 0usize;
+    let mut frontload_checked = false;
+    let mut l17_state = dspark::L17CtrlState::default();
     let mut prev_wb_notes = String::new();
 
     let mut sam = DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
@@ -901,15 +1015,23 @@ fn run_policy_dspark_inner(
     let mut turn_think_cap_override: Option<usize> = None;
     let mut rep = RepetitionGuard::new();
 
-    // Sync passes `[cur_loops .. init_l)` for all positions `[synced_hi_pos .. end_pos)` + conv state.
-    let sync_to_hi = |eng: &Engine, cur_l: &mut usize, synced: &mut usize, end_pos: usize| {
-        if *cur_l < init_l {
-            let count = end_pos.saturating_sub(*synced);
-            eng.mirror_pass_kv_cs_range(*synced, count, *cur_l - 1, init_l, true);
-            *cur_l = init_l;
-            eng.set_loops(init_l);
+    // Seamlessly mirror per-pass KV + conv state from lower exact passes up to `target_l` (`<0.2 ms`, 0 KV discard).
+    let sync_to_target = |eng: &Engine, cur_l: &mut usize, synced: &mut [usize; 6], end_pos: usize, target_l: usize| {
+        let tgt = target_l.clamp(2, init_l);
+        for p in 0..(*cur_l).min(6) {
+            synced[p] = end_pos;
         }
-        *synced = end_pos;
+        if tgt > *cur_l {
+            for p in *cur_l..tgt {
+                let count = end_pos.saturating_sub(synced[p]);
+                eng.mirror_pass_kv_cs_range(synced[p], count, p - 1, p + 1, true);
+                synced[p] = end_pos;
+            }
+        }
+        if *cur_l != tgt {
+            *cur_l = tgt;
+            apply_loops(eng, tgt);
+        }
     };
 
     loop {
@@ -921,21 +1043,44 @@ fn run_policy_dspark_inner(
 
         let mut need_close_think = false;
         let mut need_wave_compact = false;
-        let mut need_ramp_up = false;
+        let mut need_frontload_check = false;
+        let mut need_ramp_target: Option<usize> = None;
         let mut need_fast_emit = false;
         let mut hit_ans_stop = false;
         let mut turn_think_toks = 0usize;
         let wave_trigger_lim = wave_cfg.and_then(|(stall_toks, max_waves)| {
             if wave_idx + 1 < max_waves { Some(stall_toks) } else { None }
         });
-        let ramp_trigger_lim = ramp_cfg.and_then(|(_, hi, thr)| {
-            if cur_loops < hi { Some(thr) } else { None }
+        let frontload_trigger_lim = frontload_cfg.and_then(|(hi, lo, ptoks, _)| {
+            if !frontload_checked && cur_loops == hi && lo < hi { Some(ptoks) } else { None }
         });
-        let can_fast_emit = turbo.fast_emit && emargin_cfg.is_none() && cur_loops > 3;
+        let next_ramp_step: Option<(usize, usize)> = ramp_cfg.and_then(|r| {
+            r.steps[..r.n_steps]
+                .iter()
+                .copied()
+                .find(|&(_, tgt_l)| tgt_l > cur_loops)
+        });
+        let can_fast_emit = fast_emit_target.is_some_and(|fe_l| cur_loops > fe_l);
         let active_loops = cur_loops;
+        l17_state.in_think = in_thinking;
+        let l17_arg = l17_ctrl_cfg.map(|(dd, sd, bc, min_w, max_w, max_waves, hb_iv, hb_toks)| {
+            (
+                dspark::L17CtrlCfg {
+                    drop_delta: dd,
+                    spike_delta: sd,
+                    basin_cos: bc,
+                    min_wave_toks: min_w,
+                    max_wave_toks: max_w,
+                    wave_allowed: wave_idx + 1 < max_waves,
+                    hb_interval: hb_iv,
+                    hb_toks,
+                },
+                &mut l17_state,
+            )
+        });
         let (turn_toks, stats) = dspark::generate_spec_dense_varloop(
             eng, ds, Some(&mut sam), pos, cur_tok, phase_budget, 0,
-            temp, top_p, top_k, rng, emargin_cfg, probe_cfg,
+            temp, top_p, top_k, rng, emargin_cfg, probe_cfg, l17_arg,
             |t| {
                 if is_stop(tk, t) {
                     return false;
@@ -964,9 +1109,15 @@ fn run_policy_dspark_inner(
                     turn_think_toks += 1;
                     wave_think_toks += 1;
                     total_think_toks += 1;
-                    if let Some(rlim) = ramp_trigger_lim {
+                    if let Some(flim) = frontload_trigger_lim {
+                        if total_think_toks >= flim {
+                            need_frontload_check = true;
+                            return false;
+                        }
+                    }
+                    if let Some((rlim, tgt_l)) = next_ramp_step {
                         if total_think_toks >= rlim {
-                            need_ramp_up = true;
+                            need_ramp_target = Some(tgt_l);
                             return false;
                         }
                     }
@@ -995,8 +1146,8 @@ fn run_policy_dspark_inner(
         sum_acc_toks += stats.tokens_emitted;
         sum_steps += stats.steps;
         sum_esc += stats.escalated_steps;
-        if cur_loops == init_l {
-            synced_hi_pos = stats.end_pos;
+        for p in 0..cur_loops.min(6) {
+            synced_pos[p] = stats.end_pos;
         }
         let turn_str = decode_str(tk, &turn_toks);
         full_text.push_str(&turn_str);
@@ -1006,9 +1157,79 @@ fn run_policy_dspark_inner(
             break;
         }
 
-        // Seamless in-place 3L -> 4L step-up (zero KV discard, <0.2ms pass mirror!)
-        if need_ramp_up {
-            sync_to_hi(eng, &mut cur_loops, &mut synced_hi_pos, stats.end_pos);
+        // Event-driven L17 inter-pass spike / zero-mirror drop / certainty-triggered Whiteboard Swap Mode!
+        match stats.l17_event {
+            dspark::L17Event::DropTo3L => {
+                if cur_loops > 3 {
+                    cur_loops = 3;
+                    apply_loops(eng, cur_loops);
+                    l17_state.on_depth_switch();
+                }
+                if let Some(pt) = stats.pending_tok {
+                    let t_sw = Instant::now();
+                    if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
+                        eng, ds, stats.end_pos, &[pt], true, temp, top_p, top_k, rng,
+                    ) {
+                        prefill_ms += t_sw.elapsed().as_secs_f64() * 1e3;
+                        pos = stats.end_pos + 1;
+                        for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
+                        cur_tok = next_tok;
+                        continue;
+                    }
+                }
+            }
+            dspark::L17Event::SpikeTo4L => {
+                sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, init_l);
+                l17_state.on_depth_switch();
+                if let Some(pt) = stats.pending_tok {
+                    let t_sw = Instant::now();
+                    if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
+                        eng, ds, stats.end_pos, &[pt], true, temp, top_p, top_k, rng,
+                    ) {
+                        prefill_ms += t_sw.elapsed().as_secs_f64() * 1e3;
+                        pos = stats.end_pos + 1;
+                        for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
+                        cur_tok = next_tok;
+                        continue;
+                    }
+                }
+            }
+            dspark::L17Event::WhiteboardSwap => {
+                need_wave_compact = true;
+            }
+            dspark::L17Event::GracefulFinish => {
+                need_close_think = true;
+            }
+            dspark::L17Event::None => {}
+        }
+
+        // Front-loaded 4L Plan -> zero-mirror step-down to `lo` (`3L` or `2L` + ws5p_safe) if plan confidence is high!
+        if need_frontload_check {
+            frontload_checked = true;
+            if let Some((_, lo_l, _, acc_thr)) = frontload_cfg {
+                let plan_acc = (sum_acc_toks as f32) / (sum_steps.max(1) as f32);
+                if plan_acc >= acc_thr && lo_l < cur_loops {
+                    cur_loops = lo_l;
+                    apply_loops(eng, cur_loops);
+                }
+            }
+            if let Some(pt) = stats.pending_tok {
+                let t_fl = Instant::now();
+                if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
+                    eng, ds, stats.end_pos, &[pt], true, temp, top_p, top_k, rng,
+                ) {
+                    prefill_ms += t_fl.elapsed().as_secs_f64() * 1e3;
+                    pos = stats.end_pos + 1;
+                    for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
+                    cur_tok = next_tok;
+                    continue;
+                }
+            }
+        }
+
+        // Seamless in-place sliding step-up (e.g. 2L -> 3L -> 4L, zero KV discard, <0.2ms pass mirror!)
+        if let Some(tgt_l) = need_ramp_target {
+            sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, tgt_l);
             if let Some(pt) = stats.pending_tok {
                 let t_ru = Instant::now();
                 if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
@@ -1016,25 +1237,25 @@ fn run_policy_dspark_inner(
                 ) {
                     prefill_ms += t_ru.elapsed().as_secs_f64() * 1e3;
                     pos = stats.end_pos + 1;
-                    synced_hi_pos = pos;
+                    for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                     cur_tok = next_tok;
                     continue;
                 }
             }
         }
 
-        // Seamless 4L -> 3L fast code/answer emission on `<|content_text|>`
+        // Seamless fast code/answer emission step-down (e.g. 4L -> 3L or 4L -> 2L) on `<|content_text|>`
         if need_fast_emit {
-            if let Some(pt) = stats.pending_tok {
-                synced_hi_pos = stats.end_pos;
-                cur_loops = 3usize.min(init_l);
-                eng.set_loops(cur_loops);
+            if let (Some(pt), Some(fe_l)) = (stats.pending_tok, fast_emit_target) {
+                cur_loops = fe_l;
+                apply_loops(eng, cur_loops);
                 let t_fe = Instant::now();
                 if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
                     eng, ds, stats.end_pos, &[pt], true, temp, top_p, top_k, rng,
                 ) {
                     prefill_ms += t_fe.elapsed().as_secs_f64() * 1e3;
                     pos = stats.end_pos + 1;
+                    for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                     cur_tok = next_tok;
                     continue;
                 }
@@ -1043,17 +1264,17 @@ fn run_policy_dspark_inner(
 
         if need_wave_compact {
             if let Some((ref cs_snap, ref swa_snap)) = wave_snap {
-                // Wave compaction Step A: distill a compact ~200-tok Whiteboard State Card from stalled wave
-                let wb_ask = "<|end_message|><|message_system|><|content_text|>[WHITEBOARD CHECKPOINT — Current reasoning wave stalled. Stop this path and write a concise 5-line Whiteboard Plan Card:\n1. Constraints & target complexity\n2. Verified facts or small-N patterns discovered\n3. Why the current approach stalled (or counterexample)\n4. A fundamentally DIFFERENT strategy to try next\n5. Exact small-N python_exec test to verify it first]<|end_message|><|message_model|><|content_text|>";
-                let mut wb_ask_toks = Vec::with_capacity(96);
+                // Wave compaction Step A: natural, non-jargon 5-bullet Planning Whiteboard Card (avoids system-message prompt-injection refusal!)
+                let wb_ask = "<|end_message|><|message_user|><|content_text|>Pause for a moment and write a concise 5-bullet planning whiteboard so we can reset and try a cleaner approach:\n1. Constraints & required Big-O complexity.\n2. Verified facts or small-N patterns found so far.\n3. Approach to rule out (and why it stalled or failed).\n4. A fundamentally different algorithm and invariant to try next.\n5. Exact wb_check(brute, fast, examples, gen) + wb_bench(fast, N_max) test to run via python_exec before coding the final solution.<|end_message|><|message_model|><|content_text|>";
+                let mut wb_ask_toks = Vec::with_capacity(144);
                 if let Some(pt) = stats.pending_tok { wb_ask_toks.push(pt); }
                 wb_ask_toks.extend(tk.encode(wb_ask, true));
                 if let Some((min_l, max_l, _)) = emargin_cfg {
                     eng.mirror_pass_kv_cs_range(stats.end_pos, 0, min_l - 1, max_l, true);
                 } else {
-                    sync_to_hi(eng, &mut cur_loops, &mut synced_hi_pos, stats.end_pos);
+                    sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, init_l);
                 }
-                eng.set_loops(init_l);
+                apply_loops(eng, init_l);
                 cur_loops = init_l;
                 let t_wbp = Instant::now();
                 if let Some(wb_tok0) = dspark::prefill_dense_append_with_dspark(
@@ -1062,8 +1283,8 @@ fn run_policy_dspark_inner(
                     prefill_ms += t_wbp.elapsed().as_secs_f64() * 1e3;
                     let wb_pos0 = stats.end_pos + wb_ask_toks.len();
                     let (wb_toks, wb_stats) = dspark::generate_spec_dense_varloop(
-                        eng, ds, None, wb_pos0, wb_tok0, 320, 0,
-                        temp, top_p, top_k, rng, emargin_cfg, None,
+                        eng, ds, None, wb_pos0, wb_tok0, 384, 0,
+                        temp, top_p, top_k, rng, emargin_cfg, None, None,
                         |t| !is_stop(tk, t),
                     );
                     gen_ms += wb_stats.total_wall_ms;
@@ -1073,11 +1294,12 @@ fn run_policy_dspark_inner(
                     sum_steps += wb_stats.steps;
                     let wb_card = decode_str(tk, &wb_toks)
                         .replace("<|end_message|>", "")
+                        .replace("<|content_model_end_sampling|>", "")
                         .trim()
                         .to_string();
                     wave_idx += 1;
                     if !prev_wb_notes.is_empty() { prev_wb_notes.push_str("\n---\n"); }
-                    prev_wb_notes.push_str(&format!("[Wave {wave_idx} Whiteboard]\n{wb_card}"));
+                    prev_wb_notes.push_str(&format!("[Planning Whiteboard #{wave_idx}]\n{wb_card}"));
                     full_text.push_str(&format!("\n<|whiteboard_wave_{wave_idx}|>\n{wb_card}\n"));
                     cur_msg_text.clear();
 
@@ -1089,7 +1311,7 @@ fn run_policy_dspark_inner(
                         std::ptr::copy_nonoverlapping(swa_snap.as_ptr(), b.contents().as_ptr() as *mut u8, swa_snap.len());
                     }
                     let wb_resume = format!(
-                        "<|message_system|><|content_text|>[WHITEBOARD STATE — Earlier stalled attempt was compacted to free context. Do NOT repeat the ruled-out approach. Execute the new strategy below and verify with python_exec on small cases before emitting your final answer:]\n{prev_wb_notes}<|end_message|>"
+                        "<|message_user|><|content_text|>Here are your planning whiteboard notes from your earlier attempt. Do NOT repeat the ruled-out approach; immediately verify the new strategy in python_exec using pre-imported wb_check(brute, fast, examples, gen) and wb_bench(fast, big_args), fix any counterexample, and return the final solution:\n{prev_wb_notes}<|end_message|>"
                     );
                     let wb_resume_toks = tk.encode(&wb_resume, true);
                     sam = DualSamDrafter::new(6, dspark::DS_MAX_SPEC);
@@ -1098,16 +1320,18 @@ fn run_policy_dspark_inner(
                     sam.prime_cursors(ptoks);
                     for &t in &wb_resume_toks { sam.observe_committed(t); }
                     cur_loops = init_l;
-                    eng.set_loops(init_l);
+                    apply_loops(eng, init_l);
                     let t_rw = Instant::now();
                     if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
                         eng, ds, prompt_end_pos, &wb_resume_toks, true, temp, top_p, top_k, rng,
                     ) {
                         prefill_ms += t_rw.elapsed().as_secs_f64() * 1e3;
                         pos = prompt_end_pos + wb_resume_toks.len();
-                        synced_hi_pos = pos;
+                        for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                         cur_tok = next_tok;
                         wave_think_toks = 0;
+                        frontload_checked = false;
+                        l17_state.reset_wave();
                         think_closed = false;
                         in_thinking = false;
                         stale_tool_turns = 0;
@@ -1132,11 +1356,12 @@ fn run_policy_dspark_inner(
             for &t in &append_toks { sam.observe_committed(t); }
             if let Some((min_l, max_l, _)) = emargin_cfg {
                 eng.mirror_pass_kv_cs_range(stats.end_pos, 0, min_l - 1, max_l, true);
-                eng.set_loops(init_l);
-            } else if turbo.fast_emit && cur_loops > 3 {
-                synced_hi_pos = stats.end_pos;
-                cur_loops = 3;
-                eng.set_loops(cur_loops);
+                apply_loops(eng, init_l);
+            } else if let Some(fe_l) = fast_emit_target {
+                if cur_loops > fe_l {
+                    cur_loops = fe_l;
+                    apply_loops(eng, cur_loops);
+                }
             }
             let t_ap = Instant::now();
             if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
@@ -1144,7 +1369,7 @@ fn run_policy_dspark_inner(
             ) {
                 prefill_ms += t_ap.elapsed().as_secs_f64() * 1e3;
                 pos = stats.end_pos + append_toks.len();
-                if cur_loops == init_l { synced_hi_pos = pos; }
+                for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                 cur_tok = next_tok;
                 continue;
             }
@@ -1166,6 +1391,7 @@ fn run_policy_dspark_inner(
                     let new_out = seen_tool_outs.insert(out.clone());
                     if new_code && new_out && !is_err {
                         stale_tool_turns = 0;
+                        l17_state.on_fresh_tool();
                     } else {
                         stale_tool_turns += 1;
                     }
@@ -1196,10 +1422,11 @@ fn run_policy_dspark_inner(
                     for &t in &append_toks { sam.observe_committed(t); }
                     if let Some((min_l, max_l, _)) = emargin_cfg {
                         eng.mirror_pass_kv_cs_range(stats.end_pos, 0, min_l - 1, max_l, true);
-                        eng.set_loops(init_l);
+                        apply_loops(eng, init_l);
                     } else {
                         // First python_exec call escalates immediately to full depth (`init_l`)!
-                        sync_to_hi(eng, &mut cur_loops, &mut synced_hi_pos, stats.end_pos);
+                        sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, init_l);
+                        l17_state.on_depth_switch();
                     }
                     let t_ap = Instant::now();
                     if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
@@ -1207,7 +1434,7 @@ fn run_policy_dspark_inner(
                     ) {
                         prefill_ms += t_ap.elapsed().as_secs_f64() * 1e3;
                         pos = stats.end_pos + append_toks.len();
-                        synced_hi_pos = pos;
+                        for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                         cur_tok = next_tok;
                         continue;
                     }
@@ -1216,15 +1443,21 @@ fn run_policy_dspark_inner(
         }
         // 1-turn AST syntax / unexecuted-tool completion guard (pure local syntax check, 0ms when valid!)
         if enable_tool && prompt_wants_python && repair_turns < 1 && stats.end_pos + 384 < max_ctx {
-            if let Some(reason) = check_final_python_syntax(&cur_msg_text) {
+            if let Some(reason) = check_final_python_syntax(&prompt_decoded, &cur_msg_text) {
                 repair_turns += 1;
                 think_closed = true;
                 in_thinking = false;
                 rep.reset();
                 cur_msg_text.clear();
-                let fix_msg = format!(
-                    "<|end_message|><|message_system|><|content_text|>[SYNTAX CHECK: {reason}. Do NOT call python_exec. Output ONLY your complete, syntactically valid final ```python ... ``` solution now.]<|end_message|><|message_model|><|content_text|>"
-                );
+                let fix_msg = if prompt_decoded.contains("Only write the missing portion") {
+                    format!(
+                        "<|end_message|><|message_system|><|content_text|>[SYNTAX CHECK: {reason}. Do NOT call python_exec. Output ONLY a ```python ... ``` block containing the missing continuation lines (with exact indentation) to append directly after the partial code.]<|end_message|><|message_model|><|content_text|>"
+                    )
+                } else {
+                    format!(
+                        "<|end_message|><|message_system|><|content_text|>[SYNTAX CHECK: {reason}. Do NOT call python_exec. Output ONLY your complete, syntactically valid final ```python ... ``` solution now.]<|end_message|><|message_model|><|content_text|>"
+                    )
+                };
                 full_text.push_str(&fix_msg);
                 let mut append_toks = Vec::with_capacity(64);
                 if let Some(pt) = stats.pending_tok { append_toks.push(pt); }
@@ -1232,9 +1465,9 @@ fn run_policy_dspark_inner(
                 for &t in &append_toks { sam.observe_committed(t); }
                 if let Some((min_l, max_l, _)) = emargin_cfg {
                     eng.mirror_pass_kv_cs_range(stats.end_pos, 0, min_l - 1, max_l, true);
-                    eng.set_loops(init_l);
+                    apply_loops(eng, init_l);
                 } else {
-                    sync_to_hi(eng, &mut cur_loops, &mut synced_hi_pos, stats.end_pos);
+                    sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, init_l);
                 }
                 let t_ap = Instant::now();
                 if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
@@ -1242,7 +1475,7 @@ fn run_policy_dspark_inner(
                 ) {
                     prefill_ms += t_ap.elapsed().as_secs_f64() * 1e3;
                     pos = stats.end_pos + append_toks.len();
-                    synced_hi_pos = pos;
+                    for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                     cur_tok = next_tok;
                     continue;
                 }
@@ -1258,7 +1491,16 @@ fn run_policy_dspark_inner(
                 in_thinking = false;
                 rep.reset();
                 cur_msg_text.clear();
-                let fix_msg = if allow_brief_think {
+                let is_completion = prompt_decoded.contains("Only write the missing portion");
+                let fix_msg = if is_completion && allow_brief_think {
+                    format!(
+                        "<|end_message|><|message_system|><|content_text|>[PUBLIC SAMPLE CHECK FAILED: {reason}. Diagnose the bug concisely and output ONLY a ```python ... ``` block with the corrected missing continuation lines (exact indentation, do NOT repeat the starter prefix).]<|end_message|>"
+                    )
+                } else if is_completion {
+                    format!(
+                        "<|end_message|><|message_system|><|content_text|>[PUBLIC SAMPLE CHECK FAILED: {reason}. Do NOT call python_exec. Output ONLY a ```python ... ``` block with the corrected missing continuation lines (exact indentation, do NOT repeat the starter prefix).]<|end_message|><|message_model|><|content_text|>"
+                    )
+                } else if allow_brief_think {
                     format!(
                         "<|end_message|><|message_system|><|content_text|>[PUBLIC SAMPLE CHECK FAILED: {reason}. Diagnose the bug concisely (use python_exec at most once if needed) and output the corrected complete ```python ... ``` solution.]<|end_message|>"
                     )
@@ -1274,9 +1516,9 @@ fn run_policy_dspark_inner(
                 for &t in &append_toks { sam.observe_committed(t); }
                 if let Some((min_l, max_l, _)) = emargin_cfg {
                     eng.mirror_pass_kv_cs_range(stats.end_pos, 0, min_l - 1, max_l, true);
-                    eng.set_loops(init_l);
+                    apply_loops(eng, init_l);
                 } else {
-                    sync_to_hi(eng, &mut cur_loops, &mut synced_hi_pos, stats.end_pos);
+                    sync_to_target(eng, &mut cur_loops, &mut synced_pos, stats.end_pos, init_l);
                 }
                 let t_ap = Instant::now();
                 if let Some(next_tok) = dspark::prefill_dense_append_with_dspark(
@@ -1284,7 +1526,7 @@ fn run_policy_dspark_inner(
                 ) {
                     prefill_ms += t_ap.elapsed().as_secs_f64() * 1e3;
                     pos = stats.end_pos + append_toks.len();
-                    synced_hi_pos = pos;
+                    for p in 0..cur_loops.min(6) { synced_pos[p] = pos; }
                     cur_tok = next_tok;
                     continue;
                 }
@@ -1301,7 +1543,29 @@ fn run_policy_dspark_inner(
     } else {
         base_l as f64
     };
-    (EvalRun { text: full_text, gen_toks: total_gen, prefill_ms, gen_ms, avg_loops, early_pct: 0.0, tool_calls, mean_acc, think_closed }, probe_escalated)
+    eng.set_loopcd(base_lc);
+    eng.per_pass_moe.set(base_moe);
+    eng.enable_l17_probe(false);
+    (
+        EvalRun {
+            text: full_text,
+            gen_toks: total_gen,
+            prefill_ms,
+            gen_ms,
+            avg_loops,
+            early_pct: 0.0,
+            tool_calls,
+            mean_acc,
+            think_closed,
+            l17_drp: l17_state.n_drops,
+            l17_spk: l17_state.n_spikes,
+            l17_hb_ret: l17_state.n_hb_ret,
+            l17_hb_pro: l17_state.n_hb_pro,
+            wb_waves: wave_idx,
+            wb_notes: prev_wb_notes,
+        },
+        probe_escalated,
+    )
 }
 
 fn run_policy(
@@ -1316,7 +1580,7 @@ fn run_policy(
     let headroom = if enable_tool { max_new + 2048 } else { max_new };
     let (mut cur_tok, mut prefill_ms) = prefill_prompt(eng, ptoks, init_l, headroom);
     if max_new == 0 {
-        return EvalRun { text: String::new(), gen_toks: 0, prefill_ms, gen_ms: 0.0, avg_loops: init_l as f64, early_pct: 0.0, tool_calls: 0, mean_acc: 1.0, think_closed: false };
+        return EvalRun { prefill_ms, avg_loops: init_l as f64, mean_acc: 1.0, ..Default::default() };
     }
 
     let mut pos = ptoks.len();
@@ -1378,7 +1642,7 @@ fn run_policy(
 
     let avg_loops = if n_steps > 0 { sum_lp as f64 / n_steps as f64 } else { init_l as f64 };
     let early_pct = if n_steps > 0 { 100.0 * n_early as f64 / n_steps as f64 } else { 0.0 };
-    EvalRun { text: full_text, gen_toks: total_gen, prefill_ms, gen_ms, avg_loops, early_pct, tool_calls, mean_acc: 1.0, think_closed: false }
+    EvalRun { text: full_text, gen_toks: total_gen, prefill_ms, gen_ms, avg_loops, early_pct, tool_calls, mean_acc: 1.0, ..Default::default() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1439,15 +1703,63 @@ pub fn run_prompts_eval(
                 None
             }
         });
-        let ramp_cfg: Option<(usize, usize, usize)> = flags.iter().find_map(|&f| {
+        let ramp_cfg: Option<RampSchedule> = flags.iter().find_map(|&f| {
             if f == "ramp" {
-                Some((3, 4, 1536))
+                Some(RampSchedule { start_l: 3, max_l: 4, steps: [(1536, 4), (0, 0), (0, 0)], n_steps: 1 })
             } else if let Some(rest) = f.strip_prefix("ramp:") {
+                let p: Vec<usize> = rest.split(':').filter_map(|v| v.parse().ok()).collect();
+                if p.len() >= 5 {
+                    // Sliding 3-stage ramp: +ramp:l0:l1:l2:t1:t2 (e.g. +ramp:2:3:4:512:1536)
+                    let (l0, l1, l2, t1, t2) = (p[0], p[1], p[2], p[3], p[4]);
+                    Some(RampSchedule { start_l: l0, max_l: l0.max(l1).max(l2), steps: [(t1, l1), (t2, l2), (0, 0)], n_steps: 2 })
+                } else {
+                    // 2-stage ramp: +ramp:lo:hi:thr (e.g. +ramp:3:4:1536)
+                    let lo = p.first().copied().unwrap_or(3);
+                    let hi = p.get(1).copied().unwrap_or(4);
+                    let thr = p.get(2).copied().unwrap_or(1536);
+                    Some(RampSchedule { start_l: lo, max_l: hi.max(lo), steps: [(thr, hi), (0, 0), (0, 0)], n_steps: 1 })
+                }
+            } else {
+                None
+            }
+        });
+        let frontload_cfg: Option<(usize, usize, usize, f32)> = flags.iter().find_map(|&f| {
+            if f == "frontload" {
+                Some((4, 3, 192, 2.50))
+            } else if let Some(rest) = f.strip_prefix("frontload:") {
                 let p: Vec<&str> = rest.split(':').collect();
-                let lo = p.first().and_then(|v| v.parse().ok()).unwrap_or(3);
-                let hi = p.get(1).and_then(|v| v.parse().ok()).unwrap_or(4);
-                let thr = p.get(2).and_then(|v| v.parse().ok()).unwrap_or(1536);
-                Some((lo, hi, thr))
+                let hi = p.first().and_then(|v| v.parse().ok()).unwrap_or(4);
+                let lo = p.get(1).and_then(|v| v.parse().ok()).unwrap_or(3);
+                let ptoks = p.get(2).and_then(|v| v.parse().ok()).unwrap_or(192);
+                let athr = p.get(3).and_then(|v| v.parse().ok()).unwrap_or(2.50);
+                Some((hi, lo, ptoks, athr))
+            } else {
+                None
+            }
+        });
+        let fast_emit_loops: Option<usize> = flags.iter().find_map(|&f| {
+            if f == "fast_emit" {
+                Some(3)
+            } else if let Some(rest) = f.strip_prefix("fast_emit:") {
+                Some(rest.parse().unwrap_or(3))
+            } else {
+                None
+            }
+        });
+        let l17_ctrl_cfg: Option<(f32, f32, f32, usize, usize, usize, usize, usize)> = flags.iter().find_map(|&f| {
+            if f == "l17_ctrl" {
+                Some((0.0, 0.0, 0.985, 4096, 0, 2, 512, 64))
+            } else if let Some(rest) = f.strip_prefix("l17_ctrl:") {
+                let p: Vec<&str> = rest.split(':').collect();
+                let dd = p.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let sd = p.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let bc = p.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.985);
+                let min_w = p.get(3).and_then(|v| v.parse().ok()).unwrap_or(4096);
+                let max_w = p.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let max_waves = p.get(5).and_then(|v| v.parse().ok()).unwrap_or(2);
+                let hb_iv = p.get(6).and_then(|v| v.parse().ok()).unwrap_or(512);
+                let hb_toks = p.get(7).and_then(|v| v.parse().ok()).unwrap_or(64);
+                Some((dd, sd, bc, min_w, max_w, max_waves, hb_iv, hb_toks))
             } else {
                 None
             }
@@ -1455,7 +1767,9 @@ pub fn run_prompts_eval(
         let turbo_cfg = CodingTurboCfg {
             wave: wave_cfg,
             ramp: ramp_cfg,
-            fast_emit: flags.iter().any(|&f| f == "fast_emit"),
+            frontload: frontload_cfg,
+            l17_ctrl: l17_ctrl_cfg,
+            fast_emit_loops,
             sample_check: flags.iter().any(|&f| f == "sample_check"),
         };
         configure_turbo(eng, tk, flags);
@@ -1475,8 +1789,8 @@ pub fn run_prompts_eval(
                 run_policy(eng, tk, &ptoks, policy, max_new, enable_tool)
             };
             println!(
-                "{{\"cfg\":\"{}\",\"id\":\"{}\",\"gen_toks\":{},\"gen_ms\":{:.2},\"prefill_ms\":{:.2},\"avg_loops\":{:.2},\"early_1l_pct\":{:.1},\"tool_calls\":{},\"mean_acc\":{:.2},\"think_closed\":{},\"text\":\"{}\"}}",
-                esc(cfg), esc(id), res.gen_toks, res.gen_ms, res.prefill_ms, res.avg_loops, res.early_pct, res.tool_calls, res.mean_acc, res.think_closed, esc(&res.text)
+                "{{\"cfg\":\"{}\",\"id\":\"{}\",\"gen_toks\":{},\"gen_ms\":{:.2},\"prefill_ms\":{:.2},\"avg_loops\":{:.2},\"early_1l_pct\":{:.1},\"tool_calls\":{},\"mean_acc\":{:.2},\"think_closed\":{},\"l17_drp\":{},\"l17_spk\":{},\"l17_hb_ret\":{},\"l17_hb_pro\":{},\"wb_waves\":{},\"wb_notes\":\"{}\",\"text\":\"{}\"}}",
+                esc(cfg), esc(id), res.gen_toks, res.gen_ms, res.prefill_ms, res.avg_loops, res.early_pct, res.tool_calls, res.mean_acc, res.think_closed, res.l17_drp, res.l17_spk, res.l17_hb_ret, res.l17_hb_pro, res.wb_waves, esc(&res.wb_notes), esc(&res.text)
             );
         }
     }
