@@ -128,21 +128,24 @@ Card for every number in this section: RTX 4090 (24 GB, secure cloud), 80-core X
 
 | What | Before this round | Now |
 |---|---:|---:|
-| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 128 tokens/s |
-| The same with the stock model | 76 tokens/s | 117 tokens/s |
-| One verify step at K=7 / K=3 | 42.0 / 33.1 ms | 25.1 / 17.0 ms |
-| Exact decode, short context | 92 tokens/s | 111 tokens/s |
-| Exact decode after a prompt of 2,394 tokens | 94 tokens/s | 121 tokens/s |
-| Prefill of 2,394 tokens | 3,300 tokens/s | 3,940 tokens/s |
-| Prefill of 23 tokens | 62 ms | 53 ms |
-| Exact decode, stock model, short context | 75 tokens/s | 88 tokens/s |
+| Exact decode, short context (`bench`, greedy) | 92 tokens/s | 144 tokens/s |
+| Exact decode after a prompt of 2,394 tokens | 94 tokens/s | 124 tokens/s |
+| Exact decode at 29,355 tokens (dense engine) | 69 tokens/s | 85 tokens/s |
+| `run --slow`, temperature 1.0 (sampling) | 58 tokens/s (measured late in the round) | 135 tokens/s |
+| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 141 tokens/s |
+| `run`, default fast mode, temperature 1.0, the same prompt | not measured at the start | 126 tokens/s |
+| One verify step at K=7 / K=3 | 42.0 / 33.1 ms | 24.1 / 17.0 ms |
+| Stock `Q4_K_M` model: exact decode / fast mode | 75 / 76 tokens/s | 109 / 129 tokens/s |
+| Prefill of 2,394 tokens | 3,300 tokens/s | 4,410 tokens/s |
+| Prefill of 23 tokens | 62 ms | 51 ms |
 | First run with a model on a device (kernels are compiled) | about 300 s | 5.6 s (decode), 18 s (decode + prefill) |
-| `bench-256k`, one stream at 262,144 tokens | 39.5 tokens/s | 98.0 tokens/s |
-| `inkling-ikv read --sparse`, cartridges mounted, decode at 62,828 tokens | 34.5 tokens/s | 91.9 tokens/s (before item 6 below) |
-| ... at 119,854 tokens | 31.3 tokens/s | 90.3 tokens/s (before item 6) |
-| ... at 257,586 tokens | 25.7 tokens/s | 97.7 tokens/s |
-| `check-spec`, sparse greedy (speculative decoding in the sparse engine) | not measured | 158.9 tokens/s (plain 59.1, E[L] 4.70) |
-| Mount of 257,555 tokens in 133 cartridges (`read --sparse`) | 58.7 s | 25.4 s (19.8 s with `INK_IKV_THREADS=16`) |
+| `bench-256k`, one stream at 262,144 tokens | 39.5 tokens/s | 121.9 tokens/s |
+| `inkling-ikv read --sparse`, cartridges mounted, decode at 62,828 tokens | 34.5 tokens/s | 114 tokens/s |
+| ... at 119,854 tokens | 31.3 tokens/s | 110 tokens/s |
+| ... at 257,586 tokens | 25.7 tokens/s | 102 tokens/s |
+| `check-spec`, sparse greedy (speculative decoding in the sparse engine) | not measured | 159 tokens/s (plain 60, E[L] 4.70) |
+| Mount of 257,555 tokens in 133 cartridges (`read --sparse`) | 58.7 s | 12.0 s (8.3 to 8.9 s with `INK_IKV_THREADS=16`) |
+| Dense `read` of one cartridge of 34,897 tokens: decode | 56 tokens/s | 81 tokens/s |
 
 Checks after the changes: logit hash of the Q2_K model (`c05cd0e659d28a5a`) and of the stock model (`32ccfc93b79efdaa`)
 unchanged for exact decode; prefill 21/21; verify path 32/32 in batches of 8, 4 and 3 on both models; `check-spec`
@@ -232,6 +235,19 @@ notes of that round) that the drafter accepts fewer tokens with the compressed m
 8. **The bind block by value** (`INK_ENTRY` in the runtime header): a kernel compiled on its own takes the block as
    its parameter, so the buffer addresses are kernel parameters and not words each thread reads from device memory.
    Fast mode 114.7 -> 117 tokens/s; exact decode unchanged.
+9. **No host pointers into shared buffers in the per-token paths.** On a GPU with memory of its own a shared buffer
+   is managed memory: when the CPU reads or writes it through `contents()`, the driver moves the pages it touches to
+   the host, and the next kernel that uses them moves them back, a few hundred microseconds per round. The engine
+   did that every token: it wrote the token id (`k_embed` took 250 to 390 us for one row), read the logits when
+   sampling, read verify results and drafts, rewrote the sparse pool's tables, and grew the K/V buffers by copying
+   them through host pointers. All of these now copy through the driver (`Gpu::read`, `Gpu::write`, `Gpu::copy`,
+   `metal::buf_read`); `Gpu::read` / `write` themselves used the host pointer for shared buffers before. The K/V
+   buffers start at a full sliding window on such a GPU. `INK_GPU_HOST=1` prints the number of host pointers taken
+   per phase, which is how the remaining places were found.
+   Exact decode 111 -> 144 tokens/s; sampling 58 -> 135; fast mode 128 -> 141; prefill 3,940 -> 4,410 tokens/s;
+   the mount of 258k tokens 25.4 -> 12.0 s (its "GPU time" was page moves); decode at 258k tokens 98 -> 102.
+   One bug on the way, fixed in the next commit: a host copy of the token buffer for `token_at` missed the tokens
+   that the greedy path writes on the GPU.
 
 ### What did not work
 
@@ -248,16 +264,18 @@ notes of that round) that the drafter accepts fewer tokens with the compressed m
 
 ### Where the time goes now
 
-Exact decode at a short context (9.6 ms per token in the profile, 9.0 ms without it):
+Exact decode at a short context: 7.0 ms per token (144 tokens/s). The host waits for the GPU 75% of that time,
+is in launch calls 19% (533 launches of 2.5 us) and does other work 5%. The profile below is from before item 9
+(9.6 ms per token in the profile), so `k_embed` is now 0.07 ms and the rest is as it was:
 
-| Kernel | Per token | Share | One launch |
-|---|---:|---:|---:|
-| `k_mv` (dense matrices, output head) | 3.7 ms | 38% | 19 us average; the output head is one launch of about 470 us |
-| `k_mix` | 1.4 ms | 14% | 14 us |
-| `k_moe_gu_q2k` | 1.2 ms | 13% | 26 us |
-| `k_moe_down_q2k` | 1.1 ms | 12% | 24 us |
-| `k_attn` | 0.9 ms | 10% | 20 us |
-| `k_ctrl_apply`, `k_attn_combine`, `k_embed` | 1.2 ms | 13% | |
+| Kernel | Per token | One launch |
+|---|---:|---:|
+| `k_mv` (dense matrices, output head) | 3.7 ms | 19 us average; the output head is one launch of about 470 us |
+| `k_mix` | 1.4 ms | 14 us |
+| `k_moe_gu_q2k` | 1.2 ms | 26 us |
+| `k_moe_down_q2k` | 1.1 ms | 24 us |
+| `k_attn` | 0.9 ms | 20 us |
+| `k_ctrl_apply`, `k_attn_combine` | 1.0 ms | |
 
 A verify step at K=7 (31.9 ms in the profile, with the drafter): `k_moe_u_gu_p_q2k` 7.1 ms, `k_moe_u_dn_p_q2k`
 4.5 ms, `k_gemm_tc16_bk64_4l` 3.6 ms, `k_attn_verify_dense_4` 2.2 ms, output head 2.0 ms, drafter kernels 4.3 ms,
@@ -268,16 +286,16 @@ Decode at 258k tokens with cartridges mounted (13.7 ms per token in the profile)
 context (`k_mv` 23%, `k_moe_gu_q2k` 17%, `k_mix` 11%, `k_moe_down_hcs` 9%), then sparse attention 8%, tiered
 sliding-window attention 8% + 4% for its combine kernel, page scoring 6%.
 
-Mount of 257,555 tokens in 133 cartridges (25.4 s): 8.5 s CPU decode of the cartridges into fp16 (7.86 GiB,
-8 threads), about 8 s other host work (a new 62 MB buffer per cartridge, copies), 8.7 s GPU, of which 5.5 s are
-`k_fp16_to_wht_compress` (the cartridge's WHT-KV4 is decoded to fp16 and encoded again into the pool's WHT-KV4).
+Mount of 257,555 tokens in 133 cartridges (12.0 s with 8 decoder threads): 8.5 s of it is the CPU decoding the
+cartridges into fp16 (7.86 GiB; 5.9 s with 16 threads), the GPU waits are 0.3 s. The cartridge's WHT-KV4 is decoded
+to fp16 and encoded again into the pool's WHT-KV4.
 
 ### Another CUDA port to compare with
 
 `antstanley/inky-lambda` (GPL-3, like this repository) is a port of the same engine with kernels written in CUDA C.
 Its decode kernels have the structure of the ones here (the same grids, the same dot products). It reports 119.6
 tokens/s for exact decode of the stock `Q4_K_M` model on an L40S; the translated kernels here give 75 tokens/s for
-that model on an RTX 4090 (88 after item 6 above, which was the first of these checks). Differences that can be checked one at a time: its kernels get their buffer addresses
+that model on an RTX 4090 at the start of this round and 109 at its end (items 6 and 9). Differences that can be checked one at a time: its kernels get their buffer addresses
 and their argument struct by value (parameter space), here every thread reads both from device memory; it reads
 quantized data in words of 8 and 16 bytes; it has no expert pool and so no residency checks; it replays a token's
 launches as a CUDA graph (its own table: 113.2 -> 119.6 tokens/s). Its cartridges are the pool's own format and are
