@@ -400,10 +400,13 @@ of that token differs by 4 to 31 between decode and verify (50.6 against 19.1 at
 ones (top-1 logit near 10) the paths go their own ways: prefill agrees with decode at 6, with verify at 3, with
 neither at 3, and prefill with and without tensor cores disagree with each other at 7.
 
-A likely cause, not shown: the routing. A layer takes the 8 experts with the highest router scores, the paths
-compute those scores from fp32 (decode) or fp16 (verify, prefill) inputs, and where the 8th and 9th score are close
-they take different experts, after which the hidden states differ for good and the K/V cache carries the
-difference on. That would also explain why the differences come in jumps and at other positions for other kernels.
+The cause is not established. One candidate is the routing: a layer takes the 8 experts with the highest router
+scores, the paths compute those scores from fp32 (decode) or fp16 (verify, prefill) inputs, and where the 8th and
+9th score are close they take different experts, after which the hidden states differ for good and the K/V cache
+carries the difference on; that would fit differences that come in jumps and at other positions for other kernels.
+The other candidate is a fault in the verify path that needs a longer context to show. A first attempt to compare
+the two paths layer by layer at one position did not work (verify cannot run on the history that decode built: the
+paths keep separate conv state) and is not in the tree.
 What follows for now: the 38-token check measures how close the arithmetic is and nothing else; on a long text a
 kernel of the verify path cannot be told from its predecessor by these numbers; and fast mode writes a different
 text than exact decode after a few hundred tokens, with either set of kernels. Whether the Metal backend shows the
