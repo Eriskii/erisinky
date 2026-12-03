@@ -8,7 +8,8 @@ contexts. It says what to download, what to run, and what to expect. The measure
 
 1. Use the compressed **Q2_K model** (8.3 GB). It fits whole on a 12 GB card. A model that fits whole runs about
    twice as fast as one that does not (see "The one rule" below).
-2. Run in **exact mode** (`--slow`). The default fast mode is slower than exact mode on NVIDIA cards today.
+2. Run in **exact mode** (`--slow`). The default fast mode generates fewer tokens per second than exact mode on
+   NVIDIA cards today (section 6 says why).
 3. For a long context, **pack your files into `.ikv` cartridges once** and mount them, instead of sending the text
    through the model every time. A cartridge of 29,000 tokens mounts in 0.2 s; reading the same text takes 14 s.
 
@@ -134,8 +135,11 @@ from. **A harness session itself has not been run on an NVIDIA card yet.**
 
 - **Leave memory to other programs** with `--vram GB` (or `INK_VRAM=GB`): the engine then plans with that much and
   the load line tells you whether everything still fits.
-- **Fast mode** (the default without `--slow`) drafts several tokens and checks them in one pass. On NVIDIA cards a
-  check costs more than it saves: 101 against 128 tokens/s on the RTX 4070 Ti.
+- **Fast mode** (the default without `--slow`) is three things: a small drafter proposes a few tokens, the model
+  checks them in one pass, and a steering vector shortens the model's thinking. On these cards a check pass costs
+  about 2.5 exact steps and confirms 2.2 tokens on average, so fast mode generates 101 against 128 tokens/s on the
+  RTX 4070 Ti (137 against 177 on the RTX 4090). The shorter thinking is its own switch and also works in exact
+  mode (`--slow --think-compress 5.0 --think-compress-coda`); what it saves on these cards was not measured.
 - **A run ends about a second after its last line.** That is the driver freeing the card's memory.
 - **If something looks wrong**, these switches turn the newer paths off one at a time: `INK_GRAPH=0` (CUDA graphs),
   `INK_NO_MARKS=1` (overlapping steps), `INK_GPU_SAMPLE=0` (sampler on the card), `INK_IKV_GPU_DECODE=0` (cartridge
