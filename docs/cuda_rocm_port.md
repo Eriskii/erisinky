@@ -236,8 +236,17 @@ the stock model:
   fp16. The layer input, q, k, v, the router logits and the layer output agree to about 4 parts in 10,000
   (layer output: mean absolute value 0.86469 against 0.86489). So the first layer of the Q2_K verify kernels
   has no gross error.
+- Batch size: the verify path gives the same result for batches of 1, 2, 4 and 8 tokens (the largest
+  difference to decode is 2.59 in each case).
+- Prefill length: with a prefill of 1, 8, 16, 24, 32, 39, 41, 48 or 56 tokens, every decoded position agrees
+  with the reference. Only a prefill of exactly 40 tokens gives the one difference, at position 50. A prefill
+  batch of 256 tokens instead of 1,024 (`INK_CHUNK=256`) changes nothing: the logit hash is the same.
+- Kernel path: with the portable GEMM kernels (`INK_NO_TENSOR=1`) the 40-token check passes 21/21. With
+  `INK_NO_HGEMM=1` alone the difference at position 50 stays.
 
-The cause is not known. Two candidates: (a) the batched kernels keep intermediate values in fp16, and this
+The cause is not confirmed. The last three points fit candidate (a) below: one close decision at one position,
+which the rounding of one kernel path tips. They do not prove it, because the distance between the two tokens
+at position 50 was not measured (`check-tokens` prints only the argmax). Two candidates: (a) the batched kernels keep intermediate values in fp16, and this
 model reacts more strongly to the rounding than the stock model does; then Metal shows the same spread with
 this model. (b) A defect in the Q2_K paths of the batched kernels, or in their translation. Checks that
 decide between them: `INK_PF=40 check-tokens` and `INK_VT=8 check-verify-tokens` with this model on Apple
@@ -311,6 +320,11 @@ INK_BACKEND=hip INK_HIP=tools/mock_cuda/out/libmockcuda.so LD_LIBRARY_PATH=/opt/
 
 # a real GPU
 tools/gpu_test.sh                           # or: modal run tools/modal_gpu_test.py
+
+# a rented consumer GPU (RunPod): build the binary once on Modal, send it to the pod, save the log
+modal run tools/modal_build.py --ref BRANCH --repo REPOSITORY_URL --out inkling-linux.tar.gz
+tools/runpod_gpu_test.py stock
+tools/runpod_gpu_test.py run --gpu "NVIDIA GeForce RTX 5080" --archive inkling-linux.tar.gz --log rtx5080.log
 
 # a real GPU in a container (the T4 runs above): image nvidia/cuda:12.4.1-devel-ubuntu22.04
 apt-get update && apt-get install -y curl git build-essential ca-certificates
