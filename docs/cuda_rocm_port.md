@@ -194,7 +194,28 @@ The script reports a failure for this model because of the prefill row. Logit ha
 `bench` gives prefill 51.1 tokens/s and decode 26.7 tokens/s; `run --slow` gives 16.9 tokens/s with coherent
 text. No parity check ran for this model: it has no reference tokens.
 
-#### Open: the batched kernels with the Q2_K model
+### Real GPU: NVIDIA GeForce RTX 5080 (16 GB), CUDA
+
+Driver 580.105.08, the same container (`nvidia/cuda:12.4.1-devel-ubuntu22.04`, so NVRTC 12.4 compiles the
+kernels for a card that is newer than the compiler), 15.5 GiB total, 15.1 GiB free, default budget 14.6 GiB.
+One run of `tools/gpu_test.sh` per model.
+
+| Test | Stock model, default budget (2,526 of 3,072 experts, 82%) | Stock model, `--vram 12` (65%) | Q2_K model (all experts) |
+|---|---|---|---|
+| `gpu-selftest` | 12 of 12 pass | | 12 of 12 pass |
+| Decode parity (61 tokens) | 39/39 | 39/39 | 39/39 |
+| Prefill of 40 tokens + decode (`INK_PF=40`) | 21/21 | 21/21 | **20/21** (position 50 differs) |
+| Long prompt (2,379 tokens prefilled, 24 decoded) | 23/23 | 23/23 | not run (no reference tokens) |
+| Speculative verify path against decode (32 positions) | argmax 32/32, largest difference 0.18 | the same | argmax 32/32, largest difference 2.59 |
+| `bench`, exact path, 2,394-token prompt | prefill 171.9 tokens/s, decode 35.3 tokens/s | prefill 152.2 tokens/s, decode 23.7 tokens/s | prefill 221.2 tokens/s, decode 80.4 tokens/s |
+| `run --slow` / `run` (fast mode), 48 tokens | 25.2 / 26.6 tokens/s | | 34.2 / 40.8 tokens/s |
+
+Every logit hash is the same as on the T4: decode, prefill and long prompt, both models, both budgets. The
+verify path gives the same value as the T4 at each of the 32 positions. So the CUDA backend produces
+bit-identical logits on a card from 2018 (Turing) and a card from 2025 (Blackwell). The first start
+compiles the kernels of a model geometry in 154 s.
+
+### Open: the batched kernels with the Q2_K model
 
 Single-token decode of the Q2_K model agrees with the emulator in every run above. The kernels that work on
 batches of tokens (prefill and the speculative verify step) give values that differ more than they do with
@@ -208,18 +229,28 @@ the stock model:
   The verify logits differ by up to 2.2 (position 23: 46.22 on the T4, 48.40 in the emulator). At position 18
   the verify path of the emulator prefers token 13 (30.28), where decode and the T4 prefer token 6 (30.07).
   That is why the emulator reports 31/32 in the verify test and the T4 reports 32/32.
+- The RTX 5080 gives the same numbers as the T4 in all three checks, bit for bit. So the results do not vary
+  between GPUs or between runs: the difference is between the CUDA build of the kernels and the host C++
+  build that the emulator runs.
+- Layer 0 of token 0 (`INK_VDBG=verify`, RTX 5080): the verify path agrees with decode to the precision of
+  fp16. The layer input, q, k, v, the router logits and the layer output agree to about 4 parts in 10,000
+  (layer output: mean absolute value 0.86469 against 0.86489). So the first layer of the Q2_K verify kernels
+  has no gross error.
 
 The cause is not known. Two candidates: (a) the batched kernels keep intermediate values in fp16, and this
 model reacts more strongly to the rounding than the stock model does; then Metal shows the same spread with
 this model. (b) A defect in the Q2_K paths of the batched kernels, or in their translation. Checks that
 decide between them: `INK_PF=40 check-tokens` and `INK_VT=8 check-verify-tokens` with this model on Apple
-Silicon, and `INK_VDBG=prefill check-verify-tokens` (layer 0 of token 0: decode against a prefill of one
-token) on any backend.
+Silicon, and a comparison of decode and verify at every layer instead of layer 0 only (`INK_VDBG` prints
+layer 0). If the difference grows evenly over the 72 layer passes, it is rounding. If it jumps at one layer,
+it is a defect or a different choice of experts at that layer. The values that `INK_VDBG=prefill` prints
+do not correspond to the layer 0 values of decode (the layer input differs), so that output cannot be
+used for the comparison as it is.
 
-Where the time goes on the T4, and where to tune: [`cuda_tuning.md`](cuda_tuning.md).
+Where the time goes on the T4 and on the RTX 5080, and where to tune: [`cuda_tuning.md`](cuda_tuning.md).
 
-Not run on a real GPU yet: `bench --fast` with the stock model, and a card that has 12 GB (the 12 GB rows
-above are the 16 GB card with `--vram 12`).
+Not run on a real GPU yet: `bench --fast` with the stock model, and a card that has 12 GB (the 12 GB
+columns above are 16 GB cards with `--vram 12`).
 
 ### Emulator, compilers and mock drivers
 

@@ -9,7 +9,8 @@ the tensor cores, 320 GB/s memory bandwidth), driver 620.73, CUDA 12.4 container
 `Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (7.74 GiB, all experts on the GPU), prompt
 `ref/long_prompt.txt` (2,394 tokens), default settings unless a row says otherwise. The stock
 `Q4_K_M` model has the same kernels with other weight formats. Its numbers on the same card are in
-"The expert pool with the stock model" below.
+"The expert pool with the stock model" below. "A current card: RTX 5080" has the same measurements on a
+card from 2025.
 
 ## How to measure
 
@@ -218,6 +219,65 @@ Places to look: which experts the pool keeps when the prefill ends (the clock po
 prefill and decode), the number of copies per fault round (the host loads a unit with two weight copies
 and two table writes, `repair` in `src/gpu/xpool.rs`), and the number of launches between a fault and
 the point where the host sees it.
+
+## A current card: RTX 5080
+
+RTX 5080 (16 GB), driver 580.105, the same container and compiler (NVRTC 12.4), 64 CPU cores. The same
+benchmark as above.
+
+| Part | T4 | RTX 5080 | Factor |
+|---|---:|---:|---:|
+| Q2_K model: prefill, exact path | 52.4 tokens/s | 221.2 tokens/s | 4.2 |
+| Q2_K model: decode, exact path | 28.0 tokens/s | 80.4 tokens/s | 2.9 |
+| Q2_K model: decode, fast mode (`bench --fast -n 128`) | 25.0 tokens/s | 68.9 tokens/s | 2.8 |
+| Stock model, default budget: prefill / decode | 40.0 / 11.6 tokens/s | 171.9 / 35.3 tokens/s | 4.3 / 3.0 |
+| Stock model, `--vram 12`: prefill / decode | 35.3 / 8.3 tokens/s | 152.2 / 23.7 tokens/s | 4.3 / 2.9 |
+| Kernel compile at the first start (Q2_K geometry) | 184 s | 154 s | |
+| Expert load rate | 1.9 to 2.7 GiB/s | 7.6 GiB/s | |
+
+The picture is the same as on the T4, with one shift.
+
+**Prefill** (Q2_K, 10.5 s in 3,838 launches): the same four kernels take 97% of the time.
+
+| Kernel | Launches | Total | Share | One launch | One launch on the T4 |
+|---|---:|---:|---:|---:|---:|
+| `k_moe_sg8` | 306 | 3.36 s | 32.1% | 11.0 ms | 50 ms |
+| `k_moe_sg4` | 370 | 3.19 s | 30.6% | 8.6 ms | 35 ms |
+| `k_gemm_sg8` | 570 | 2.91 s | 27.8% | 5.1 ms | 20 ms |
+| `k_attn_h` | 144 | 0.71 s | 6.8% | 4.9 ms | 33 ms |
+
+The expert GEMMs do 6.5 x 10^12 multiply-adds in 6.55 s: about 1 TFLOPS. Item 1 of the list (the tensor
+multiply) is the first thing to do on this card too.
+
+**Decode** (Q2_K, 14.2 ms per token in 539 launches):
+
+| Kernel | Launches per token | Share | One launch | One launch on the T4 |
+|---|---:|---:|---:|---:|
+| `k_mv` | 194 | 32.1% | 23.5 us | 70 us |
+| `k_moe_gu_q2k` | 49 | 22.8% | 66.5 us | 180 us |
+| `k_attn` | 48 | 13.1% | 38.4 us | 89 us |
+| `k_mix` | 98 | 12.3% | 17.7 us | 27 us |
+| `k_moe_down_q2k` | 49 | 9.8% | 28.6 us | 95 us |
+| `k_ctrl_apply` | 48 | 5.4% | 15.9 us | 23 us |
+| `k_attn_combine` | 48 | 3.0% | 8.7 us | 9 us |
+
+The shift: the fixed cost of a launch is the same on both cards (the smallest kernels take 8.4 to 8.7
+microseconds), while the work per launch became 2 to 3 times faster. 539 launches x 8.5 microseconds are
+4.6 ms per token: 32% of the decode time on this card, against 12% on the T4. So item 4 (fewer launches per
+token) weighs more on a current card than the T4 numbers suggest.
+
+**Fast mode** (`bench --fast -n 128`, Q2_K): 68.9 tokens/s against 80.4 tokens/s for the exact path, `E[L]=1.18`,
+52.8% of the drafted tokens accepted, 26.1 ms per verify step. As on the T4, the fast mode does not pay with
+this model.
+
+**Stock model, 82% of the experts on the GPU.** The decode part of the profile has 173,432 launches for 64
+tokens. With every expert on the GPU (the Q2_K run) it has 34,469. The difference, about 139,000 launches,
+is launches that run again after a fault; nearly all of them return at once. At the fixed cost of a launch
+that is about 1.2 s of the 2.2 s that the decode kernels take. So with the stock model on a 16 GB card, more
+than half of the decode time is the repetition of launches after faults, not the loading of experts (the
+whole benchmark loads 37.6 GiB in 4.9 s). This is the first thing to change for that case: the launches
+between a fault and the point where the host sees it (`drain` in `src/gpu/cudalike.rs` runs the log again
+from the launch that faulted).
 
 ## Other measurements
 
