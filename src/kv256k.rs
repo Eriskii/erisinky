@@ -12,9 +12,9 @@
 use crate::batch::{BatchEngine, PagedKvPool, KV_BLK, SWA_RING_BLKS};
 use crate::engine::*;
 use crate::gguf::{T_BF16, T_Q6_K};
-use crate::metal::*;
+use crate::gpu::*;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+use crate::gpu::prelude::*;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -65,70 +65,16 @@ pub fn kv_mode_name(kv_bits: u32) -> &'static str {
 }
 
 // ----------------------------------------------------------------------------- macOS physical memory footprint (OOM telemetry)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct RusageInfoV4 {
-    ri_uuid: [u8; 16],
-    ri_user_time: u64,
-    ri_system_time: u64,
-    ri_pkg_idle_wkups: u64,
-    ri_interrupt_wkups: u64,
-    ri_pageins: u64,
-    ri_wired_size: u64,
-    ri_resident_size: u64,
-    ri_phys_footprint: u64,
-    ri_proc_start_abstime: u64,
-    ri_proc_exit_abstime: u64,
-    ri_child_user_time: u64,
-    ri_child_system_time: u64,
-    ri_child_pkg_idle_wkups: u64,
-    ri_child_interrupt_wkups: u64,
-    ri_child_pageins: u64,
-    ri_child_elapsed_abstime: u64,
-    ri_diskio_bytesread: u64,
-    ri_diskio_byteswritten: u64,
-    ri_cpu_time_qos_default: u64,
-    ri_cpu_time_qos_maintenance: u64,
-    ri_cpu_time_qos_background: u64,
-    ri_cpu_time_qos_utility: u64,
-    ri_cpu_time_qos_legacy: u64,
-    ri_cpu_time_qos_user_initiated: u64,
-    ri_cpu_time_qos_user_interactive: u64,
-    ri_billed_system_time: u64,
-    ri_serviced_system_time: u64,
-    ri_logical_writes: u64,
-    ri_lifetime_max_phys_footprint: u64,
-    ri_instructions: u64,
-    ri_cycles: u64,
-    ri_billed_energy: u64,
-    ri_serviced_energy: u64,
-    ri_interval_max_phys_footprint: u64,
-    ri_runnable_time: u64,
-}
-
-extern "C" {
-    fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
-}
-
-/// Current macOS process physical memory footprint in bytes (via `proc_pid_rusage(RUSAGE_INFO_V4)`).
-pub fn proc_phys_footprint_bytes() -> u64 {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 { info.ri_phys_footprint } else { 0 }
-}
+/// Current process physical memory footprint in bytes (see `crate::sys::Rusage::phys_footprint`).
+pub fn proc_phys_footprint_bytes() -> u64 { crate::sys::rusage().phys_footprint }
 
 /// Returns `(phys_footprint, lifetime_max_phys_footprint, disk_bytes_read, disk_bytes_written)`.
 pub fn proc_rusage_summary() -> (u64, u64, u64, u64) {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 {
-        (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
-    } else {
-        (0, 0, 0, 0)
-    }
+    let r = crate::sys::rusage();
+    (r.phys_footprint, r.lifetime_max_phys_footprint, r.disk_bytes_read, r.disk_bytes_written)
 }
 
-/// Open an unlinked temporary NVMe file with `F_NOCACHE` enabled so macOS page cache can NEVER consume RAM.
+/// Open an unlinked temporary NVMe file with uncached I/O (`crate::sys::set_nocache`) so the page cache can't consume RAM.
 fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -140,9 +86,9 @@ fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
         .truncate(true)
         .open(&path)
         .map_err(|e| format!("open nocache temp file {}: {e}", path.display()))?;
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    let rc = crate::sys::set_nocache(file.as_raw_fd());
     let _ = std::fs::remove_file(&path); // immediately unlinked: guaranteed cleanup on exit/crash
-    if rc < 0 {
+    if rc.is_err() {
         return Err(format!("fcntl(F_NOCACHE) failed on {}", path.display()));
     }
     Ok(file)
@@ -164,7 +110,7 @@ impl MemGuard {
     }
     pub fn try_alloc(&mut self, gpu: &Gpu, bytes: usize, tag: &str) -> Result<Buf, String> {
         let req = bytes.max(16);
-        let max_buf = gpu.dev.maxBufferLength() as usize;
+        let max_buf = gpu.max_buffer_length() as usize;
         if req > max_buf {
             return Err(format!(
                 "buffer `{tag}` ({:.2} GiB) exceeds Metal maxBufferLength ({:.2} GiB)",

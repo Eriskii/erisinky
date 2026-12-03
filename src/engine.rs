@@ -1,8 +1,8 @@
 //! Inkling 2 Mini decode engine: weight binding, GPU memory layout and the per-token dispatch schedule.
 
 use crate::gguf::*;
-use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::*;
+use crate::gpu::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -799,7 +799,7 @@ impl Engine {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            let _ = crate::sys::set_nocache(std::os::fd::AsRawFd::as_raw_fd(&file));
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
@@ -2643,11 +2643,10 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
-                 self.gpu.dev.name(),
-                 self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
-                 self.gpu.dev.maxBufferLength() as f64 / (1u64 << 30) as f64);
+                 self.gpu.device_name(),
+                 self.gpu.recommended_max_working_set() as f64 / (1u64 << 30) as f64,
+                 self.gpu.max_buffer_length() as f64 / (1u64 << 30) as f64);
         self.ensure_batch(512);
         let b = self.ba.get();
         let h = self.act.borrow().contents().as_ptr() as *mut u16;

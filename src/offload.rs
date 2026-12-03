@@ -20,11 +20,8 @@ use crate::engine::{
     C_COMB2, C_DOWN, C_EMBED, C_GATHER, C_GU, C_KVPREP, C_LMHEAD, C_MIXA, C_MIXF, C_OMIX, C_QKV, C_ROUTER, C_TOPK,
     C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode,
-};
+use crate::gpu::{Buf, CmdBuf, Enc, Gpu, Pso};
+use crate::gpu::prelude::*;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -355,10 +352,7 @@ pub struct RamStats {
     pub offloaded_logical_mib: f64,
 }
 
-fn os_page_size() -> usize {
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if p > 0 { p as usize } else { 16384 }
-}
+fn os_page_size() -> usize { crate::sys::page_size() }
 
 /// Strictly interior page-aligned byte range `[start, end)` inside a tensor `[off, off + len)`.
 /// Never touches boundary pages that might be shared with adjacent dense weights.
@@ -397,23 +391,11 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
 /// Measure process physical footprint (`proc_pid_rusage`) AND exact mmap residency (`mincore`) split into
 /// pinned (dense + resident layers) vs offloaded expert tensors.
 pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
-    let phys_footprint_mib = unsafe {
-        let mut ri: libc::rusage_info_v4 = std::mem::zeroed();
-        let rc = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            &mut ri as *mut _ as *mut libc::rusage_info_t,
-        );
-        if rc == 0 {
-            ri.ri_phys_footprint as f64 / 1048576.0
-        } else {
-            0.0
-        }
-    };
+    let phys_footprint_mib = crate::sys::rusage().phys_footprint as f64 / 1048576.0;
 
     let page = os_page_size();
     let n_pages = eng.g.map_len / page;
-    let mut vec: Vec<libc::c_char> = vec![0; n_pages];
+    let mut vec = vec![0; n_pages]; // c_char on macOS, c_uchar on Linux
     let rc = unsafe { libc::mincore(eng.g.map as *mut c_void, n_pages * page, vec.as_mut_ptr()) };
     if rc != 0 {
         return RamStats { phys_footprint_mib, ..Default::default() };
@@ -490,15 +472,12 @@ fn path_from_fd(fd: RawFd) -> std::io::Result<PathBuf> {
 
 fn open_nocache_file(path: &Path) -> std::io::Result<File> {
     let file = File::open(path)?;
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let fd = file.as_raw_fd();
-        if libc::fcntl(fd, libc::F_NOCACHE, 1) != 0 {
-            eprintln!("[offload] warning: fcntl(F_NOCACHE, 1) failed: {}", std::io::Error::last_os_error());
-        }
-        if libc::fcntl(fd, libc::F_RDAHEAD, 0) != 0 {
-            eprintln!("[offload] warning: fcntl(F_RDAHEAD, 0) failed: {}", std::io::Error::last_os_error());
-        }
+    let fd = file.as_raw_fd();
+    if let Err(e) = crate::sys::set_nocache(fd) {
+        eprintln!("[offload] warning: disabling the page cache failed: {e}");
+    }
+    if let Err(e) = crate::sys::disable_readahead(fd) {
+        eprintln!("[offload] warning: disabling read-ahead failed: {e}");
     }
     Ok(file)
 }
@@ -2215,24 +2194,10 @@ struct MacroPackKernels {
 
 impl MacroPackKernels {
     fn compile(gpu: &Gpu) -> Self {
-        let opts = MTLCompileOptions::new();
-        opts.setMathMode(MTLMathMode::Fast);
-        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
-        let lib = gpu
-            .dev
-            .newLibraryWithSource_options_error(&NSString::from_str(MACRO_PACK_METAL_SRC), Some(&opts))
-            .unwrap_or_else(|e| panic!("MacroPack Metal compile failed:\n{}", e.localizedDescription()));
-        let make = |name: &str| {
-            let f = lib
-                .newFunctionWithName(&NSString::from_str(name))
-                .unwrap_or_else(|| panic!("kernel {name} missing"));
-            gpu.dev
-                .newComputePipelineStateWithFunction_error(&f)
-                .unwrap_or_else(|e| panic!("pso {name}: {}", e.localizedDescription()))
-        };
+        let mut k = gpu.compile_lib(MACRO_PACK_METAL_SRC, &["k_pack_f32_to_f16", "k_unpack_f16_to_f32"]);
         MacroPackKernels {
-            pack_f32_to_f16: make("k_pack_f32_to_f16"),
-            unpack_f16_to_f32: make("k_unpack_f16_to_f32"),
+            pack_f32_to_f16: k.remove("k_pack_f32_to_f16").unwrap(),
+            unpack_f16_to_f32: k.remove("k_unpack_f16_to_f32").unwrap(),
         }
     }
 

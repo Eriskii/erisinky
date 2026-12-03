@@ -1,11 +1,11 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{dspark, kv256k, kv_probe, kv_share, loopcd, mechinterp, metal, models, offload, persona, spec, webui, ws_calib, ws_edit};
+use inkling::{dspark, gpu, kv256k, kv_probe, kv_share, loopcd, mechinterp, models, offload, persona, spec, webui, ws_calib, ws_edit};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::gpu::prelude::*;
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
@@ -998,7 +998,7 @@ fn vcost(o: &Opts) {
     eng.reset();
     eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     let pos = 300usize;
-    let time = |f: &dyn Fn(&metal::CmdBuf)| -> f64 {
+    let time = |f: &dyn Fn(&gpu::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
         for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3
@@ -1098,15 +1098,16 @@ fn main() {
             // dev: does a no-copy Metal buffer over anonymous memory commit pages only when they are touched, and what does
             // the GPU's first touch of a page cost?
             let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_w(device uint * B [[buffer(0)]], constant uint2 & a [[buffer(1)]], uint gid [[thread_position_in_grid]]) { B[a.x + gid * a.y] += gid + 1; }\n";
-            let gpu = metal::Gpu::new(src, &["k_w"]);
-            let foot = || unsafe { let mut ri: libc::rusage_info_v4 = std::mem::zeroed(); libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t); ri.ri_phys_footprint as f64 / 1048576.0 };
+            let gpu = gpu::Gpu::new(src, &["k_w"]);
+            let foot = || inkling::sys::rusage().phys_footprint as f64 / 1048576.0;
+            let pg = inkling::sys::page_size();
             let len = 1usize << 30;
             let f0 = foot();
             let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) } as *mut u8;
             let buf = gpu.buffer_nocopy(ptr, len);
             println!("footprint: start {f0:.1} MiB, after wrapping 1 GiB of untouched memory {:.1} MiB", foot());
             let run = |first: u32, stride: u32, n: usize| {
-                let cb = gpu.cmd(); let e = metal::Enc::new(&cb);
+                let cb = gpu.cmd(); let e = gpu::Enc::new(&cb);
                 e.pso(&gpu.pso("k_w")); e.buf(&buf, 0, 0); e.bytes(&[first, stride], 1);
                 e.dispatch((n.div_ceil(64), 1, 1), 64); e.end();
                 let t = std::time::Instant::now(); cb.commit(); cb.waitUntilCompleted(); t.elapsed().as_secs_f64() * 1e3
@@ -1115,7 +1116,7 @@ fn main() {
             let rd = |m: usize| unsafe { *(ptr.add(m << 20) as *const u32) };
             let mut last = foot();
             // pages of the mapping that physically exist (the footprint ledger does not see pages only the GPU has touched)
-            let resident = || { let mut v = vec![0i8; len / 16384]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr()); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * 16384.0 / 1048576.0 };
+            let resident = || { let mut v = vec![0 as libc::c_char; len / pg]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr() as *mut _); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * pg as f64 / 1048576.0 };
             let mut lastr = resident();
             let mut step = |what: &str, ms: f64| { let (f, r) = (foot(), resident()); println!("{what}: {ms:.2} ms, footprint {:+.2} MiB (now {f:.1}), resident in the mapping {:+.2} MiB (now {r:.1})", f - last, r - lastr); last = f; lastr = r; };
             step("GPU writes one word at 0", run(0, 1, 1));
@@ -1129,7 +1130,7 @@ fn main() {
             step("GPU writes 4 MiB dense at 200 MiB again", run(mib(200), 1, 1 << 20));
             step("GPU writes 32 MiB dense at 300 MiB", run(mib(300), 1, 8 << 20));
             step("GPU writes 32 MiB dense at 300 MiB again", run(mib(300), 1, 8 << 20));
-            for i in 0..2048usize { unsafe { *ptr.add((400 << 20) + i * 16384) = 1; } }
+            for i in 0..(32usize << 20) / pg { unsafe { *ptr.add((400 << 20) + i * pg) = 1; } }
             step("CPU touches 32 MiB at 400 MiB", 0.0);
             step("GPU writes 32 MiB dense at 400 MiB (CPU-touched)", run(mib(400), 1, 8 << 20));
             step("GPU writes 32 MiB dense at 400 MiB again", run(mib(400), 1, 8 << 20));

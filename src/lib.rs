@@ -1,12 +1,13 @@
 pub mod batch;
 pub mod engine;
 pub mod gguf;
+pub mod sys;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
 pub mod loopcd;
 pub mod mechinterp;
-pub mod metal;
+pub mod gpu;
 pub mod models;
 pub mod multistream;
 pub mod offload;

@@ -7,8 +7,8 @@ use crate::engine::{
     ToHalfArgs, TopkBArgs, VecAlloc, BLOCK, B_NVEC, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH,
     NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
-use crate::metal::{Buf, Enc};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::{Buf, Enc};
+use crate::gpu::prelude::*;
 use std::collections::HashMap;
 use std::time::Instant;
 

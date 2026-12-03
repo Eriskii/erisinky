@@ -12,7 +12,7 @@
 //! Default behavior (no `.ipatch` loaded): **0 bytes allocated, 0 extra dispatches, `0.000000` invariance**.
 
 use crate::engine::{E, FF, N_PHYS};
-use crate::metal::Buf;
+use crate::gpu::Buf;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;

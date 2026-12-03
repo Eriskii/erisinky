@@ -1,10 +1,10 @@
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::Engine;
-use crate::metal::CmdBuf;
+use crate::gpu::CmdBuf;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::MTLCommandBuffer;
+use crate::gpu::prelude::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

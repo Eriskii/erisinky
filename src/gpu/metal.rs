@@ -1,4 +1,4 @@
-//! Thin, zero-overhead-ish wrapper around objc2-metal for compute work.
+//! Thin, zero-overhead-ish wrapper around objc2-metal for compute work (the macOS backend of `crate::gpu`).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -7,6 +7,12 @@ use objc2_metal::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+
+/// Traits that give `Buf` (`contents`, `length`) and `CmdBuf` (`commit`, `waitUntilCompleted`, `GPUStartTime`, ...)
+/// their methods; every backend exports a prelude with the same method surface.
+pub mod prelude {
+    pub use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+}
 
 pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -81,6 +87,13 @@ impl Gpu {
     }
 
     pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
+
+    /// Bytes the GPU can use before performance suffers (Metal's `recommendedMaxWorkingSetSize`).
+    pub fn recommended_max_working_set(&self) -> u64 { self.dev.recommendedMaxWorkingSetSize() }
+
+    pub fn max_buffer_length(&self) -> u64 { self.dev.maxBufferLength() as u64 }
+
+    pub fn device_name(&self) -> String { self.dev.name().to_string() }
 }
 
 pub struct Enc {
