@@ -2,15 +2,22 @@
 name = "inkling"
 version = "0.2.1"
 edition = "2021"
-description = "Hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
+description = "Hand-fused Metal/Vulkan inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+libc = "0.2"
+
+# GPU backend: Metal on macOS (src/gpu/metal.rs) ...
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 block2 = "0.6"
-libc = "0.2"
+
+# ... Vulkan everywhere else (src/gpu/vulkan.rs; shaders in shaders/*.slang, compiled by build.rs)
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["linked", "debug", "std"] }
 
 [profile.release]
 opt-level = 3

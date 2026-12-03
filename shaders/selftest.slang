@@ -1,0 +1,85 @@
+// Backend self-test kernels (tests/vk_backend.rs): binding ABI, spec-constant threadgroup size, subgroup sizes,
+// threadgroup reductions, atomics, indirect dispatch, >4 GiB addressing, cooperative matrices, read bandwidth.
+#include "_common.slang"
+
+struct FillArgs { uint base; uint stride; };
+
+// y[gid] = base + gid * stride  (bytes ABI, TG spec constant, thread_position_in_grid)
+struct PCFill { uint* y; FillArgs* a; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_st_fill(uniform PCFill pc, uint3 gid : SV_DispatchThreadID) {
+    pc.y[gid.x] = pc.a->base + gid.x * pc.a->stride;
+}
+
+// out[tg] = sum of the threadgroup's x; counter += 1 per thread; info = {subgroup size, TG, #subgroups}
+struct PCReduce { float* x; float* out; uint* counter; uint* info; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_st_reduce(uniform PCReduce pc, uint3 tgid : SV_GroupID, uint tid : SV_GroupIndex, uint3 gid : SV_DispatchThreadID) {
+    uint lane = WaveGetLaneIndex(), sg = tid / WaveGetLaneCount(), nsg = TG / WaveGetLaneCount();
+    float s = tg_sum(pc.x[gid.x], sg, lane, nsg);
+    if (tid == 0) pc.out[tgid.x] = s;
+    InterlockedAdd(*pc.counter, 1u);
+    if (gid.x == 0) { pc.info[0] = WaveGetLaneCount(); pc.info[1] = TG; pc.info[2] = nsg; }
+}
+
+// info[tid] = subgroup size, with [WaveSize(16)]
+struct PCWave { uint* info; };
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_st_wave16(uniform PCWave pc, uint tid : SV_GroupIndex) {
+    pc.info[tid] = WaveGetLaneCount();
+}
+
+// write an indirect dispatch's threadgroup counts
+struct PCIndirect { uint* args; uint* n; };
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void k_st_indirect_args(uniform PCIndirect pc) {
+    pc.args[0] = *pc.n; pc.args[1] = 1; pc.args[2] = 1;
+}
+
+// out[i] = the uint at byte offset offs[i] of base (offsets beyond 4 GiB exercise the window/address scheme)
+struct PCFar { uint8_t* base; uint64_t* offs; uint* out; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_st_far(uniform PCFar pc, uint3 gid : SV_DispatchThreadID) {
+    pc.out[gid.x] = *(uint*)(pc.base + pc.offs[gid.x]);
+}
+
+// C (8x16, f32) = A (8x16, f16, row-major) * B (16x16, f16, row-major) through cooperative matrices
+typealias StMA = linalg.CoopMat<half, MemoryScope.Subgroup, 8, 16, linalg.CoopMatMatrixUse.MatrixA>;
+typealias StMB = linalg.CoopMat<half, MemoryScope.Subgroup, 16, 16, linalg.CoopMatMatrixUse.MatrixB>;
+typealias StMC = linalg.CoopMat<float, MemoryScope.Subgroup, 8, 16, linalg.CoopMatMatrixUse.MatrixAccumulator>;
+groupshared half st_a[8 * 16];
+groupshared half st_b[16 * 16];
+groupshared float st_c[8 * 16];
+struct PCCoop { half* a; half* b; float* c; };
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(16, 1, 1)]
+void k_st_coop(uniform PCCoop pc, uint tid : SV_GroupIndex) {
+    for (uint i = tid; i < 8 * 16; i += 16) st_a[i] = pc.a[i];
+    for (uint i = tid; i < 16 * 16; i += 16) st_b[i] = pc.b[i];
+    GroupMemoryBarrierWithGroupSync();
+    let a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_a[0]), 16u);
+    let b = StMB.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_b[0]), 16u);
+    var c = StMC(0.0);
+    c = linalg.coopMatMulAdd<float, false>(a, b, c);
+    c.Store<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_c[0]), 16u);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = tid; i < 8 * 16; i += 16) pc.c[i] = st_c[i];
+}
+
+// streaming read: xor of a[0] uint4s, grid-stride over a[1] threads (bandwidth probe)
+struct PCRead { uint4* p; uint64_t* a; uint* out; };
+[shader("compute")]
+[numthreads(TG, 1, 1)]
+void k_st_read(uniform PCRead pc, uint3 gid : SV_DispatchThreadID) {
+    uint64_t n = pc.a[0], total = pc.a[1];
+    uint4 acc = uint4(0);
+    for (uint64_t i = gid.x; i < n; i += total) acc ^= pc.p[i];
+    pc.out[gid.x] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+}

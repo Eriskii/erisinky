@@ -21,9 +21,12 @@ pub const IPATCH_MAGIC: &[u8; 8] = b"INKWS001";
 
 // =============================================================================
 // 1. Apple Accelerate (AMX Hardware BLAS / LAPACK) — Zero External Dependencies
+//    (elsewhere: any LP64 CBLAS + LAPACK with the same symbols, e.g. OpenBLAS via nixpkgs `blas`/`lapack`)
 // =============================================================================
 
-#[link(name = "Accelerate", kind = "framework")]
+#[cfg_attr(target_os = "macos", link(name = "Accelerate", kind = "framework"))]
+#[cfg_attr(not(target_os = "macos"), link(name = "cblas"))]
+#[cfg_attr(not(target_os = "macos"), link(name = "lapack"))]
 extern "C" {
     fn cblas_sgemm(
         order: i32,
