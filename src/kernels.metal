@@ -70,6 +70,20 @@ struct block_q8_0 { half d; char qs[32]; };
 struct block_q5_0 { half d; uchar qh[4]; uchar qs[16]; };
 struct block_q4_0 { half d; uchar qs[16]; };
 
+// ---- expert weights of the MoE layers.
+// Apple Silicon: the whole GGUF file is one buffer, expert e of a tensor is at tensor base + e * expert_bytes.
+// The CUDA / ROCm backend keeps the experts in a pool with a memory budget and defines these macros itself
+// (src/gpu/rt/ink_rt.h, src/gpu/xpool.rs):
+//   INK_XW(W, tbase, e, ebytes)       offset of expert e from W. Use it for every expert address.
+//   INK_XGUARD(W, tbase, sel, n)      first statement of a kernel (or of the function that is its whole body) that has
+//                                     side effects (an in-place state update)
+//                                     and reads the n experts whose ids are the floats at sel: the kernel returns
+//                                     before it changes anything when one of them is not in the pool.
+#ifndef INK_XW
+#define INK_XW(W, tbase, e, ebytes) ((tbase) + (ulong) (e) * (ebytes))
+#define INK_XGUARD(W, tbase, sel, n)
+#endif
+
 inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 
@@ -856,10 +870,12 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
 // Specialized MoE gate_up kernels (avoids cross-dtype register bloat on Q4_K).
 template <int WTYPE>
 inline void moe_gu_impl(device const uchar * W, device float * A, constant MoeArgs & a, uint2 tgp, ushort sg, ushort lane) {
+    INK_XGUARD(W, (ulong(a.gu_hi) << 32 | a.gu_lo), A + a.sel_off, TOPK);
+    INK_XGUARD(W, (ulong(a.dn_hi) << 32 | a.dn_lo), A + a.sel_off, TOPK);
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
     const uint i = tgp.x * GU_NSG + sg;
-    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
+    const ulong base = INK_XW(W, (ulong(a.gu_hi) << 32 | a.gu_lo), e, a.gu_expert_bytes);
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
     if (WTYPE == 10)      dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
@@ -925,11 +941,12 @@ inline void moe_down_kquant(device const uchar * W, device const uchar * PB, dev
                             constant MoeArgs & a, uint tg, ushort sg, ushort lane) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    INK_XGUARD(W, base, A + a.sel_off, TOPK);        // this kernel shifts the conv state: all or nothing
     float acc[DN_NR] = {0, 0};
     for (int k = 0; k < TOPK; k++) {
         const int e = (int) A[a.sel_off + k];
         const float wk = A[a.sel_off + TOPK + k];
-        device const uchar * eb = W + base + (ulong) e * a.dn_expert_bytes;
+        device const uchar * eb = W + INK_XW(W, base, e, a.dn_expert_bytes);
         device const uchar * wp[DN_NR];
         for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
         float sf[DN_NR] = {0, 0};
@@ -969,6 +986,7 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
     if (a.dn_type == 12) { moe_down_kquant<12>(W, PB, A, CS, a, tg, sg, lane); return; }
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    INK_XGUARD(W, base, A + a.sel_off, TOPK);        // this kernel shifts the conv state: all or nothing
     float acc[DN_NR] = {0, 0};
     const int nb = FF / 32;
     const int total = TOPK * nb;
@@ -978,7 +996,7 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_rows<DN_NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);

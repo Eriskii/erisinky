@@ -2465,7 +2465,7 @@ kernel void k_moe_tc16_bk64_t(device const uchar * W [[buffer(0)]], device float
 
     const uint rr = lane >> 1, hp = lane & 1u;
     const uint wrow = a.situ ? ((rr < 8u) ? cb * 8u + rr : FF + cb * 8u + (rr - 8u)) : (cb * 16u + rr);
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) wrow * a.row_bytes;
     threadgroup half4 * my_row = sa4[sg] + rr * 16u;
     if (a.wtype == 12u && (K & 255u) == 0u) {
         device const block_q4_K * b = (device const block_q4_K *) wr;
@@ -2568,7 +2568,7 @@ kernel void k_moe_tc8_bk64_4(device const uchar * W [[buffer(0)]], device float 
 
     const uint rr = lane >> 2, q4 = lane & 3u;
     const uint wrow = a.situ ? ((rr < 4u) ? cb * 4u + rr : FF + cb * 4u + (rr - 4u)) : (cb * 8u + rr);
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) wrow * a.row_bytes;
     threadgroup half4 * my_row = sa4[sg] + rr * 16u;
     WHead wh;
     for (uint k0 = 0u; k0 < K; k0 += BK) {
@@ -2814,7 +2814,7 @@ kernel void k_moe_tc16_c128_t(device const uchar * W [[buffer(0)]], device float
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA), float>();
     for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
-    device const uchar * base0 = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    device const uchar * base0 = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     const uint situ_ff = a.situ ? (uint) FF : 0u;
     const uint r0 = cb * 16u, cb8 = cb * 8u;
     WHead wh[4];
@@ -2941,7 +2941,7 @@ kernel void k_moe_tc16_bk64_db(device const uchar * W [[buffer(0)]], device floa
 
     const uint rr = lane >> 1, hp = lane & 1u;
     const uint wrow = a.situ ? ((rr < 8u) ? cb * 8u + rr : FF + cb * 8u + (rr - 8u)) : (cb * 16u + rr);
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) wrow * a.row_bytes;
     WHead wh;
     wstage64(wr, a.wtype, 0u, hp, true, wh, sa4[0] + rr * 16u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -3042,7 +3042,7 @@ kernel void k_moe_dir_gu_v3(device const uchar * W [[buffer(0)]], device float *
     const uint row = tgq.y * 4u + sg;
     if (row >= FF || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * wg = W + ebase + (ulong) row * a.row_bytes;
     device const uchar * wu = W + ebase + (ulong) (FF + row) * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
@@ -3141,7 +3141,7 @@ kernel void k_moe_dir_dn_v3(device const uchar * W [[buffer(0)]], device float *
     const uint row = tgq.y * 4u + sg;
     if (row >= a.nrows || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);
@@ -3825,7 +3825,7 @@ kernel void k_moe_tc16_bk64_4l(device const uchar * W [[buffer(0)]], device floa
     for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
     const uint r_sub = lane >> 2, q4 = lane & 3u;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     const uint wrow0 = a.situ ? (cb * 8u + r_sub) : (cb * 16u + r_sub);
     const uint wrow1 = a.situ ? (FF + cb * 8u + r_sub) : (cb * 16u + 8u + r_sub);
     device const block_q4_K * b0 = (device const block_q4_K *) (W + ebase + (ulong) wrow0 * a.row_bytes);
@@ -4048,7 +4048,7 @@ kernel void k_moe_u_gu(device const uchar * W [[buffer(0)]], device float * A [[
 
     const uint rr = lane >> 2, sub = lane & 3u;
     const uint wrow = (rr < 4u) ? (row0 + rr) : (FF + row0 + (rr - 4u));
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const block_q4_K * b = (device const block_q4_K *) (W + ebase + (ulong) wrow * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
     device const uint * perm = (device const uint *) (A + a.ldo); // a.ldo carries perm_off!
@@ -4183,7 +4183,7 @@ kernel void k_moe_u_dn(device const uchar * W [[buffer(0)]], device float * A [[
     const uint row = (tgq.y * 4u + sg) * 8u + rr;
     if (row >= a.nrows || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);
@@ -4808,7 +4808,7 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
 
     const uint rr = lane >> 2, sub = lane & 3u;
     const uint wrow = (rr < 4u) ? (row0 + rr) : (FF + row0 + (rr - 4u));
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const block_q4_K * b = (device const block_q4_K *) (W + ebase + (ulong) wrow * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
     device const uint * perm = (device const uint *) (A + a.ldo);
@@ -4904,7 +4904,7 @@ kernel void k_moe_u_gu_p_kquant(device const uchar * W [[buffer(0)]], device flo
 
     const uint rr = lane >> 2, sub = lane & 3u;
     const uint wrow = (rr < 4u) ? (row0 + rr) : (FF + row0 + (rr - 4u));
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) wrow * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device const uint * perm = (device const uint *) (A + a.ldo);
@@ -5231,7 +5231,7 @@ kernel void k_moe_u_dn_p(device const uchar * W [[buffer(0)]], device float * A 
     const uint row = (tgq.y * 2u + sg) * 8u + rr;
     if (row >= a.nrows || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);
@@ -5444,7 +5444,7 @@ kernel void k_moe_u_dn_p_kquant(device const uchar * W [[buffer(0)]], device flo
     const uint row = (tgq.y * 2u + sg) * 8u + rr;
     if (row >= a.nrows || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);

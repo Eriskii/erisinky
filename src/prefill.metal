@@ -282,7 +282,7 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
     uint row;
     if (a.situ) row = (wr < 32) ? tgp.x * 32 + wr : FF + tgp.x * 32 + (wr - 32);
     else row = tgp.x * GM_BM + wr;
-    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    device const uchar * wrow = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) row * a.row_bytes;
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool xvalid = xt < cnt;
     const uint arow = as0 + min(xt, cnt - 1);
@@ -797,7 +797,7 @@ kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A 
     uint row;
     if (a.situ) row = (wr < 32) ? tgp.x * 32 + wr : FF + tgp.x * 32 + (wr - 32);
     else row = tgp.x * GM_BM + wr;
-    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    device const uchar * wrow = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) row * a.row_bytes;
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool xvalid = xt < cnt;
     const uint arow = as0 + min(xt, cnt - 1);
@@ -1354,7 +1354,7 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
     const uint wrow = a.situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) wrow * a.row_bytes;
     WHead wh; half4 wv[4];
     if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);

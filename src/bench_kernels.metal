@@ -140,7 +140,7 @@ kernel void kd_dev(device const uchar * W [[buffer(0)]], device float * A [[buff
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_item_b<NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_item_b<NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
 }
@@ -167,7 +167,7 @@ kernel void kd_tg(device const uchar * W [[buffer(0)]], device float * A [[buffe
             float4 xv[8];
             for (int i = 0; i < 8; i++) xv[i] = xs[(kl * FF + b * 32) / 4 + i];
             const int e = (int) A[a.sel_off + k];
-            down_item_b<NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+            down_item_b<NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
         }
     }
     for (int r = 0; r < NR; r++) { const float y = simd_sum(acc[r]); if (lane == 0) A[a.out_off + row0 + r] = y; }
@@ -665,7 +665,7 @@ kernel void kb_moe_tc(device const uchar * W [[buffer(0)]], device float * A [[b
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     constexpr int NCHUNKS = (BM * BK) / (NT * 16);
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * wr[NCHUNKS > 0 ? NCHUNKS : 1];
     uint hp[NCHUNKS > 0 ? NCHUNKS : 1];
     uint widx[NCHUNKS > 0 ? NCHUNKS : 1];
@@ -723,7 +723,7 @@ template <int NT, int NSG>
 kernel void kb_dir_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BatchProbeArgs & a [[buffer(5)]],
                        uint2 tgq [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * w0 = W + ebase + (ulong) row0 * a.row_bytes;
     device const uchar * w1 = W + ebase + (ulong) (row0 + 1) * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
@@ -795,7 +795,7 @@ template <int NT, int NSG>
 kernel void kb_dir_dn(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BatchProbeArgs & a [[buffer(5)]],
                       uint2 tgq [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint e = tgq.x, row0 = (tgq.y * NSG + sg) * 2, K = a.K;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
     const int nb = K / 32; // 36 blocks for K=1152
     float sumf[2][NT];
@@ -868,7 +868,7 @@ template <int NSG>
 kernel void kb_dir2_q4k(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BatchProbeArgs & a [[buffer(5)]],
                         uint2 tgq [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint e = tgq.x, row = tgq.y * NSG + sg, K = a.K, cnt = a.cnt;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const block_q4_K * wb = (device const block_q4_K *) (W + ebase + (ulong) row * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
     const int j = lane / 8, l0 = 4 * (lane % 8), nb = K / 256;
@@ -904,7 +904,7 @@ template <int NSG>
 kernel void kb_dir2_dn(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BatchProbeArgs & a [[buffer(5)]],
                        uint2 tgq [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint e = tgq.x, row = tgq.y * NSG + sg, K = a.K, cnt = a.cnt;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     const int nb = K / 32; // 36 blocks
