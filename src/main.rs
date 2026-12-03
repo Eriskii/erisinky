@@ -11,7 +11,7 @@ use std::io::{BufRead, Write};
 
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "inkling - a hand-fused Metal / CUDA / ROCm inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 
@@ -35,6 +35,9 @@ commands:
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
+  check-verify-tokens  the speculative verify path against single-token decode on a token file (-n N; INK_VT=1..8 batch)
+  gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -100,6 +103,8 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --vram GB         CUDA / ROCm: GPU memory the engine may use (default: what the device has free). The dense weights
+                    stay on the GPU; the MoE experts that do not fit are loaded on demand (12 GB and 16 GB cards)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -210,6 +215,7 @@ fn parse() -> (String, Opts) {
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--vram" => { let gb: f64 = v().parse().expect("--vram GB"); engine::VRAM_MIB.store((gb * 1024.0) as u64, std::sync::atomic::Ordering::Relaxed); }
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
@@ -443,7 +449,8 @@ fn apply_turbo_opts(
     if !o.turbo.is_empty() && o.turbo != "off" && o.turbo != "lossless" {
         parts.push(format!("turbo={}", o.turbo));
     }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if moe.budget > 0 { parts.push(format!("b{}(p{})", moe.budget, moe.pin_k)); }
     else if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
     if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
@@ -740,9 +747,11 @@ fn bench(o: &Opts) {
                 let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
                 // timed pass
                 if use_dn_q4 { eng.set_moe_down_q4(false); }
+                eng.gpu.prof_mark("");
                 let t_pf = std::time::Instant::now();
                 let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
                 let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+                eng.gpu.prof_mark("prefill with the drafter");
                 if use_dn_q4 { eng.set_moe_down_q4(true); }
                 let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
                 let mut sam = spec::DualSamDrafter::new(6, sam_k);
@@ -753,6 +762,7 @@ fn bench(o: &Opts) {
                     toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
                     |t| t != tk.eos,
                 );
+                eng.gpu.prof_mark("speculative decode");
                 let ns = st.steps.max(1) as f64;
                 println!(
                     "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
@@ -774,8 +784,11 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    eng.gpu.prof_mark("");
     let first = sess.prefill(&toks);
+    eng.gpu.prof_mark("prefill");
     sess.generate(first, n, &mut sampler, |_| true);
+    eng.gpu.prof_mark("decode");
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
@@ -794,7 +807,169 @@ fn bench(o: &Opts) {
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
     if eng.tier_on() { format!("K/V cache {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB)", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n))) }
-    else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
+    else { format!("K/V cache {:.0} MiB{}", mib(eng.mem().0), eng.xpool_report()) }
+}
+
+/// Parity check that needs only a `.tokens` file (the repository ships `ref/haiku.tokens` and `ref/long.tokens`):
+/// the file holds a prompt followed by the tokens llama.cpp generated greedily. Feed the tokens and compare this
+/// engine's argmax at every generated position with llama.cpp's choice. `INK_PF=N` prefills the first N tokens as
+/// batches (tests the prefill kernels), the rest goes through single-token decode.
+/// Prints a hash over the bits of every logit: the same build must print the same hash on every run.
+/// `INK_REF_WRITE=path` makes a reference for another model (e.g. a compressed one): generate greedily after the
+/// prompt of the `.tokens` file instead of following it, and write prompt + generated tokens to `path`.
+fn check_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let ref_write = std::env::var("INK_REF_WRITE").ok();
+    let mut toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let tk = Tokenizer::load(&eng.g);
+    let n = toks.len().min(if o.n_set { o.n } else { usize::MAX });
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    // generation starts at the last "model" message marker of the prompt
+    let msg_model = tk.encode("<|message_model|>", true);
+    let start = toks.iter().rposition(|&t| msg_model.len() == 1 && t == msg_model[0]).unwrap_or(0);
+    let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(n);
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let t0 = std::time::Instant::now();
+    let (mut agree, mut total) = (0usize, 0usize);
+    let mut bits_hash = 0xcbf29ce484222325u64;
+    let mut out = Vec::new();
+    for pos in 0..n {
+        if pf > 0 && pos + 1 < pf { continue; }
+        if pf > 0 && pos + 1 == pf {
+            let mut p0 = 0;
+            while p0 < pf {
+                let t = (pf - p0).min(eng.chunk);
+                eng.prepare(pf, t);
+                let cbp = eng.gpu.cmd();
+                eng.encode_prefill(&cbp, p0, t, p0 + t == pf, false);
+                cbp.commit();
+                cbp.waitUntilCompleted();
+                p0 += t;
+            }
+        } else {
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let lg = eng.logits();
+        for x in lg { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        if pos < start || pos + 1 >= n { continue; }
+        let am = lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+        total += 1;
+        if ref_write.is_some() {
+            toks[pos + 1] = am;
+            eng.set_tokens(pos + 1, &toks[pos + 1..pos + 2]);
+        }
+        let ok = am == toks[pos + 1];
+        if ok { agree += 1; }
+        out.extend_from_slice(&tk.decode_bytes(am));
+        if !ok || !o.quiet {
+            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {}", toks[pos + 1], if ok { "OK" } else { "XX" });
+        }
+    }
+    println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
+    if let Some(p) = &ref_write {
+        let text: String = toks[..n].iter().map(|t| format!("{t}\n")).collect();
+        std::fs::write(p, text).unwrap_or_else(|e| panic!("{p}: {e}"));
+        println!("wrote {n} tokens to {p} ({total} generated)");
+    }
+    println!("argmax agreement with the reference {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
+    println!("logit bits hash {bits_hash:016x}");
+    let xr = eng.xpool_report();
+    if !xr.is_empty() { println!("{}", xr.trim_start_matches(" | ")); }
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        // emulator: shuffles where some lanes of the simdgroup did not take part are undefined on a real GPU
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != total { std::process::exit(1); }
+}
+
+/// Parity of the speculative verify path with single-token decode, from a `.tokens` file alone: decode the first
+/// `-n` tokens step by step, then run the same tokens through `verify_tokens_dense` in batches of `INK_VT` (1..8,
+/// default 1) with a commit after each batch, and compare the argmax of every position.
+fn check_verify_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let n = toks.len().min(if o.n_set { o.n } else { 16 });
+    let vt: usize = std::env::var("INK_VT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    let top1 = |lg: &[f32]| lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+    if let Ok(v) = std::env::var("INK_VDBG") {
+        // dev: layer 0 of token 0 only, decode vs verify (INK_VDBG=verify) or vs a 1-token prefill (INK_VDBG=prefill)
+        let st = |name: &str, x: &[f32]| {
+            let ma = x.iter().map(|v| v.abs() as f64).sum::<f64>() / x.len() as f64;
+            println!("  {name:10} n={:5} mean|x|={ma:10.5} first {:?}", x.len(), &x[..x.len().min(5)]);
+        };
+        eng.reset();
+        eng.set_tokens(0, &toks[..1]);
+        eng.stop.set(1);
+        let cb = eng.gpu.cmd(); eng.encode_step(&cb, 0, false, false); cb.commit(); cb.waitUntilCompleted();
+        eng.stop.set(usize::MAX);
+        let ar = eng.ar;
+        println!("decode, layer 0:");
+        for (nm, off, cnt) in [("x0", 0u32, engine::E), ("inp0", ar.inp[0], engine::E), ("q", ar.q, 3072), ("k", ar.k, 1024), ("v", ar.v, 1024), ("rel", ar.rel, 384),
+                               ("sink", ar.sink, 24), ("attn_g", ar.attn_g, 3072), ("fin", ar.fin, engine::E), ("rlog", ar.rlog, 128), ("sel", ar.sel, 16), ("act", ar.act, 8 * 1152)] {
+            st(nm, &eng.arena(off, cnt));
+        }
+        st("ffn_inp", &eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E));
+        st("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
+        eng.reset();
+        if v == "prefill" {
+            eng.prepare(1, 64);
+            eng.set_tokens(0, &toks[..1]);
+            eng.stop.set(1);
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, 1, false, false); cb.commit(); cb.waitUntilCompleted();
+            eng.stop.set(usize::MAX);
+        } else {
+            eng.skip_visit_mask.set(!1u64);
+            let _ = eng.verify_tokens_dense(0, &toks[..1], false);
+            eng.skip_visit_mask.set(0);
+        }
+        println!("{v}, layer 0:");
+        for (nm, x) in eng.dbg_batch() { st(nm, &x); }
+        return;
+    }
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let mut want = Vec::new();
+    for pos in 0..n {
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        want.push(top1(eng.logits()));
+    }
+    eng.reset();
+    let (mut agree, mut worst) = (0usize, 0f32);
+    let mut pos = 0;
+    while pos < n {
+        let t = vt.min(n - pos);
+        let (tk, _) = eng.verify_tokens_dense(pos, &toks[pos..pos + t], false);
+        eng.commit_verify_dense(pos, t);
+        for i in 0..t {
+            let (id, v) = (tk[i].ids[0] as usize, tk[i].vals[0]);
+            let ok = id == want[pos + i].0;
+            if ok { agree += 1; }
+            worst = worst.max((v - want[pos + i].1).abs());
+            if !ok || !o.quiet { println!("pos {:4} decode argmax {:6} ({:.4}) verify argmax {id:6} ({v:.4}) {}", pos + i, want[pos + i].0, want[pos + i].1, if ok { "OK" } else { "XX" }); }
+        }
+        pos += t;
+    }
+    println!("verify (batches of {vt}) vs decode: argmax agreement {agree}/{n}, largest top-1 logit difference {worst:.5}");
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != n { std::process::exit(1); }
 }
 
 fn check(o: &Opts) {
@@ -1041,12 +1216,30 @@ fn main() {
         println!("l17 vector: built-in (override in {}/think_effort_l17.f32)", models::canonical_models_dir().display());
         return;
     }
-    if cmd != "lazytest" {
+    // (commands that need no model file must not start the 16 GiB download)
+    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "dump-kernels") {
         o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
     }
     match cmd.as_str() {
         "check" => check(&o),
+        "check-tokens" => check_tokens(&o),
+        "check-verify-tokens" => check_verify_tokens(&o),
+        "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
+        #[cfg(not(target_os = "macos"))]
+        "dump-kernels" => {
+            // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR
+            let dir = if o.prompt.is_empty() { "kernels-out".to_string() } else { o.prompt.clone() };
+            std::fs::create_dir_all(&dir).expect("create the output directory");
+            for (name, msl) in inkling::klibs::emu_libs() {
+                for (v, ext) in [(metal::cudalike::Vendor::Cuda, "cuda.cu"), (metal::cudalike::Vendor::Hip, "hip.cpp")] {
+                    let src = metal::cudalike::CudaDrv::full_source(v, &msl).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let path = format!("{dir}/{name}.{ext}");
+                    std::fs::write(&path, &src).expect("write");
+                    println!("{path}: {} KiB, options {:?}", src.len() >> 10, metal::cudalike::CudaDrv::compile_options(v));
+                }
+            }
+        }
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
@@ -1516,7 +1709,8 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     }
     if eng.skip_pass0.get() { parts.push("2P-P0Bridge".into()); }
     else if eng.n_pass_override.get() != eng.geom.n_pass { parts.push(format!("{}P", eng.n_pass_override.get())); }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if eng.per_stage_moe.get().is_some() { parts.push("stage-mass".into()); }
     else {
         if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }

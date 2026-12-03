@@ -116,6 +116,8 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 
 /// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--vram GB`: GPU memory the engine may use, in MiB (0: what the device has free). CUDA / ROCm only.
+pub static VRAM_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
@@ -467,12 +469,14 @@ pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u3
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
-pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64 }
+/// A quantized weight matrix. `off`: where the kernels find it in the buffer bound as W (the file offset on Apple
+/// Silicon; an image offset or an expert-pool row on CUDA / ROCm). `foff`: where it is in the GGUF file.
+pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64, pub foff: u64 }
 
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
     let rb = t.row_bytes();
-    QW { off: t.file_off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+    QW { off: g.dev_off(t.file_off), row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1], foff: t.file_off }
 }
 
 pub struct Layer {
@@ -654,6 +658,9 @@ pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// CUDA / ROCm: the weight image with the expert pool (`None`: the file is one buffer)
+    #[cfg(not(target_os = "macos"))]
+    pub xpool: Option<crate::metal::xpool::XPool>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -746,7 +753,18 @@ impl Engine {
     /// Load with an optional explicit `--loops N` override (validated against `loop.varying` unless `INK_ALLOW_NON_VARLOOP=1`).
     pub fn load_with_loops(path: &str, max_ctx: usize, kv8: bool, loops_override: Option<usize>) -> Engine {
         let t0 = std::time::Instant::now();
-        let g = Gguf::open(path).expect("open gguf");
+        #[allow(unused_mut)]
+        let mut g = Gguf::open(path).expect("open gguf");
+        // A GPU with its own memory cannot map the file: plan the weight image before the tensors are bound
+        #[cfg(not(target_os = "macos"))]
+        let xplan = if !Gpu::device_unified() || std::env::var("INK_WIMAGE").is_ok() {
+            let n_layers = g.u("inkling2_loop.block_count") as usize;
+            let names: Vec<(String, String)> = (0..n_layers).map(|i| (format!("blk.{i}.ffn_gate_up_exps.weight"), format!("blk.{i}.ffn_down_exps.weight"))).collect();
+            let plan = std::sync::Arc::new(crate::metal::xpool::XPlan::new(&g, &names));
+            let p2 = plan.clone();
+            g.remap = Some(std::sync::Arc::new(move |foff| p2.map(foff)));
+            Some(plan)
+        } else { None };
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
@@ -863,13 +881,54 @@ impl Engine {
         let src = crate::klibs::main_src(nexp, ff, kv8);
         let gpu = Gpu::new(&src, KERNELS);
         let kvb = if kv8 { 1 } else { 2 };
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad, geom);
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
+        // prefill batch: 4096 tokens on Apple Silicon; a GPU with its own memory starts with 1024 (the batch arena is
+        // about 0.2 MiB per token, and that memory would otherwise hold experts)
+        let chunk_default = if gpu.unified() { 4096 } else { 1024 };
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(chunk_default).min(max_ctx);
+        // ---- weights: one zero-copy buffer over the file (Apple Silicon, emulator), or the weight image with the
+        // expert pool sized to the GPU memory budget
+        #[cfg(target_os = "macos")]
+        let w = gpu.buffer_nocopy(g.map, g.map_len);
+        #[cfg(not(target_os = "macos"))]
+        let (w, xpool) = match xplan {
+            None => (gpu.buffer_nocopy(g.map, g.map_len), None),
+            Some(plan) => {
+                let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                let (dev_total, dev_free) = gpu.device_mem();
+                let vram_opt = VRAM_MIB.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                let vram_env = std::env::var("INK_VRAM").ok().and_then(|v| v.parse::<f64>().ok()).map(|g| (g * 1024.0) as usize).unwrap_or(0);
+                let asked = if vram_opt > 0 { vram_opt << 20 } else { vram_env << 20 };
+                // what the device has free now, less a margin for the driver; the emulator has no limit unless asked
+                let avail = if gpu.unified() { usize::MAX } else { dev_free.saturating_sub(384 << 20) };
+                let budget = if asked > 0 { asked.min(avail) } else { avail };
+                // memory the engine needs besides the weights at the full context: K/V cache, prefill arena, conv state, staging
+                let kv = n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb + n_full * 2 * NKV * max_ctx * HD * kvb;
+                let lean = std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err();
+                let arena = BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb, geom).end as usize * 4;
+                let other = pb.data.len() + n_slot * NCH * 3 * 4 + (max_ctx + 8) * 4 + (96 << 20);
+                let reserve = kv + arena + other;
+                let all = plan.all_units_bytes();
+                let min_pool = crate::metal::xpool::XPool::min_pool_bytes(&plan);
+                let pool = if budget == usize::MAX { all } else { budget.saturating_sub(plan.dense_end + reserve).min(all) };
+                if pool < min_pool {
+                    panic!("GPU memory budget too small: {:.1} GiB available, the dense weights need {:.1} GiB, K/V cache + prefill arena for -c {max_ctx} need {:.1} GiB, \
+                            and the expert pool needs at least {:.1} GiB. Use a smaller context (-c) or prefill batch (INK_CHUNK).",
+                           gib(budget), gib(plan.dense_end), gib(reserve), gib(min_pool));
+                }
+                // a token runs the loop layers once per pass
+                let weights: Vec<f64> = (0..n_phys).map(|i| if (loop_start..loop_end).contains(&i) { n_pass as f64 } else { 1.0 }).collect();
+                let xp = crate::metal::xpool::XPool::new(&gpu, &g, plan, pool, &weights);
+                eprintln!("[inkling] {}: {:.1} GiB total, budget {:.1} GiB -> dense weights {:.2} GiB + expert pool {:.2} GiB ({} of {} experts, {:.0}%) | reserved for K/V + prefill {:.2} GiB",
+                          gpu.device_name(), gib(dev_total), if budget == usize::MAX { gib(dev_total) } else { gib(budget) }, gib(xp.plan.dense_end), gib(xp.pool_bytes),
+                          xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve));
+                (xp.img.clone(), Some(xp))
+            }
+        };
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
@@ -910,9 +969,14 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
+            #[cfg(not(target_os = "macos"))]
+            xpool,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk,
+            // (the Metal 4 tensor kernels run on Apple's neural accelerators; on CUDA / ROCm the runtime layer implements
+            // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
+            tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
@@ -933,6 +997,8 @@ impl Engine {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
+        // (the warm-up touches the whole file through W: only where W is the file)
+        #[cfg(target_os = "macos")]
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
     }
@@ -983,6 +1049,14 @@ impl Engine {
         struct AlphaEditZArgs {
             src_lo: u32, src_hi: u32, src_type: u32, v_off: u32,
             rank: u32, pad0: u32, pad1: u32, pad2: u32,
+        }
+        // The repack reads every expert through W and keeps a second 4.27 GiB copy of the down weights. With the
+        // expert pool (CUDA / ROCm) the experts are not all on the GPU: keep the original down weights (exact).
+        #[cfg(not(target_os = "macos"))]
+        if self.xpool.is_some() {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| eprintln!("[inkling] the Q4_0 repack of the down experts is not used with the expert pool: the original down weights stay in use"));
+            return;
         }
         let t0 = std::time::Instant::now();
         let n_phys = self.geom.n_phys;
@@ -2917,6 +2991,34 @@ impl Engine {
         }
         e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
         e.buf(&self.ctr, 0, 7);
+    }
+
+    /// dev: named intermediates of the batch arena for token 0 after a prefill / verify pass (f32 values; fp16
+    /// regions converted). For comparisons between the decode and the batched paths.
+    pub fn dbg_batch(&self) -> Vec<(&'static str, Vec<f32>)> {
+        let b = self.ba.get();
+        let base = self.act.borrow().contents().as_ptr() as *const f32;
+        let f = |off: u32, n: usize| -> Vec<f32> { unsafe { std::slice::from_raw_parts(base.add(off as usize), n) }.to_vec() };
+        let h = |off: u32, n: usize| -> Vec<f32> {
+            let p = unsafe { base.add(off as usize) } as *const u16;
+            (0..n).map(|i| crate::selftest::f16_to_f32(unsafe { *p.add(i) })).collect()
+        };
+        vec![("xh0", h(b.xh[0], E)), ("q(h)", h(b.q, NH * HD)), ("gate(h)", h(b.gate, NH * HD)), ("k", f(b.k, NKV * HD)), ("v", f(b.v, NKV * HD)),
+             ("rel", f(b.rel, NH * NREL)), ("sink", f(b.sink, NH)), ("qp(h)", h(b.qp, NH * HD)), ("rp", f(b.rp, NH * NREL)),
+             ("agh(h)", h(b.agh, NH * HD)), ("wo_y", f(b.wo_y, E)), ("fh(h)", h(b.fh, E)), ("rlog", f(b.rlog, NEXP)), ("sel", f(b.sel, 16)),
+             ("acth(h)", h(b.acth, TOPK * FF)), ("ffn_y", f(b.ffn_y, E)), ("vec0", f(b.vec(0), E)), ("vec1", f(b.vec(1), E)), ("vec2", f(b.vec(2), E))]
+    }
+
+    /// One-line summary of the expert pool (empty on Apple Silicon and when the file is one buffer).
+    pub fn xpool_report(&self) -> String {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(xp) = &self.xpool {
+            let (st, (res, cap)) = (xp.stats(), xp.fill());
+            let (_, _, _, replayed) = self.gpu.driver_stats();
+            return format!(" | expert pool {res}/{cap} units, {} faults, {} loads ({:.0} MiB, {:.0} ms), {} evictions, {} launches run again",
+                           st.faults, st.loads, st.load_bytes as f64 / (1 << 20) as f64, st.load_ns as f64 / 1e6, st.evictions, replayed);
+        }
+        String::new()
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {

@@ -1,5 +1,6 @@
 //! Kernel library manifest: which MSL files make up each library. The engine uses it to build the
-//! source it hands to the GPU backend.
+//! source it hands to the GPU backend, and `build.rs` uses it to compile the same libraries for
+//! the CPU emulator (the emulator finds a library by the hash of its MSL source).
 
 /// `prefix` + the parts joined by one newline
 pub fn compose(prefix: &str, parts: &[&str]) -> String {
@@ -10,6 +11,10 @@ pub fn compose(prefix: &str, parts: &[&str]) -> String {
     }
     s
 }
+
+/// What the CUDA / ROCm / emulator backend puts in front of every library (the Metal backend does the same with the
+/// width its GPU has): the tensor accumulators hold runs of 4 consecutive rows per thread, as on Apple M5.
+pub const BACKEND_PREFIX: &str = "#define INK_ACC_WIDTH 4\n";
 
 /// The engine's main library for a model geometry (`nexp` experts per layer, expert width `ff`).
 /// `kv8`: K/V cache elements are int8 instead of fp16.
@@ -23,3 +28,12 @@ pub fn main_src(nexp: usize, ff: usize, kv8: bool) -> String {
 
 /// The DSpark drafter library.
 pub fn dspark_src() -> &'static str { include_str!("dspark.metal") }
+
+/// Libraries that `build.rs` compiles for the emulator: (name, source as the backend sees it).
+/// Geometries: the stock model (128 experts, FF 1152), the compressed models (FF 1024; 128 or 96 experts).
+pub fn emu_libs() -> Vec<(&'static str, String)> {
+    let p = |s: String| format!("{BACKEND_PREFIX}{s}");
+    vec![("main", p(main_src(128, 1152, false))), ("main_kv8", p(main_src(128, 1152, true))),
+         ("main_ff1024", p(main_src(128, 1024, false))), ("main_e96_ff1024", p(main_src(96, 1024, false))),
+         ("dspark", p(dspark_src().to_string())), ("selftest", p(include_str!("selftest.metal").to_string()))]
+}
