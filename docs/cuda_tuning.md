@@ -400,17 +400,36 @@ of that token differs by 4 to 31 between decode and verify (50.6 against 19.1 at
 ones (top-1 logit near 10) the paths go their own ways: prefill agrees with decode at 6, with verify at 3, with
 neither at 3, and prefill with and without tensor cores disagree with each other at 7.
 
-The cause is not established. One candidate is the routing: a layer takes the 8 experts with the highest router
-scores, the paths compute those scores from fp32 (decode) or fp16 (verify, prefill) inputs, and where the 8th and
-9th score are close they take different experts, after which the hidden states differ for good and the K/V cache
-carries the difference on; that would fit differences that come in jumps and at other positions for other kernels.
-The other candidate is a fault in the verify path that needs a longer context to show. A first attempt to compare
-the two paths layer by layer at one position did not work (verify cannot run on the history that decode built: the
-paths keep separate conv state) and is not in the tree.
-What follows for now: the 38-token check measures how close the arithmetic is and nothing else; on a long text a
-kernel of the verify path cannot be told from its predecessor by these numbers; and fast mode writes a different
-text than exact decode after a few hundred tokens, with either set of kernels. Whether the Metal backend shows the
-same on `ref/long` is not known: no Metal run was possible during this work.
+The cause is the routing. A layer visit takes the 8 experts with the highest router scores, and the two paths
+compute those scores from fp32 (decode) and fp16 (verify, prefill) inputs. `INK_VSTEP=positions` (in
+`check-verify-tokens`) prints the experts that each path takes at a position, layer visit by layer visit, each path
+on its own history:
+
+| Sequence, position | Top-1 logit, decode / verify | Visits (of 48) where the paths take other experts | First such visit: 8th - 9th router logit |
+|---|---|---:|---:|
+| `ref/haiku`, 5 / 20 / 37 | agree to 0.01 | 0 / 0 / 0 | |
+| `ref/long`, 5 | 16.148 / 16.156 | 0 | |
+| 20 | 35.29 / 35.50 | 1 | 0.103 |
+| 40 | 41.82 / 42.36 | 9 | 0.005 |
+| 200 | 49.48 / 51.24 | 11 | 0.015 |
+| 158 | 22.73 / 25.71 | 18 | 0.023 |
+| 194 | 39.37 / 31.68 | 21 | 0.067 |
+| 86 | 40.76 / 21.30 | 24 | 0.036 |
+| 236 | 50.56 / 31.92 | 26 | 0.024 |
+| 143 | 36.80 / 43.09 | 31 | 0.047 |
+
+Where the paths take the same experts in all 48 visits, their logits agree to 0.01; a visit that differs has one
+expert of the eight exchanged (67 of the 71 visits that the runs printed; two in the other 4), at a place where the 8th and the 9th score
+are close; and the more visits differ, the further apart the logits are. One exchanged expert changes the hidden
+state, which moves the scores of the visits after it, and the K/V cache carries the difference to the positions
+after it, so the number grows along the sequence. The stock model shows the same (0 visits at position 20, 7 to 15
+at positions 54 to 236).
+
+So this is a property of hard top-8 routing under two arithmetics, and nothing in the checks points at a fault
+in the verify path. What follows: the 38-token check measures how close the arithmetic is and nothing else; on a
+long text a kernel of the verify path cannot be told from its predecessor by argmax agreement; and fast mode writes
+a different text than exact decode after some hundred tokens, with any set of kernels, each a valid run of the
+model at its precision. The Metal backend has the same two paths and should show the same; that has not been run.
 
 ### Another CUDA port to compare with
 
@@ -425,9 +444,7 @@ cartridges are the pool's own format and are uploaded, not converted: 160 ms for
 ### Next, in order
 
 1. **Verify against decode on a long text** (the section above): run `check-verify-tokens --ref ref/long -n 600`
-   on the Metal backend. If Metal agrees much better, the verify path of this port has a fault that only long
-   sequences show; if not, it is a property of the fp16 paths. For the routing explanation: compare the experts
-   that decode and verify take, per layer and position.
+   and `INK_VSTEP=20,236 ... -n 240` on the Metal backend, to see that it shows the same exchanges of experts.
 2. **Fast mode.** It needs a verify step well under 13 ms to be worth having on this card. `k_gemm_tc16_bk64_4l`
    (3.9 ms: integer operands are faster and less accurate, see above; a form whose sums round alike for sc * q up to
    945 is missing), `k_attn_verify_dense_4` (2.3 ms), the drafter (`k_ds_lin_q4` 2.0 ms, `k_ds_markov_gate_step`

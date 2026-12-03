@@ -945,6 +945,65 @@ fn check_verify_tokens(o: &Opts) {
         for (nm, x) in eng.dbg_batch() { st(nm, &x); }
         return;
     }
+    if let Ok(v) = std::env::var("INK_VSTEP") {
+        // dev: the experts that each path takes at given positions (INK_VSTEP=20,236), layer visit by layer visit, each
+        // path on its own history: decode step by step, verify in batches of INK_VT with a commit after each. Shows whether
+        // and from which visit on the two paths route a token differently. The gap is the difference of the 8th and 9th
+        // router logit of the verify path (the selection adds a bias per expert, so it is an indication only).
+        let ar = eng.ar;
+        let nv = eng.geom.n_slot;
+        // the slots of the layer visits in the order a token runs them: prelude, the passes of the loop, coda
+        let g = &eng.geom;
+        let mut order: Vec<usize> = (0..g.loop_start).collect();
+        for pass in 0..g.n_pass { for ip in g.loop_start..g.loop_end { order.push(g.slot_of(pass, ip)); } }
+        order.extend(g.loop_end..g.n_phys);
+        assert!(order.len() == nv);
+        let ids = |x: &[f32]| { let mut v: Vec<u32> = x[..8].iter().map(|&y| y as u32).collect(); v.sort(); v };
+        for p in v.split(',').map(|x| x.trim().parse::<usize>().expect("INK_VSTEP: positions")) {
+            assert!(p < n, "INK_VSTEP: a position must be below -n");
+            eng.reset();
+            eng.set_tokens(0, &toks[..n]);
+            for pos in 0..=p {
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, true, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+            let d = top1(eng.logits());
+            let sl = eng.arena(ar.sel_log, nv * 16);
+            eng.reset();
+            let mut pos = 0;
+            while pos < p {
+                let t = vt.min(p - pos);
+                let _ = eng.verify_tokens_dense(pos, &toks[pos..pos + t], false);
+                eng.commit_verify_dense(pos, t);
+                pos += t;
+            }
+            let (mut first, mut ndiff, mut last) = (None, 0usize, (0u32, 0f32));
+            let mut lines = Vec::new();
+            for k in 1..=nv {
+                let mut mask = !0u64;
+                for &sl in &order[..k] { mask &= !(1u64 << sl); }
+                eng.skip_visit_mask.set(mask);
+                let (tk, _) = eng.verify_tokens_dense(p, &toks[p..p + 1], false);
+                eng.skip_visit_mask.set(0);
+                let db = eng.dbg_batch();
+                let get = |name: &str| db.iter().find(|(n, _)| *n == name).map(|(_, x)| x.clone()).unwrap();
+                let (sel_v, mut rl) = (get("sel"), get("rlog"));
+                rl.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                let (ed, ev) = (ids(&sl[(k - 1) * 16..]), ids(&sel_v));
+                let same = ed == ev;
+                if !same { ndiff += 1; if first.is_none() { first = Some(k - 1); } }
+                let common = ed.iter().filter(|x| ev.contains(x)).count();
+                if !same { lines.push(format!("    visit {:2} (slot {:2}): {} of 8 experts in common | 8th - 9th router logit (verify) {:.5} | decode {:?} verify {:?}", k - 1, order[k - 1], common, rl[7] - rl[8], ed, ev)); }
+                if k == nv { last = (tk[0].ids[0], tk[0].vals[0]); }
+            }
+            println!("position {p}: decode argmax {} ({:.4}), verify argmax {} ({:.4}) | visits with other experts: {ndiff} of {nv}, the first: {}",
+                     d.0, d.1, last.0, last.1, first.map_or("none".to_string(), |f| f.to_string()));
+            for l in lines.iter().take(5) { println!("{l}"); }
+        }
+        return;
+    }
     eng.reset();
     eng.set_tokens(0, &toks[..n]);
     let mut want = Vec::new();
