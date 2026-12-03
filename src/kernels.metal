@@ -132,6 +132,53 @@ inline float scale_k3(int sb, device const uchar * s) {
 }
 
 // Alignment-safe, 4-way block-parallel Q2_K dot product (84 bytes/256 weights -> 4-byte aligned).
+#ifdef INK_RT_H
+// NVIDIA / AMD: a simdgroup stops at the first instruction that needs the result of a read of device memory, and reads
+// that it has issued before that point are in flight together (about 60 ns for memory that no cache holds, measured
+// on an RTX 4090: `inkling bench-launch`). The form below issues every read of a block first: the 32 values of x and,
+// per row, the block as words (two words of 2-bit fields, the four words of scales, the word with d and dmin). The
+// arithmetic after that is the one of the other form, operation for operation: same bits.
+template <int NR>
+inline void dot_q2k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8];
+        uint q0w[NR], q1w[NR], s0w[NR], s1w[NR], s2w[NR], s3w[NR], ddw[NR];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) xv[b] = *(device const float4 *)(xb + b * 32);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            device const uint * bw = (device const uint *)(w[r] + (ulong)ib * 84ul);
+            q0w[r] = bw[4 + sl]; q1w[r] = bw[12 + sl];
+            s0w[r] = bw[0]; s1w[r] = bw[1]; s2w[r] = bw[2]; s3w[r] = bw[3];
+            ddw[r] = bw[20];
+        }
+        float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w);
+        const uint sh = 8u * (uint) hp;                      // scale byte 2 b + hp is byte (2 (b & 1) + hp) of word b / 2
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar4 q0 = as_type<uchar4>(q0w[r]);
+            const uchar4 q1 = as_type<uchar4>(q1w[r]);
+            const uint sA[4] = { s0w[r] >> sh, s0w[r] >> (16u + sh), s1w[r] >> sh, s1w[r] >> (16u + sh) };
+            const uint sB[4] = { s2w[r] >> sh, s2w[r] >> (16u + sh), s3w[r] >> sh, s3w[r] >> (16u + sh) };
+            float acc_d = 0.0f, acc_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uint sc0 = sA[b] & 0xFFu;
+                const uint sc1 = sB[b] & 0xFFu;
+                acc_d += float(sc0 & 0xFu) * dot(float4((q0 >> (2 * b)) & uchar4(3)), xv[b]);
+                acc_m += float(sc0 >> 4)   * sx[b];
+                acc_d += float(sc1 & 0xFu) * dot(float4((q1 >> (2 * b)) & uchar4(3)), xv[b + 4]);
+                acc_m += float(sc1 >> 4)   * sx[b + 4];
+            }
+            sumf[r] += ink_h2f((ushort) (ddw[r] & 0xFFFFu)) * acc_d - ink_h2f((ushort) (ddw[r] >> 16)) * acc_m;
+        }
+    }
+}
+#else
 template <int NR>
 inline void dot_q2k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
     const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
@@ -158,6 +205,7 @@ inline void dot_q2k(device const uchar * const * w, int nb, device const float *
         }
     }
 }
+#endif
 
 // Alignment-safe, 4-way block-parallel Q3_K dot product (110 bytes/256 weights -> 2-byte aligned).
 template <int NR>
@@ -395,7 +443,19 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             float ss = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             #pragma unroll
             for (int k = 0; k < 3; k++) { ss += s[i][k] * s[i][k]; d0 += s[i][k] * qv[0][k]; d1 += s[i][k] * qv[1][k]; d2 += s[i][k] * qv[2][k]; d3 += s[i][k] * qv[3][k]; }
+#ifdef INK_RT_H
+            // NVIDIA / AMD: a sum over the simdgroup takes about 60 ns (RTX 4090), and this kernel had 34 of them per
+            // simdgroup. A stream or a query that the job does not have is all zeros, so its sums are +0 in every lane:
+            // the same value without the reduction.
+            if (i < nS) {
+                ss = simd_sum(ss); d0 = simd_sum(d0);
+                if (nQ > 1) d1 = simd_sum(d1);
+                if (nQ > 2) d2 = simd_sum(d2);
+                if (nQ > 3) d3 = simd_sum(d3);
+            }
+#else
             ss = simd_sum(ss); d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+#endif
             if (lane == 0) { part[sg][i * 5 + 0] = ss; part[sg][i * 5 + 1] = d0; part[sg][i * 5 + 2] = d1; part[sg][i * 5 + 3] = d2; part[sg][i * 5 + 4] = d3; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -446,7 +506,11 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
     // optional RMSNorm per output: one reduction round for all outputs
     float ssq[4];
     #pragma unroll
+#ifdef INK_RT_H
+    for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = q < nOut ? simd_sum(t) : 0.0f; }   // (only outputs q < nOut are read below)
+#else
     for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = simd_sum(t); }
+#endif
     if (lane == 0) for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
@@ -645,10 +709,29 @@ kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A
     if (tid == 0) A[J.ss_off + tok * 128 + tg.x] = ss;
     if (J.norm_w >= 0 && last_tg(CTR + J.ctr, ntg.x, tid, &flag)) {
         float t = 0;
+#ifdef INK_RT_H
+        // NVIDIA / AMD: a read that the next instruction needs is a wait of 30 to 60 ns, and this loop had one per
+        // partial sum (72 of them). Reads issued together wait together: 24 at a time, then the sum in the same order.
+        for (uint i0 = 0; i0 < ntg.x; i0 += 24) {
+            float pv[24];
+            #pragma unroll
+            for (uint j = 0; j < 24; j++) pv[j] = A[J.ss_off + tok * 128 + min(i0 + j, ntg.x - 1)];
+            #pragma unroll
+            for (uint j = 0; j < 24; j++) if (i0 + j < ntg.x) t += pv[j];
+        }
+        const float r = rsqrt(t / E + 1e-6f);
+        device const float * w = (device const float *) (PB + J.norm_w);
+        float av[E / 256], wv[E / 256];
+        #pragma unroll
+        for (uint j = 0; j < E / 256; j++) { av[j] = A[J.res_out + toff + tid + j * 256]; wv[j] = w[tid + j * 256]; }
+        #pragma unroll
+        for (uint j = 0; j < E / 256; j++) A[J.res_out + toff + tid + j * 256] = av[j] * (r * wv[j]);
+#else
         for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + tok * 128 + i];
         const float r = rsqrt(t / E + 1e-6f);
         device const float * w = (device const float *) (PB + J.norm_w);
         for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+#endif
     }
 }
 

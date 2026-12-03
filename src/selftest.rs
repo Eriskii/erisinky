@@ -9,7 +9,7 @@ use crate::metal::{Enc, Gpu, MTLBuffer, MTLCommandBuffer};
 #[derive(Clone, Copy, Default)]
 struct StArgs { n: u32, a: u32, b: u32, c: u32 }
 
-pub fn src() -> &'static str { include_str!("selftest.metal") }
+pub fn src() -> &'static str { crate::klibs::ksrc("selftest.metal", include_str!("selftest.metal")) }
 
 /// f32 -> f16 -> f32 (round to nearest even), the reference for the device conversion
 pub fn f16_round(x: f32) -> f32 {
@@ -469,6 +469,13 @@ pub fn bench_launch() -> bool {
         (2048, 128, 0, 12), (512, 512, 0, 12), (256, 1024, 0, 12), (512, 128, 0, 48), (128, 1024, 0, 24), (128, 128, 0, 192),      // 12.6 MB each
         (256, 1024, 0, 96), (256, 1024, 0, 384),                                                        // 100 MB and 403 MB
     ];
+    // INK_BENCH_CASES="threadgroups:threads:multiply-adds:reads,...": other cases than the built-in ones
+    let own: Vec<(usize, usize, u32, u32)> = std::env::var("INK_BENCH_CASES").map(|v| v.split(',').filter(|c| !c.trim().is_empty()).map(|c| {
+        let f: Vec<usize> = c.trim().split(':').map(|x| x.parse().expect("INK_BENCH_CASES: numbers")).collect();
+        assert!(f.len() == 4, "INK_BENCH_CASES: threadgroups:threads:multiply-adds:reads");
+        (f[0], f[1], f[2] as u32, f[3] as u32)
+    }).collect()).unwrap_or_default();
+    let cases: &[(usize, usize, u32, u32)] = if own.is_empty() { cases } else { &own };
     for &(tgs, tg, work, reads) in cases {
         let per_launch = (tgs * tg * reads as usize) as u32;
         let run = |count: usize| {
@@ -505,7 +512,7 @@ pub fn bench_dot() -> bool {
     let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (n, nexp) = (env("INK_BENCH_N", 400), env("INK_BENCH_EXPERTS", 256).max(16));
     const E: usize = 2304; const FF: usize = 1024; const ROW: usize = 756; const EXPERT: usize = 2 * FF * ROW;
-    let gpu = Gpu::new(include_str!("bench_dot.metal"), &[]);
+    let gpu = Gpu::new(crate::klibs::ksrc("bench_dot.metal", include_str!("bench_dot.metal")), &[]);
     let t = T { gpu: &gpu };
     // random blocks: any bytes are valid scales and 2-bit fields; d and dmin are small halves
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;

@@ -136,6 +136,9 @@ pub struct CudaDrv {
     host: bool,
     host_ns: Cell<[u64; 6]>,
     host_cc: Cell<u64>,
+    /// INK_KSKIP / INK_KNOP (see `kswitch`): (kernel name, threads of the launch or 0 for any, 1 skip / 2 empty kernel)
+    ksw: Vec<(String, u64, u8)>,
+    nop_fn: Cell<u64>,
     /// debug mode: live allocations (address -> (bytes, CPU-visible)), allocations the probe kernel has read, the
     /// description of the launch that runs now
     allocs: RefCell<std::collections::BTreeMap<u64, (usize, bool)>>,
@@ -359,7 +362,7 @@ impl CudaDrv {
             lazy_stat: Default::default(), probe_fn: Cell::new(None), xall: Cell::new(false),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
-            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(), host_cc: Cell::new(0),
+            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(), host_cc: Cell::new(0), ksw: kswitch_env(), nop_fn: Cell::new(0),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
@@ -474,7 +477,7 @@ impl CudaDrv {
         let body = crate::msl2c::translate(msl)?;
         let mut s = String::with_capacity(body.len() + 65536);
         s += if vendor == Vendor::Cuda { "#define INK_CUDA 1\n" } else { "#define INK_HIP 1\n" };
-        s += include_str!("rt/ink_rt.h");
+        s += crate::klibs::ksrc("ink_rt.h", include_str!("rt/ink_rt.h"));
         s += "\n";
         s += &body;
         // an empty kernel whose name carries the library id (identifies a compiled module, e.g. in the kernel cache)
@@ -492,7 +495,7 @@ impl CudaDrv {
         let mut s = String::with_capacity(body.len() + 65536);
         s += if vendor == Vendor::Cuda { "#define INK_CUDA 1\n" } else { "#define INK_HIP 1\n" };
         s += "#define INK_ONE 1\n";
-        s += include_str!("rt/ink_rt.h");
+        s += crate::klibs::ksrc("ink_rt.h", include_str!("rt/ink_rt.h"));
         s += "\n";
         s += &body;
         s += "\n";
@@ -804,7 +807,39 @@ impl CudaDrv {
         unsafe { self.ring_host.get().0.add((*bind - ring) as usize) as *mut c_void }
     }
 
+    /// A measurement, not a mode to use: `INK_KSKIP=k_mix,k_mv@2048` does not launch those kernels (`@N`: only the
+    /// launches with N threads in all), `INK_KNOP=...` launches a kernel that does nothing with the same grid in their
+    /// place. The output is garbage; the time per token against a complete run is what the kernel costs in the
+    /// pipeline (skip) and how much of that is the launch and its grid (empty kernel).
+    fn kswitch(&self, f: u64, grid: (u32, u32, u32), tg: u32) -> Option<u64> {
+        let threads = grid.0 as u64 * grid.1 as u64 * grid.2 as u64 * tg as u64;
+        // (the empty kernel is compiled at the first launch of any kernel, so that no timed part compiles it)
+        if self.nop_fn.get() == 0 && self.ksw.iter().any(|x| x.2 == 2) {
+            let src = if self.lazy { format!("struct ink_nop_b {{ unsigned long long w[{}]; }};\nextern \"C\" __global__ void ink_nop(const ink_nop_b b) {{}}\n", NBUF + 5) }
+                      else { "extern \"C\" __global__ void ink_nop(const void* b) {}\n".to_string() };
+            let mut code = self.try_compile(&src).unwrap_or_else(|log| panic!("the empty kernel does not compile: {log}"));
+            if code.last() != Some(&0) { code.push(0); }
+            let mut m: *mut c_void = std::ptr::null_mut();
+            check(self.vendor, "load of the empty kernel", unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) });
+            let c = CString::new("ink_nop").unwrap();
+            let mut nf: *mut c_void = std::ptr::null_mut();
+            check(self.vendor, "the empty kernel", unsafe { (self.api.mod_get_fn)(&mut nf, m, c.as_ptr()) });
+            self.nop_fn.set(nf as u64);
+        }
+        let how = {
+            let names = self.names.borrow();
+            let name = names.get(&f).map(|s| s.as_str()).unwrap_or("");
+            self.ksw.iter().find(|(n, t, _)| n == name && (*t == 0 || *t == threads)).map(|x| x.2).unwrap_or(0)
+        };
+        match how {
+            0 => Some(f),
+            1 => None,
+            _ => Some(self.nop_fn.get()),
+        }
+    }
+
     fn launch_raw(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
+        let f = if self.ksw.is_empty() { f } else { match self.kswitch(f, grid, tg) { Some(f) => f, None => return } };
         if self.debug { self.debug_check(f, bind, grid, tg); }
         if self.prof {
             // the stream is idle here (the launch before this one was waited for)
@@ -1008,4 +1043,19 @@ impl CudaDrv {
 impl RawMem for CudaDrv {
     fn write(&self, dev: u64, src: &[u8]) { self.h2d(dev, src); }
     fn read(&self, dev: u64, dst: &mut [u8]) { self.d2h(dev, dst); }
+}
+
+/// `INK_KSKIP` and `INK_KNOP`: lists of `kernel` or `kernel@threads` (see `CudaDrv::kswitch`)
+fn kswitch_env() -> Vec<(String, u64, u8)> {
+    let mut v = Vec::new();
+    for (var, how) in [("INK_KSKIP", 1u8), ("INK_KNOP", 2u8)] {
+        if let Ok(list) = std::env::var(var) {
+            for item in list.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                let (name, t) = match item.split_once('@') { Some((n, t)) => (n, t.parse().expect("INK_KSKIP / INK_KNOP: kernel@threads")), None => (item, 0) };
+                v.push((name.to_string(), t, how));
+            }
+        }
+    }
+    if !v.is_empty() { eprintln!("[inkling] INK_KSKIP / INK_KNOP: {} kernel(s) are not run; the output is not valid, only the timing is", v.len()); }
+    v
 }

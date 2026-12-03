@@ -119,8 +119,12 @@ namespace INK_NS {
 // (no faults in this run: nothing to check and nothing to record at the start of a kernel)
 #define INK_ENTER(b) do { INK_PK_ENTER(b) } while (0)
 #else
+// (The note of the launch number is written only where it is not there yet. Every threadgroup wrote it before, and
+//  thousands of writes of one word from all processors of the GPU took longer than the work of a small kernel: an
+//  empty kernel with 2,048 threadgroups took 20 us on an RTX 4090, 13 us in this form and 3 us without the check.)
 #define INK_ENTER(b) do { if ((b)->ctx) { if (*(const volatile unsigned int *) (b)->ctx) return; \
-                                         if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } \
+                                         if (threadIdx.x == 0 && *(const volatile unsigned int *) ((b)->ctx + 2) != (unsigned int) (b)->seq + 1u) \
+                                             *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } \
                          INK_PK_ENTER(b) } while (0)
 #endif
 #endif
