@@ -124,7 +124,7 @@ $IKV tui --dir /path/to/repo --sparse -c 131072 --pool-bits 4 --kv-bits 4 --no-s
 ```
 
 This is the interactive coding agent. It packs the files of the directory into `.shadow-ikv/` in the background and
-mounts them when the model reads a file. Its shell sandbox exists on macOS only; on Linux `--no-sandbox` makes it ask
+mounts them when the model reads a file. On Linux it has no shell sandbox: `--no-sandbox` makes it ask
 before it runs a command.
 
 The harness uses the same pool and the same mount code as `read --sparse`, which is what the numbers above come
