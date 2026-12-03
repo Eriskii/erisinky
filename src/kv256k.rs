@@ -318,6 +318,13 @@ struct Fp16ToWhtArgs {
     pid_list_off: u32, n_toks: u32, use_dc_mean: u32, pad1: u32,
 }
 
+#[repr(C)] #[derive(Clone, Copy)]
+struct Ikv4ToWhtArgs {
+    src_tok0: u32, slot_idx: u32, layer_slot: u32, pool_cap: u32,
+    page_toks: u32, kv_bits: u32, dst_pos0: u32, pid_list_off: u32,
+    n_toks: u32, use_dc_mean: u32, src_page_bytes: u32, pad0: u32,
+}
+
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageSumArgs {
     pool_cap: u32, slot_idx: u32, page_toks: u32, kv_bits: u32,
@@ -2458,6 +2465,18 @@ pub struct PreparedSparseVerify {
 
 pub use crate::engine::VerifyMoeOpt;
 
+/// Device buffers of `Kv256kPool::append_ikv4_kv`
+struct Ikv4Bufs { stage: Buf, aux: Buf }
+/// One call of `append_ikv4_kv`: the pages (address, bytes) of the cartridge, the bytes per page, the first token of
+/// the append counted from the first of these pages
+struct Ikv4Call { pages: *const u8, len: usize, page_bytes: usize, tok0: usize }
+/// `.ikv` pages hold 64 tokens
+const IKV4_PAGE_TOKS: usize = 64;
+/// bytes of cartridge pages on the device at a time
+const IKV4_STAGE_BYTES: usize = 64 << 20;
+/// floats of the codec tables before the table of values (signs of K, signs of V, K mean: N_FULL * NKV * HD each)
+const IKV4_AUX_HEAD: usize = 3 * N_FULL * NKV * HD;
+
 pub struct Kv256kPool<'a> {
     pub eng: &'a Engine,
     pub cfg: Kv256kConfig,
@@ -2465,6 +2484,9 @@ pub struct Kv256kPool<'a> {
     pub kv_comp: Buf,      // [N_FULL][hot_cap] packed K+V (KV4 / K3V2 / KV3 / KV2)
     pub kv_scales: Buf,    // [N_FULL][hot_cap][2][NKV][page_toks] half
     pub k_dc_mean: Buf,    // [N_FULL][NKV][HD] half (16 KiB static per-head DC key mean!)
+    /// `append_ikv4_kv`: device buffers (cartridge pages as they are in the file, codec tables), and the call in progress
+    ikv4: Option<Ikv4Bufs>,
+    ikv4_call: Option<Ikv4Call>,
     pub use_dc_mean: bool, // active only once calibrated (or enabled with non-zero k_dc_mean)
     chunk_swa_comp: Option<Buf>,   // 1-slot SWA scratch for streaming chunked prefill
     chunk_swa_scales: Option<Buf>,
@@ -2681,6 +2703,8 @@ impl<'a> Kv256kPool<'a> {
             kv_comp,
             kv_scales,
             k_dc_mean,
+            ikv4: None,
+            ikv4_call: None,
             use_dc_mean,
             chunk_swa_comp,
             chunk_swa_scales,
@@ -3112,6 +3136,46 @@ impl<'a> Kv256kPool<'a> {
         }
     }
 
+    /// true if this backend has the kernel of `append_ikv4_kv` (CUDA / ROCm) and the pool stores a format it writes
+    pub fn ikv4_ok(&self) -> bool {
+        !self.eng.gpu.unified_memory() && self.eng.gpu.has_kernel("k_ikv4_to_wht_compress")
+    }
+    /// The codec tables of `append_ikv4_kv`, once per pool: the signs of K and of V per (full slot, KV group, element)
+    /// (N_FULL * NKV * HD each), and the value of code n of a vector with scale bits h at [h * 16 + n] (65536 * 16).
+    pub fn ikv4_set_tables(&mut self, signs_k: &[f32], signs_v: &[f32], values: &[f32]) -> Result<(), String> {
+        let n = N_FULL * NKV * HD;
+        assert!(signs_k.len() == n && signs_v.len() == n && values.len() == 65536 * 16);
+        let aux_bytes = (IKV4_AUX_HEAD + values.len()) * 4;
+        self.mem.reserve_host(aux_bytes + IKV4_STAGE_BYTES, "kv256k_ikv4")?;
+        let gpu = &self.eng.gpu;
+        let aux = gpu.buffer_dev(aux_bytes);
+        let stage = gpu.buffer_dev(IKV4_STAGE_BYTES);
+        let b = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        gpu.write(&aux, 0, b(signs_k));
+        gpu.write(&aux, n * 4, b(signs_v));
+        gpu.write(&aux, IKV4_AUX_HEAD * 4, b(values));
+        self.ikv4 = Some(Ikv4Bufs { stage, aux });
+        Ok(())
+    }
+    pub fn ikv4_has_tables(&self) -> bool { self.ikv4.is_some() }
+    /// `append_fp16_kv_from_engine` with the full-attention K/V taken from pages of an `.ikv` cartridge of codec
+    /// WHT-KV4 as they are in the file, not from the engine's fp16 buffer (the sliding-window keys and the conv
+    /// state still come from the engine). `pages`: whole pages of 64 tokens, `page_bytes` each; `tok0`: the first
+    /// token of the append, counted from the first of these pages; `k_mean`: the K mean of the cartridge
+    /// (N_FULL * NKV * HD). The pool pages get the same bits as with the CPU decoder and the fp16 buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_ikv4_kv(&mut self, sess: &mut Kv256kSession, pages: &[u8], page_bytes: usize, tok0: usize, k_mean: &[f32], n_toks: usize,
+                          swa_src_first_pos: usize, swa_nkeys: usize, load_cs: bool) -> Result<(), String> {
+        let bufs = self.ikv4.as_ref().ok_or("append_ikv4_kv: ikv4_set_tables was not called")?;
+        assert!(k_mean.len() == N_FULL * NKV * HD && page_bytes == N_FULL * NKV * IKV4_PAGE_TOKS * 132);
+        assert!((tok0 + n_toks).div_ceil(IKV4_PAGE_TOKS) * page_bytes <= pages.len());
+        self.eng.gpu.write(&bufs.aux, 2 * N_FULL * NKV * HD * 4, unsafe { std::slice::from_raw_parts(k_mean.as_ptr() as *const u8, k_mean.len() * 4) });
+        self.ikv4_call = Some(Ikv4Call { pages: pages.as_ptr(), len: pages.len(), page_bytes, tok0 });
+        let r = self.append_fp16_kv_from_engine(sess, 0, n_toks, swa_src_first_pos, swa_nkeys, load_cs);
+        self.ikv4_call = None;
+        r
+    }
+
     /// Append `n_toks` newly unpacked or prefilled FP16 tokens from `self.eng` into `sess`
     /// starting at `sess.pos` (supports arbitrary non-page-aligned `sess.pos`!).
     /// - Full KV is read from `eng.kv_full[src_pos0 .. src_pos0 + n_toks)` and compressed into
@@ -3353,7 +3417,56 @@ impl<'a> Kv256kPool<'a> {
         }
         let mp = self.meta[1].contents().as_ptr() as *mut u32;
         unsafe { for (i, &p) in hot_pids.iter().enumerate() { *mp.add(i) = p; } }
-        {
+        if let Some(call) = self.ikv4_call.take() {
+            // the K/V comes from pages of a cartridge (`append_ikv4_kv`), a part of them on the device at a time
+            let bufs = self.ikv4.as_ref().expect("append_ikv4_kv without tables");
+            let pages = unsafe { std::slice::from_raw_parts(call.pages, call.len) };
+            let per = (IKV4_STAGE_BYTES / call.page_bytes).max(1);
+            let (pg_lo, pg_hi) = (call.tok0 / IKV4_PAGE_TOKS, (call.tok0 + n_toks).div_ceil(IKV4_PAGE_TOKS));
+            let mut pg = pg_lo;
+            while pg < pg_hi {
+                let pg1 = (pg + per).min(pg_hi);
+                self.eng.gpu.write(&bufs.stage, 0, &pages[pg * call.page_bytes..pg1 * call.page_bytes]);
+                // tokens of the append in these pages: [i0, i0 + cnt) of the append
+                let lo = call.tok0.max(pg * IKV4_PAGE_TOKS);
+                let hi = (call.tok0 + n_toks).min(pg1 * IKV4_PAGE_TOKS);
+                let (i0, cnt) = (lo - call.tok0, hi - lo);
+                let dst0 = start_pos + i0;
+                let cb = self.eng.gpu.cmd();
+                let e = Enc::new(&cb);
+                e.pso(&self.eng.gpu.pso("k_ikv4_to_wht_compress"));
+                e.buf(&bufs.stage, 0, 3);
+                e.buf(&self.kv_comp, 0, 6);
+                e.buf(&self.meta[1], 0, 7);
+                e.buf(&self.kv_scales, 0, 8);
+                e.buf(&bufs.aux, 0, 9);
+                e.buf(&self.k_dc_mean, 0, 10);
+                for layer_slot in 0..N_SLOT {
+                    let (is_swa, fi) = self.eng.slot_kind[layer_slot];
+                    if is_swa { continue; }
+                    let fa = Ikv4ToWhtArgs {
+                        src_tok0: (lo - pg * IKV4_PAGE_TOKS) as u32,
+                        slot_idx: fi as u32,
+                        layer_slot: layer_slot as u32,
+                        pool_cap: self.lru.hot_cap as u32,
+                        page_toks: pt as u32,
+                        kv_bits: self.cfg.kv_bits,
+                        dst_pos0: dst0 as u32,
+                        pid_list_off: (dst0 / pt - start_pos / pt) as u32,
+                        n_toks: cnt as u32,
+                        use_dc_mean: self.use_dc_mean as u32,
+                        src_page_bytes: call.page_bytes as u32,
+                        pad0: 0,
+                    };
+                    e.bytes(&fa, 5);
+                    e.dispatch((cnt, NKV, 1), 128);
+                }
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                pg = pg1;
+            }
+        } else {
             let cb = self.eng.gpu.cmd();
             let e = Enc::new(&cb);
             e.pso(&self.eng.gpu.pso("k_fp16_to_wht_compress"));

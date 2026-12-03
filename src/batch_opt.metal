@@ -1750,6 +1750,71 @@ kernel void k_fp16_to_wht_compress(device const kv_t * SRC [[buffer(3)]], consta
     pack_wht_vec(v_rot, kv_v_bits(a.kv_bits), kw_v, kv_v, tid, sg, lane, red4, KV_COMP, KV_SCALES);
 }
 
+#ifdef INK_RT_H
+// ---- Helper (CUDA / ROCm): full-attention K/V of an `.ikv` cartridge of codec WHT-KV4, as it is in the file, into the
+// pool's pages. It replaces: the CPU decodes the cartridge to fp16, the fp16 goes to the device (512 bytes per vector
+// pair against 132 in the file), k_fp16_to_wht_compress packs it. The arithmetic is that of the CPU decoder
+// (inkling-ikv, src/ikv.rs: unpack_rot_lm4, rotate_inv, + K mean, to fp16) followed by k_fp16_to_wht_compress, so the
+// pages get the same bits.
+// SRC: pages of 64 tokens, [page][full slot][KV group][token] records of 132 bytes: 64 bytes of 4-bit codes of the
+// rotated K (low nibble = even element) + its RMS as fp16, then the same for V.
+// AUX: [0, 8192) the cartridge codec's signs of K per (full slot, group, element), [8192, 16384) of V,
+// [16384, 24576) the K mean of this cartridge, from 24576: 65536 x 16 values, [scale bits][code] = level x scale
+// (a table and not a product in the kernel: the product would be fused into the first addition of the transform).
+// Grid: (n_toks, NKV, 1), TG = 128.
+struct Ikv4ToWhtArgs {
+    uint src_tok0, slot_idx, layer_slot, pool_cap;
+    uint page_toks, kv_bits, dst_pos0, pid_list_off;
+    uint n_toks, use_dc_mean, src_page_bytes, pad0;
+};
+
+kernel void k_ikv4_to_wht_compress(device const uchar * SRC [[buffer(3)]], constant Ikv4ToWhtArgs & a [[buffer(5)]],
+                                   device uint * KV_COMP [[buffer(6)]], device const uint * META [[buffer(7)]],
+                                   device half * KV_SCALES [[buffer(8)]], device const float * AUX [[buffer(9)]],
+                                   device const half * K_DC_MEAN [[buffer(10)]],
+                                   uint2 tgp [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sh[128];
+    threadgroup float red4[4];
+    const uint i = tgp.x, g = tgp.y;
+    if (i >= a.n_toks) return;
+
+    const uint loc = a.src_tok0 + i;
+    const uint head = a.slot_idx * NKV + g;
+    device const uchar * rec = SRC + (ulong) (loc / 64u) * a.src_page_bytes + (ulong) head * (64u * 132u) + (ulong) (loc % 64u) * 132u;
+    const uint bk = rec[tid >> 1];
+    const uint bv = rec[66u + (tid >> 1)];
+    const uint hk = (uint) rec[64] | ((uint) rec[65] << 8);
+    const uint hv = (uint) rec[130] | ((uint) rec[131] << 8);
+    const uint nk = (tid & 1u) ? (bk >> 4) : (bk & 15u);
+    const uint nv = (tid & 1u) ? (bv >> 4) : (bv & 15u);
+    const float yk = AUX[24576u + hk * 16u + nk];
+    const float yv = AUX[24576u + hv * 16u + nv];
+    // the cartridge's rotation back (transform, then signs), its K mean, and the value as the fp16 the CPU decoder stores
+    const float xk = wht128_tg(yk, tid, sg, lane, sh) * AUX[head * HD + tid] + AUX[16384u + head * HD + tid];
+    const float xv = wht128_tg(yv, tid, sg, lane, sh) * AUX[8192u + head * HD + tid];
+    const float k_raw = float(half(xk));
+    const float v = float(half(xv));
+
+    const float mu = (a.use_dc_mean != 0u) ? float(K_DC_MEAN[((ulong) a.slot_idx * NKV + g) * HD + tid]) : 0.0f;
+    const float sign = rademacher_sign(a.layer_slot, g, tid);
+    const float k_rot = wht128_tg(sign * (k_raw - mu), tid, sg, lane, sh);
+    const float v_rot = wht128_tg(sign * v, tid, sg, lane, sh);
+
+    const uint dpos = a.dst_pos0 + i;
+    const uint pid = META[a.pid_list_off + (dpos / a.page_toks - a.dst_pos0 / a.page_toks)];
+    const uint boff = dpos % a.page_toks;
+    const ulong kv_k = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks);
+    const ulong kv_v = comp_vec_idx(pid, a.pool_cap, a.slot_idx, g, 1u, boff, a.page_toks);
+    const ulong kw_k = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 0u, boff, a.page_toks, a.kv_bits);
+    const ulong kw_v = comp_word_off(pid, a.pool_cap, a.slot_idx, g, 1u, boff, a.page_toks, a.kv_bits);
+    pack_wht_vec(k_rot, kv_k_bits(a.kv_bits), kw_k, kv_k, tid, sg, lane, red4, KV_COMP, KV_SCALES);
+    pack_wht_vec(v_rot, kv_v_bits(a.kv_bits), kw_v, kv_v, tid, sg, lane, red4, KV_COMP, KV_SCALES);
+}
+#endif
+
 // ---- 2A. Legacy per-page Quest summary record (528 bytes, 16-byte aligned!) kept for Quest comparison.
 struct KvPageSummary {
     char k_min[128];
