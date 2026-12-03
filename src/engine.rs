@@ -315,6 +315,8 @@ struct DenseVerifyAttnArgs {
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkMergeArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub topk_off: u32, pub top_k: u32, pub first_slice: u32, pub pad0: u32, pub pad1: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct SmpArgs { pub logits_off: u32, pub n: u32, pub cand_off: u32, pub list_off: u32, pub top_k: u32, pub out_index: u32, pub st_off: u32, pub pad0: u32, pub temp: f32, pub top_p: f32, pub softcap: f32, pub pad1: f32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct VerTopkPartArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub cand_off: u32, pub slice_idx: u32, pub n_slices: u32, pub top_k: u32, pub pad0: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct VerLmTopkArgs { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub n_vocab: u32, pub k: u32, pub t: u32, pub xh_off: u32, pub cand_off: u32 }
@@ -548,7 +550,10 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32,
+    /// the sampler on the device (see k_smp_thr in kernels.metal): candidates, list, [threshold, counter, generator state]
+    pub smp_cand: u32, pub smp_list: u32, pub smp_st: u32,
+    pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -574,7 +579,8 @@ impl Arena {
         let amax = take(2 * 256);
         let plora_tmp = take(512);
         let plora_wo = take(E);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, total: o }
+        let smp_cand = take(2048); let smp_list = take(512); let smp_st = take(64);
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, smp_cand, smp_list, smp_st, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -708,6 +714,9 @@ pub struct Engine {
     pub kv_hold: std::cell::Cell<bool>,
     /// host copy of the last logits on such a GPU (see `logits`)
     logits_host: RefCell<Vec<f32>>,
+    /// Some((temperature, top_p, top_k)): a step that writes its next token draws it with the sampler on the device
+    /// instead of taking the argmax (`gpu_sampler_begin`)
+    gpu_sampler: Cell<Option<(f32, f32, u32)>>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -986,7 +995,7 @@ impl Engine {
             // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
             tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), logits_host: RefCell::new(Vec::new()),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), logits_host: RefCell::new(Vec::new()), gpu_sampler: Cell::new(None),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -2538,6 +2547,34 @@ impl Engine {
         }
         unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
     }
+    /// true if this backend can draw the tokens of `step(pos, true, true)` on the device with these sampler settings
+    /// (a GPU with memory of its own: there the host otherwise sits between two steps; INK_GPU_SAMPLE=0 switches it off)
+    pub fn gpu_sampler_ok(&self, top_k: usize) -> bool {
+        !self.gpu.unified_memory() && top_k <= 64 && self.gpu.has_kernel("k_smp_draw") && std::env::var("INK_GPU_SAMPLE").map_or(true, |v| v != "0")
+    }
+    /// From now on `step(pos, true, true)` draws token pos + 1 with the sampler on the device. `state`: the state of
+    /// the host sampler's generator, which the device continues.
+    pub fn gpu_sampler_begin(&self, temp: f32, top_p: f32, top_k: usize, state: u64) {
+        self.gpu.write(&self.act.borrow(), (self.ar.smp_st as usize + 2) * 4, &state.to_le_bytes());
+        self.gpu_sampler.set(Some((temp, top_p, top_k.clamp(1, 64) as u32)));
+    }
+    /// Back to the argmax; returns the state of the generator.
+    pub fn gpu_sampler_end(&self) -> u64 {
+        self.gpu_sampler.set(None);
+        let mut b = [0u8; 8];
+        self.gpu.read(&self.act.borrow(), (self.ar.smp_st as usize + 2) * 4, &mut b);
+        u64::from_le_bytes(b)
+    }
+    /// `token_at` for a token that a command buffer the caller has waited for wrote, while later command buffers
+    /// (which write later tokens) may still run: no wait for the queue
+    pub fn token_at_done(&self, i: usize) -> u32 {
+        if !self.gpu.unified_memory() {
+            let mut b = [0u8; 4];
+            self.gpu.read_done(&self.toks, i * 4, &mut b);
+            return i32::from_le_bytes(b) as u32;
+        }
+        self.token_at(i)
+    }
     pub fn logits(&self) -> &[f32] {
         if !self.gpu.unified_memory() {
             // A GPU with memory of its own: one copy through the driver into a host buffer (0.8 MB). Read through
@@ -3359,7 +3396,17 @@ impl Engine {
                 self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
         }
-        if logits && argmax {
+        if logits && argmax && self.gpu_sampler.get().is_some() {
+            // the sampler on the device: the token of position pos + 1 is drawn here (kernels.metal, k_smp_thr)
+            let (temp, top_p, top_k) = self.gpu_sampler.get().unwrap();
+            let tp = VerTopkPartArgs { slice_off: ar.logits, vstart: 0, vcount: self.n_vocab as u32, cand_off: ar.smp_cand, slice_idx: 0, n_slices: 1, top_k: 64, pad0: 0 };
+            self.go(e, C_ARGMAX, "k_ver_topk_part", &tp, (32, 1, 1), 256);
+            let sa = SmpArgs { logits_off: ar.logits, n: self.n_vocab as u32, cand_off: ar.smp_cand, list_off: ar.smp_list, top_k, out_index: pos as u32 + 1,
+                               st_off: ar.smp_st, pad0: 0, temp, top_p, softcap: self.effective_decode_softcap(), pad1: 0.0 };
+            self.go(e, C_ARGMAX, "k_smp_thr", &sa, (1, 1, 1), 256);
+            self.go(e, C_ARGMAX, "k_smp_collect", &sa, (64, 1, 1), 256);
+            self.go(e, C_ARGMAX, "k_smp_draw", &sa, (1, 1, 1), 256);
+        } else if logits && argmax {
             let nparts = 128u32;
             let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);

@@ -254,6 +254,8 @@ struct CmdState {
     /// setBytes data, 8-byte aligned storage
     blob: Vec<u64>,
     committed: bool,
+    /// what `CudaDrv::submit` returned: the mark behind this command buffer's launches (0: none)
+    mark: u64,
     t0: f64,
     t1: f64,
 }
@@ -299,13 +301,23 @@ impl MTLCommandBuffer for CmdInner {
             }
             Drv::Cuda(d) => {
                 let mut p = self.sh.pending.lock().unwrap();
-                d.submit(&launches, &blob, &mut p.fault);
+                st.mark = d.submit(&launches, &blob, &mut p.fault);
                 p.dirty = true;
             }
         }
     }
+    /// On a GPU with events, and when no kernel can report a fault, this waits for the launches of this command buffer
+    /// only: command buffers committed after it may still run (as on Metal). Otherwise it waits for the whole queue.
     fn waitUntilCompleted(&self) {
-        self.sh.sync();
+        let mark = self.st.lock().unwrap().mark;
+        #[allow(irrefutable_let_patterns)]
+        let done = if let Drv::Cuda(d) = &self.sh.drv {
+            let p = self.sh.pending.lock().unwrap();
+            let done = mark != 0 && p.dirty && d.wait_mark(mark);
+            // (not dirty: a wait for the whole queue came after the commit)
+            done || !p.dirty
+        } else { false };
+        if !done { self.sh.sync(); }
         let mut st = self.st.lock().unwrap();
         if st.t1 == 0.0 { st.t1 = self.sh.now(); }
     }
@@ -476,6 +488,17 @@ impl Gpu {
     }
 
     /// Copy `len` bytes from one buffer to another on the device (after all committed work).
+    /// `read` without the wait for the queue: for bytes written by a command buffer that the caller has waited for,
+    /// while command buffers committed after it (which do not write these bytes) may still run.
+    pub fn read_done(&self, b: &Buf, off: usize, dst: &mut [u8]) {
+        assert!(off + dst.len() <= b.len);
+        match &self.sh.drv {
+            Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
+            #[cfg(feature = "emu")]
+            _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
+        }
+    }
+
     pub fn copy(&self, src: &Buf, soff: usize, dst: &Buf, doff: usize, len: usize) {
         assert!(soff + len <= src.len && doff + len <= dst.len);
         self.sh.sync();

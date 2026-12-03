@@ -122,6 +122,8 @@ impl Gpu {
         assert!(off + dst.len() <= b.length());
         unsafe { std::ptr::copy_nonoverlapping((b.contents().as_ptr() as *const u8).add(off), dst.as_mut_ptr(), dst.len()); }
     }
+    /// (the CUDA / ROCm backend has a form of `read` that does not wait for command buffers committed later)
+    pub fn read_done(&self, b: &Buf, off: usize, dst: &mut [u8]) { self.read(b, off, dst) }
     /// Copy host memory into a buffer.
     pub fn write(&self, b: &Buf, off: usize, src: &[u8]) {
         assert!(off + src.len() <= b.length());

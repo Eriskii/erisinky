@@ -64,6 +64,30 @@ type FnHostFree = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnCtxSync = unsafe extern "C" fn() -> c_int;
 type FnStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
 type FnStreamSync = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnEventCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+type FnEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FnEventSync = unsafe extern "C" fn(*mut c_void) -> c_int;
+/// CUDA graphs: the launches of a command buffer recorded once and sent again with one call (see `submit_graph`)
+struct GraphApi {
+    begin: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,                    // cuStreamBeginCapture_v2(stream, mode)
+    end: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int,          // cuStreamEndCapture(stream, &graph)
+    inst: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> c_int,    // cuGraphInstantiateWithFlags(&exec, graph, flags)
+    launch: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,            // cuGraphLaunch(exec, stream)
+    destroy: unsafe extern "C" fn(*mut c_void) -> c_int,                        // cuGraphDestroy(graph)
+    exec_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,                   // cuGraphExecDestroy(exec)
+    roots: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> c_int,      // cuGraphGetRootNodes(graph, nodes, &n)
+    dependents: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> c_int, // cuGraphNodeGetDependentNodes(node, nodes, &n)
+    node_type: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int,                    // cuGraphNodeGetType(node, &type); 0 = kernel
+    set_params: unsafe extern "C" fn(*mut c_void, *mut c_void, *const KernelNodeParams) -> c_int, // cuGraphExecKernelNodeSetParams(exec, node, params)
+}
+/// CUDA_KERNEL_NODE_PARAMS (the first version of the struct, which the symbol without a version suffix takes)
+#[repr(C)]
+struct KernelNodeParams { func: *mut c_void, grid: [c_uint; 3], block: [c_uint; 3], shared: c_uint, params: *mut *mut c_void, extra: *mut *mut c_void }
+/// What a kernel node of a recorded graph was last given: its bind block, then (blocks in x, y) and (z, threads per block)
+type NodeParams = [u64; NBUF + 7];
+/// A recorded command buffer: its launches as a graph, its kernel nodes in launch order with their parameters, and
+/// the place of its setBytes data (device address, host copy)
+struct GraphEnt { sig: u64, graph: *mut c_void, exec: *mut c_void, nodes: Vec<*mut c_void>, cache: Vec<NodeParams>, dev: u64, host: *mut u8, pinned: bool, bytes: usize, last_mark: u64, tick: u64 }
 type FnLaunch = unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> c_int;
 type FnRtcCreate = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int;
 type FnRtcCompile = unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int;
@@ -88,6 +112,10 @@ struct Api {
     d2h: FnD2H,
     d2d: FnD2D,
     stream_sync: FnStreamSync,
+    /// events (create, record in a stream, wait): the end of one command buffer's launches can be waited for
+    /// without waiting for what was queued after it. None: every wait is for the whole stream.
+    events: Option<(FnEventCreate, FnEventRecord, FnEventSync)>,
+    graph: Option<GraphApi>,
     launch: FnLaunch,
     rtc_create: FnRtcCreate,
     rtc_compile: FnRtcCompile,
@@ -136,6 +164,7 @@ pub struct CudaDrv {
     host: bool,
     host_ns: Cell<[u64; 6]>,
     host_cc: Cell<u64>,
+    host_mw: Cell<u64>,
     /// INK_KSKIP / INK_KNOP (see `kswitch`): (kernel name, threads of the launch or 0 for any, 1 skip / 2 empty kernel)
     ksw: Vec<(String, u64, u8)>,
     nop_fn: Cell<u64>,
@@ -153,6 +182,18 @@ pub struct CudaDrv {
     ctx: u64,
     /// launches since the last sync, in order (for a replay after a fault)
     log: RefCell<Vec<LogEntry>>,
+    /// Marks: an event is recorded in the stream after the launches of each command buffer, in a ring of `marks.len()`
+    /// events. `mark_seq`: number of the last mark recorded (the mark of a command buffer is its number, from 1).
+    marks: Vec<*mut c_void>,
+    mark_seq: Cell<u64>,
+    /// the largest mark known to be complete
+    done_mark: Cell<u64>,
+    /// command buffers that repeat are sent as CUDA graphs (see `submit_graph`; INK_GRAPH=0: never)
+    graph_on: bool,
+    graphs: RefCell<Vec<GraphEnt>>,
+    /// signature -> times seen while no graph existed for it
+    graph_seen: RefCell<HashMap<u64, u32>>,
+    graph_tick: Cell<u64>,
     /// one CPU+GPU addressable allocation style: true = managed (unified) memory works on this device
     managed: bool,
     pub(crate) stats: Cell<DrvStats>,
@@ -160,10 +201,19 @@ pub struct CudaDrv {
 }
 
 #[derive(Clone, Copy, Default, Debug)]
-pub struct DrvStats { pub launches: u64, pub syncs: u64, pub faults: u64, pub replayed: u64, pub staged_bytes: u64 }
+pub struct DrvStats { pub launches: u64, pub syncs: u64, pub faults: u64, pub replayed: u64, pub staged_bytes: u64, pub mark_waits: u64,
+                      /// CUDA graphs: graphs sent, kernels in them, graphs recorded
+                      pub graph_launches: u64, pub graph_nodes: u64, pub graph_captures: u64,
+                      /// nodes of recorded graphs that got new parameters
+                      pub graph_updates: u64 }
 
 pub const CTX_WORDS: usize = 4096;
 const RING_BYTES: usize = 64 << 20;
+/// events in the ring of marks (see `CudaDrv::marks`)
+const MARKS: usize = 8;
+/// CUDA graphs: the shortest command buffer worth a graph, and the number of graphs kept
+const GRAPH_MIN: usize = 32;
+const GRAPH_MAX: usize = 24;
 
 fn check(vendor: Vendor, what: &str, rc: c_int) {
     if rc != 0 { panic!("{} {what} failed with error {rc}{}", if vendor == Vendor::Cuda { "CUDA" } else { "HIP" }, hint(vendor, rc)); }
@@ -262,6 +312,17 @@ impl CudaDrv {
             d2h: sym!(cu, FnD2H, "cuMemcpyDtoH_v2"),
             d2d: sym!(cu, FnD2D, "cuMemcpyDtoD_v2"),
             stream_sync: sym!(cu, FnStreamSync, "cuStreamSynchronize"),
+            events: match (cu.sym("cuEventCreate"), cu.sym("cuEventRecord"), cu.sym("cuEventSynchronize")) {
+                (Ok(c), Ok(r), Ok(w)) if std::env::var("INK_NO_MARKS").is_err() => unsafe { Some((std::mem::transmute(c), std::mem::transmute(r), std::mem::transmute(w))) },
+                _ => None,
+            },
+            graph: (|| -> Result<GraphApi, String> { unsafe { Ok(GraphApi {
+                begin: std::mem::transmute(cu.sym("cuStreamBeginCapture_v2")?), end: std::mem::transmute(cu.sym("cuStreamEndCapture")?),
+                inst: std::mem::transmute(cu.sym("cuGraphInstantiateWithFlags")?), launch: std::mem::transmute(cu.sym("cuGraphLaunch")?),
+                destroy: std::mem::transmute(cu.sym("cuGraphDestroy")?), exec_destroy: std::mem::transmute(cu.sym("cuGraphExecDestroy")?),
+                roots: std::mem::transmute(cu.sym("cuGraphGetRootNodes")?), dependents: std::mem::transmute(cu.sym("cuGraphNodeGetDependentNodes")?),
+                node_type: std::mem::transmute(cu.sym("cuGraphNodeGetType")?), set_params: std::mem::transmute(cu.sym("cuGraphExecKernelNodeSetParams")?),
+            }) } })().ok(),
             launch: sym!(cu, FnLaunch, "cuLaunchKernel"),
             rtc_create: sym!(rtc, FnRtcCreate, "nvrtcCreateProgram"),
             rtc_compile: sym!(rtc, FnRtcCompile, "nvrtcCompileProgram"),
@@ -328,6 +389,8 @@ impl CudaDrv {
             d2h: sym!(hip, FnD2H, "hipMemcpyDtoH"),
             d2d: sym!(hip, FnD2D, "hipMemcpyDtoD"),
             stream_sync: sym!(hip, FnStreamSync, "hipStreamSynchronize"),
+            events: None,       // (not tried on HIP: every wait is for the whole stream)
+            graph: None,
             launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
             rtc_create: sym!(r, FnRtcCreate, "hiprtcCreateProgram"),
             rtc_compile: sym!(r, FnRtcCompile, "hiprtcCompileProgram"),
@@ -362,9 +425,11 @@ impl CudaDrv {
             lazy_stat: Default::default(), probe_fn: Cell::new(None), xall: Cell::new(false),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
-            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(), host_cc: Cell::new(0), ksw: kswitch_env(), nop_fn: Cell::new(0),
+            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(), host_cc: Cell::new(0), host_mw: Cell::new(0), ksw: kswitch_env(), nop_fn: Cell::new(0),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
+            marks: Vec::new(), mark_seq: Cell::new(0), done_mark: Cell::new(0),
+            graph_on: std::env::var("INK_GRAPH").map_or(true, |v| v != "0"), graphs: Default::default(), graph_seen: Default::default(), graph_tick: Cell::new(0),
             managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
         };
         // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
@@ -375,6 +440,14 @@ impl CudaDrv {
         let (ring, _) = d.alloc(RING_BYTES, BufKind::Device);
         d.ring.set((ring, RING_BYTES, 0));
         d.ring_host.set(d.host_ring(RING_BYTES));
+        if let Some((create, _, _)) = d.api.events {
+            for _ in 0..MARKS {
+                let mut e: *mut c_void = std::ptr::null_mut();
+                // 2 = no timing data: the event is only waited for
+                if unsafe { create(&mut e, 2) } != 0 { d.marks.clear(); break; }
+                d.marks.push(e);
+            }
+        }
         let (total, free) = d.mem();
         eprintln!("[inkling] {} backend: {} ({:.1} GiB total, {:.1} GiB free)", if vendor == Vendor::Cuda { "CUDA" } else { "ROCm/HIP" },
                   d.name, total as f64 / (1u64 << 30) as f64, free as f64 / (1u64 << 30) as f64);
@@ -707,11 +780,13 @@ impl CudaDrv {
             let cc = super::CONTENTS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
             let cc0 = self.host_cc.replace(cc);
             self.host_ns.set([0, 0, 0, 0, st.launches + st.replayed, st.syncs]);
+            let mw0 = self.host_mw.replace(st.mark_waits);
             if !label.is_empty() {
                 let ms = |k: usize| h[k] as f64 / 1e6;
                 let n = st.launches + st.replayed - h[4];
-                eprintln!("[host] {label}: {:.1} ms wall | {n} launches: {:.1} ms in the launch calls ({:.2} us each) | {} waits: {:.1} ms | staging copies {:.1} ms | read-backs {:.1} ms | rest of the host {:.1} ms | {} host pointers into shared buffers",
-                          wall * 1e3, ms(0), h[0] as f64 / 1e3 / n.max(1) as f64, st.syncs - h[5], ms(1), ms(2), ms(3), wall * 1e3 - ms(0) - ms(1) - ms(2) - ms(3), cc - cc0);
+                eprintln!("[host] {label}: {:.1} ms wall | {n} launches: {:.1} ms in the launch calls ({:.2} us each) | {} waits for the queue, {} for one command buffer: {:.1} ms | staging copies {:.1} ms | read-backs {:.1} ms | rest of the host {:.1} ms | {} host pointers into shared buffers{}",
+                          wall * 1e3, ms(0), h[0] as f64 / 1e3 / n.max(1) as f64, st.syncs - h[5], st.mark_waits - mw0, ms(1), ms(2), ms(3), wall * 1e3 - ms(0) - ms(1) - ms(2) - ms(3), cc - cc0,
+                          if st.graph_launches > 0 { format!(" | graphs so far: {} sent ({} kernels), {} recorded, {} nodes updated", st.graph_launches, st.graph_nodes, st.graph_captures, st.graph_updates) } else { String::new() });
             }
             return;
         }
@@ -875,8 +950,10 @@ impl CudaDrv {
     }
 
     /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
-    pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) {
-        if launches.is_empty() { return; }
+    /// Returns the mark of these launches for `wait_mark` (0: none).
+    pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) -> u64 {
+        if launches.is_empty() { return 0; }
+        if self.graph_on { if let Some(mark) = self.submit_graph(launches, blob) { return mark; } }
         const MAX: u32 = super::GRID_YZ_MAX;
         const BIND_BYTES: usize = (NBUF + 5) * 8;
         // CUDA limits a grid to 65535 in y and z: a larger dispatch becomes several launches, each with the offset of its
@@ -989,6 +1066,182 @@ impl CudaDrv {
             } }
         }
         self.stats.set(st);
+        drop(log);
+        self.record_mark()
+    }
+
+    /// The mark of a command buffer: an event behind its last launch (0: no events here).
+    fn record_mark(&self) -> u64 {
+        match self.api.events {
+            Some((_, record, _)) if !self.marks.is_empty() && !self.prof => {
+                let seq = self.mark_seq.get() + 1;
+                check(self.vendor, "event record", unsafe { record(self.marks[seq as usize % MARKS], self.stream) });
+                self.mark_seq.set(seq);
+                seq
+            }
+            _ => 0,
+        }
+    }
+
+    /// Send a command buffer as a CUDA graph (INK_GRAPH=0 switches it off). A decode step sends the same kernels in
+    /// the same order for every token; what changes is the setBytes data (positions, offsets) and, every few tokens,
+    /// a grid or a buffer offset. The second time a list of kernels is seen, it is recorded as a graph: one copy of
+    /// the setBytes data from a fixed host region to a fixed device region, then the kernels, whose bind blocks (by
+    /// value) name that region. A later command buffer with the same list of kernels copies its setBytes data into
+    /// the host region, gives the nodes whose grid or bind block differs their new parameters, and sends the graph
+    /// with one call. The GPU runs the kernels of a graph with less time between them than kernels launched one by
+    /// one (measured: about 1.3 us per kernel on an RTX 4070 Ti).
+    /// A graph is in use until its last launch is known to be complete (the host region must not change before the
+    /// copy ran), so two steps in the queue use two graphs of the same list.
+    /// None: not sent here (the caller launches the kernels one by one).
+    fn submit_graph(&self, launches: &[Launch], blob: &[u64]) -> Option<u64> {
+        const MAX: u32 = super::GRID_YZ_MAX;
+        let api = self.api.graph.as_ref()?;
+        if !self.lazy || !self.xall.get() || self.prof || self.debug || self.host_only_direct() || self.marks.is_empty() || launches.len() < GRAPH_MIN { return None; }
+        let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut sig = mix(0x1234_5678_9abc_def1, blob.len() as u64);
+        for l in launches {
+            let v = l.view();
+            let g = v.grid?;                                    // (an indirect dispatch needs a wait: not for a graph)
+            if g.0 == 0 || g.1 == 0 || g.2 == 0 || g.1 > MAX || g.2 > MAX { return None; }
+            sig = mix(sig, v.f);
+        }
+        // what node i gets, for a graph whose setBytes region is at `dev`
+        let node_params = |l: &Launch, dev: u64| -> (u64, NodeParams) {
+            let v = l.view();
+            let g = v.grid.unwrap();
+            let mut p: NodeParams = [0u64; NBUF + 7];
+            for k in 0..NBUF { p[k] = if v.rel & (1 << k) != 0 { dev + v.bind[k] } else { v.bind[k] }; }
+            p[NBUF + 1] = g.1 as u64 | (g.2 as u64) << 32;
+            p[NBUF + 3] = self.ctx;
+            p[NBUF + 4] = if v.pack > 1 { v.tg as u64 | (g.0 as u64) << 32 } else { 0 };
+            let (bx, bt) = if v.pack > 1 { (g.0.div_ceil(v.pack), v.tg * v.pack) } else { (g.0, v.tg) };
+            p[NBUF + 5] = bx as u64 | (g.1 as u64) << 32;
+            p[NBUF + 6] = g.2 as u64 | (bt as u64) << 32;
+            (v.f, p)
+        };
+        let done = self.done_mark.get();
+        let tick = self.graph_tick.get() + 1;
+        self.graph_tick.set(tick);
+        let mut ents = self.graphs.borrow_mut();
+        let mut st = self.stats.get();
+        let bytes = blob.len() * 8;
+        let idx = match ents.iter().position(|e| e.sig == sig && e.last_mark <= done) {
+            Some(i) => {
+                let e = &mut ents[i];
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr() as *const u8, e.host, bytes); }
+                for (k, l) in launches.iter().enumerate() {
+                    let (f, mut p) = node_params(l, e.dev);
+                    if p != e.cache[k] {
+                        e.cache[k] = p;
+                        let mut params: [*mut c_void; 1] = [p.as_mut_ptr() as *mut c_void];
+                        let kp = KernelNodeParams { func: f as *mut c_void, grid: [p[NBUF + 5] as u32, (p[NBUF + 5] >> 32) as u32, p[NBUF + 6] as u32],
+                                                    block: [(p[NBUF + 6] >> 32) as u32, 1, 1], shared: 0, params: params.as_mut_ptr(), extra: std::ptr::null_mut() };
+                        check(self.vendor, "graph node update", unsafe { (api.set_params)(e.exec, e.nodes[k], &kp) });
+                        st.graph_updates += 1;
+                    }
+                }
+                i
+            }
+            None => {
+                let n_same = ents.iter().filter(|e| e.sig == sig).count();
+                if n_same >= 2 { return None; }
+                {
+                    let mut seen = self.graph_seen.borrow_mut();
+                    if seen.len() > 8192 { seen.clear(); }
+                    let c = seen.entry(sig).or_insert(0);
+                    // (u32::MAX: a list of kernels whose graph could not be read back)
+                    if *c == u32::MAX { return None; }
+                    if n_same == 0 { *c += 1; if *c < 2 { return None; } }
+                }
+                if ents.len() >= GRAPH_MAX {
+                    // drop the graph that was used longest ago (and is not in the queue)
+                    let old = ents.iter().enumerate().filter(|(_, e)| e.last_mark <= done).min_by_key(|(_, e)| e.tick).map(|(i, _)| i)?;
+                    let e = ents.swap_remove(old);
+                    unsafe { (api.exec_destroy)(e.exec); (api.destroy)(e.graph); (self.api.free)(e.dev); if e.pinned { (self.api.host_free)(e.host as *mut c_void); } }
+                    self.forget(e.dev);
+                }
+                let size = ((bytes + 255) & !255).max(256);
+                let dev = self.alloc(size, BufKind::Device).0;
+                let (host, pinned) = self.host_ring(size);
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr() as *const u8, host, bytes); }
+                check(self.vendor, "graph capture (begin)", unsafe { (api.begin)(self.stream, 1) });      // 1 = this thread only
+                check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(dev, host as *const c_void, bytes.max(8), self.stream) });
+                let mut cache: Vec<NodeParams> = Vec::with_capacity(launches.len());
+                for l in launches {
+                    let (f, mut p) = node_params(l, dev);
+                    let mut params: [*mut c_void; 1] = [p.as_mut_ptr() as *mut c_void];
+                    let rc = unsafe { (self.api.launch)(f as *mut c_void, p[NBUF + 5] as u32, (p[NBUF + 5] >> 32) as u32, p[NBUF + 6] as u32, (p[NBUF + 6] >> 32) as u32, 1, 1, 0,
+                                                        self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+                    check(self.vendor, "kernel launch (graph capture)", rc);
+                    cache.push(p);
+                }
+                let mut graph: *mut c_void = std::ptr::null_mut();
+                check(self.vendor, "graph capture (end)", unsafe { (api.end)(self.stream, &mut graph) });
+                // the kernel nodes in launch order: the recorded operations are a chain (each depends on the one before)
+                let mut nodes: Vec<*mut c_void> = Vec::with_capacity(launches.len());
+                let mut cur = [std::ptr::null_mut::<c_void>(); 2];
+                let mut n = 2usize;
+                let mut ok = unsafe { (api.roots)(graph, cur.as_mut_ptr(), &mut n) } == 0 && n == 1;
+                while ok {
+                    let mut ty: c_int = -1;
+                    if unsafe { (api.node_type)(cur[0], &mut ty) } != 0 { ok = false; break; }
+                    if ty == 0 { nodes.push(cur[0]); }
+                    let mut next = [std::ptr::null_mut::<c_void>(); 2];
+                    let mut m = 2usize;
+                    if unsafe { (api.dependents)(cur[0], next.as_mut_ptr(), &mut m) } != 0 || m > 1 { ok = false; break; }
+                    if m == 0 { break; }
+                    cur = next;
+                }
+                if !ok || nodes.len() != launches.len() {
+                    // not the chain expected: run it as it was recorded this once, and launch this list one by one from now on
+                    let mut exec: *mut c_void = std::ptr::null_mut();
+                    check(self.vendor, "graph instantiate", unsafe { (api.inst)(&mut exec, graph, 0) });
+                    check(self.vendor, "graph launch", unsafe { (api.launch)(exec, self.stream) });
+                    self.graph_seen.borrow_mut().insert(sig, u32::MAX);
+                    self.stats.set(st);
+                    drop(ents);
+                    // (the region and the graph are in use by that launch: they are left alone)
+                    return Some(self.record_mark());
+                }
+                let mut exec: *mut c_void = std::ptr::null_mut();
+                check(self.vendor, "graph instantiate", unsafe { (api.inst)(&mut exec, graph, 0) });
+                st.graph_captures += 1;
+                ents.push(GraphEnt { sig, graph, exec, nodes, cache, dev, host, pinned, bytes, last_mark: 0, tick });
+                ents.len() - 1
+            }
+        };
+        debug_assert!(ents[idx].bytes == bytes);
+        let t0 = self.host_now();
+        check(self.vendor, "graph launch", unsafe { (api.launch)(ents[idx].exec, self.stream) });
+        self.host_add(0, t0);
+        st.graph_launches += 1;
+        st.graph_nodes += launches.len() as u64;
+        self.stats.set(st);
+        let mark = self.record_mark();
+        ents[idx].last_mark = mark;
+        ents[idx].tick = tick;
+        Some(mark)
+    }
+    /// measurement switches that need every kernel launched by itself
+    fn host_only_direct(&self) -> bool { !self.ksw.is_empty() }
+
+    /// Wait until the launches of the command buffer with this mark have run; launches queued after it may still run.
+    /// false: not possible here (no events, or kernels can report faults, which only a wait for the whole queue
+    /// repairs): the caller waits for the whole queue.
+    pub(crate) fn wait_mark(&self, mark: u64) -> bool {
+        let Some((_, _, wait)) = self.api.events else { return false };
+        if mark == 0 || self.marks.is_empty() || !self.xall.get() || self.debug { return false; }
+        // (an event that a later command buffer recorded again ends later than the one asked for: still correct)
+        let t0 = self.host_now();
+        let rc = unsafe { wait(self.marks[mark as usize % MARKS]) };
+        self.host_add(1, t0);
+        check(self.vendor, "event synchronize (a kernel failed)", rc);
+        self.done_mark.set(self.done_mark.get().max(mark));
+        let mut st = self.stats.get();
+        st.mark_waits += 1;
+        self.stats.set(st);
+        true
     }
 
     /// Wait for the queue. If a kernel reported a fault (a weight that is not on the device), repair it and run the
@@ -1031,6 +1284,7 @@ impl CudaDrv {
 
     fn finish_pending(&self, fault: &mut Option<FaultHandler>) {
         self.drain(fault);
+        self.done_mark.set(self.mark_seq.get());
         self.log.borrow_mut().clear();
         let (r, s, _) = self.ring.get();
         self.ring.set((r, s, 0));

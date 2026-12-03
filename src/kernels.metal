@@ -1239,6 +1239,109 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     if (lane == 0) toks[a.out_index] = c;
 }
 
+#ifdef INK_RT_H
+// ---------------------------------------------------------------------------------------------
+// The sampler on the device (CUDA / ROCm). The token of a step is drawn by kernels and written where the next step
+// reads it, so the host does not sit between two steps (Session::generate keeps two steps in the queue, as for greedy
+// decoding). The procedure and the generator are those of src/sampler.rs: the top_k largest raw logits, softcap,
+// temperature, softmax, top-p cut, one draw of splitmix64.
+//   1. k_ver_topk_part (verify.metal): the 8 largest logits of each of 32 interleaved parts of the vocabulary: 256
+//      candidates.
+//   2. k_smp_thr:     the K-th largest candidate. It is a lower bound of the K-th largest logit: the threshold.
+//   3. k_smp_collect: every logit >= the threshold goes into a list (a counter in device memory gives the places).
+//      This list has the K largest logits whatever their places in the vocabulary are: a part that holds more than 8
+//      of them loses none (the candidates alone would).
+//   4. k_smp_draw:    sort the list (largest first; equal logits: lower token id first), cut to K, draw, write the token.
+// Arena places: cand_off 2048 floats (values at 0, ids at 1024), list_off 512 floats (values at 0, ids at 256),
+// st_off: [0] threshold, [1] counter, [2..4) the 64-bit state of the generator.
+struct SmpArgs { uint logits_off, n, cand_off, list_off, top_k, out_index, st_off, pad0; float temp, top_p, softcap, pad1; };
+
+kernel void k_smp_thr(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cv[256]; threadgroup uint ci[256];
+    const float v = A[a.cand_off + tid];
+    const uint id = ((device uint *) A)[a.cand_off + 1024u + tid];
+    cv[tid] = v; ci[tid] = id;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the place of this candidate among the 256 (0 = largest)
+    uint rank = 0u;
+    for (uint j = 0u; j < 256u; j++) { const float w = cv[j]; rank += (w > v || (w == v && ci[j] < id)) ? 1u : 0u; }
+    const uint K = min(max(a.top_k, 1u), 64u);
+    if (rank == K - 1u) A[a.st_off] = v;
+    if (tid == 0) ((device uint *) A)[a.st_off + 1u] = 0u;
+}
+
+// Grid: (G, 1, 1), 256 threads.
+kernel void k_smp_collect(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]],
+                          uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const float thr = A[a.st_off];
+    device atomic_uint * cnt = (device atomic_uint *) (A + a.st_off + 1u);
+    for (uint i = tg * 256u + tid; i < a.n; i += ntg * 256u) {
+        const float v = A[a.logits_off + i];
+        if (v >= thr) {
+            const uint p = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
+            if (p < 256u) { A[a.list_off + p] = v; ((device uint *) A)[a.list_off + 256u + p] = i; }
+        }
+    }
+}
+
+kernel void k_smp_draw(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
+                       ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cv[256]; threadgroup uint ci[256];
+    threadgroup float pr[64];
+    const uint n = min(((device uint *) A)[a.st_off + 1u], 256u);
+    const float v0 = A[a.list_off + tid];
+    const uint i0 = ((device uint *) A)[a.list_off + 256u + tid];
+    cv[tid] = tid < n ? v0 : -INFINITY; ci[tid] = tid < n ? i0 : 0x7fffffffu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 256u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            const uint ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = ((tid & k) == 0u);
+                const float va = cv[tid], vb = cv[ixj];
+                const uint ia = ci[tid], ib = ci[ixj];
+                const bool a_better = (va > vb) || (va == vb && ia < ib);
+                if (asc ? !a_better : a_better) { cv[tid] = vb; ci[tid] = ib; cv[ixj] = va; ci[ixj] = ia; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (tid != 0) return;
+    const uint K = min(min(max(a.top_k, 1u), 64u), n);
+    uint pick = ((device uint *) A)[a.cand_off + 1024u];        // (no logit reached the threshold: not a number in the logits)
+    if (K > 0u) {
+        const float c = a.softcap;
+        float m = 0.0f, sum = 0.0f;
+        for (uint i = 0u; i < K; i++) {
+            float x = cv[i];
+            if (c > 0.0f) x = c * tanh(x / c);
+            x = x / a.temp;
+            if (i == 0u) m = x;
+            const float e = exp(x - m);
+            pr[i] = e; sum += e;
+        }
+        float cum = 0.0f;
+        uint nc = K;
+        for (uint i = 0u; i < K; i++) {
+            const float q = pr[i] / sum;
+            pr[i] = q; cum += q;
+            if (cum >= a.top_p) { nc = i + 1u; break; }
+        }
+        device ulong * st = (device ulong *) (A + a.st_off + 2u);
+        const ulong s1 = *st + 0x9E3779B97F4A7C15ul;
+        *st = s1;
+        ulong z = s1;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+        z ^= z >> 31;
+        float r = float(z >> 40) / float(1u << 24) * cum;
+        pick = ci[nc - 1u];
+        for (uint i = 0u; i < nc; i++) { r -= pr[i]; if (r <= 0.0f) { pick = ci[i]; break; } }
+    }
+    toks[a.out_index] = (int) pick;
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // LoopCD (Loop-wise Contrastive Decoding, arXiv:2610.02185 & arXiv:2609.24196):
 //   1. k_loopcd_hidden:        in-place hidden extrapolation h_R <- h_R + omega * (h_R - h_ref)
