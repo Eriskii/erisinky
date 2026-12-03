@@ -243,3 +243,39 @@ fn oversized_grid_is_split() {
     run(&g, |e| { e.pso(&g.pso("k_st_grid_y")); e.buf(&y, 0, 0); e.dispatch((1, n, 1), 32); });
     assert!(as_slice::<u32>(&y, n).iter().enumerate().all(|(i, &v)| v == i as u32 + 1));
 }
+
+#[test]
+fn operand_layouts() {
+    let g = gpu();
+    let out = g.buffer(4 * 512);
+    run(&g, |e| { e.pso(&g.pso("k_st_operand_layout")); e.buf(&out, 0, 0); e.dispatch((1, 1, 1), 16); });
+    let o: &[f32] = as_slice(&out, 512);
+    for (m, name) in [(0, "A 8x16"), (1, "B 16x16")] {
+        let n = o[(m * 16) * 16 + 15] as usize;
+        for lane in [0usize, 1, 15] {
+            let els: Vec<(u32, u32)> = (0..n.min(15)).map(|i| { let v = o[(m * 16 + lane) * 16 + i] as u32; (v >> 4, v & 15) }).collect();
+            println!("{name} lane {lane} ({n} el): {els:?}");
+        }
+    }
+}
+
+/// XMX throughput through cooperative matrices (8x16x16 f16 -> f32): registers only / + B from threadgroup memory /
+/// + A from device memory
+#[test]
+#[ignore]
+fn mma_throughput() {
+    let g = gpu();
+    let x = g.buffer(256 * 8 * 2304 * 2 + 4096);
+    let out = g.buffer(4 * 65536);
+    let iters = 4096u32;
+    for (mode, what) in [(0u32, "registers"), (1, "+ B from SLM"), (2, "+ A from memory"), (3, "+ A from SLM"), (4, "+ A, B from SLM")] {
+        let args = g.buffer_with(&[iters, mode].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let groups = 96 * 8;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            best = best.min(run(&g, |e| { e.pso(&g.pso("k_st_mma")); e.buf(&x, 0, 0); e.buf(&out, 0, 1); e.buf(&args, 0, 2); e.dispatch((groups, 1, 1), 256); }));
+        }
+        let flops = groups as f64 * 16.0 * iters as f64 * 4.0 * 8.0 * 16.0 * 16.0 * 2.0;
+        println!("mma {what:>16}: {:.1} TFLOP/s", flops / best / 1e12);
+    }
+}

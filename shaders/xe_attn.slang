@@ -12,70 +12,63 @@
 #include "_xe.slang"
 
 groupshared float xa_ss[AQ * 64];
-groupshared float xa_G[AQ * 96];
 groupshared half xa_sp[AQ * 64];
 groupshared float xa_sr[AQ];
-#ifdef KV8
-groupshared half xa_kv[64 * HD];
-// a chunk of nk keys/values (rows of HD) at p as half (the stored integers)
+// Q tile (AQ rows x HD halves, loaded once) and the K or V chunk (up to 64 rows x HD) as uint4 (8 halves): coop loads from
+// device memory are ~4x slower than from threadgroup memory on Xe (tests/vk_backend.rs mma_throughput)
+groupshared uint4 xa_q[AQ * (HD / 8)];
+groupshared uint4 xa_kv[64 * (HD / 8)];
+// a chunk of nk keys/values (rows of HD) at p into xa_kv (KV8: the stored integers as half)
 void xa_stage_kv(kv_t* p, uint nk, uint tid) {
-    for (uint i = tid; i < nk * HD / 4; i += TG) tgv_st4(__getAddress(xa_kv[0]), int(i), half4(*((int8_t4*) (p + i * 4))));
-}
+#ifdef KV8
+    for (uint i = tid; i < nk * HD / 8; i += TG) {
+        const int8_t4 a = *((int8_t4*) (p + i * 8)), b = *((int8_t4*) (p + i * 8 + 4));
+        xa_kv[i] = uint4(bit_cast<uint2>(half4(a)), bit_cast<uint2>(half4(b)));
+    }
+#else
+    for (uint i = tid; i < nk * HD / 8; i += TG) xa_kv[i] = *((uint4*) (p + i * 8));
 #endif
+}
+// the AQ query rows q0 + j * qstride (rows >= nq zero) into xa_q
+void xa_stage_q(half* q0, uint qstride, uint nq, uint tid) {
+    for (uint i = tid; i < AQ * (HD / 8); i += TG) {
+        const uint j = i / (HD / 8), c = i % (HD / 8);
+        xa_q[i] = j < nq ? *((uint4*) (q0 + (uint64_t) j * qstride + c * 8)) : uint4(0);
+    }
+}
+// relative bias of row r (relative-position projections at rr, NREL floats) at distance d
+float xa_relbias(float* rr, float* relb, int d) {
+    float* bp = relb + d * NREL;
+    float acc = 0.0f;
+    [unroll] for (uint i = 0; i < NREL; i += 4) acc += dot(*((float4*) (rr + i)), *((float4*) (bp + i)));
+    return acc;
+}
 
-// S[j][c] = Q[j] . K[c] for j < AQ, c < AKC into xa_ss (row stride AKC). Q row j at q0 + j * qstride (rows >= nq: zero),
-// K row c at k0 + c * HD (KV8: already staged in xa_kv). AKC 64: subgroup s -> query block s/4 x key block s%4;
-// AKC 32: subgroups 0..7 -> (s/2, s%2).
+// S[j][c] = Q[j] . K[c] for j < AQ, c < AKC into xa_ss (row stride AKC), Q from xa_q, K from xa_kv. AKC 64: subgroup s ->
+// query block s/4 x key block s%4; AKC 32: subgroups 0..7 -> (s/2, s%2).
 [ForceInline]
-void xa_qk<let AKC : int>(half* q0, uint qstride, uint nq, kv_t* k0, uint sgi, uint lane) {
+void xa_qk<let AKC : int>(uint sgi) {
     const uint nkb = AKC / 16;
     if (sgi >= 4 * nkb) return;
     const uint mq = sgi / nkb, nk = sgi % nkb;
-    const uint qn = nq > mq * 8 ? nq - mq * 8 : 0u;
     XC s = XC(0.0);
-    if (qn > 0) {
-        [unroll] for (uint d = 0; d < HD; d += 16) {
-            const XA qa = xe_x_block(q0 + (mq * 8) * qstride + d, qstride, qn, sgi, lane);
-#ifdef KV8
-            const XB kb = XB.Load<XCM>(__getAddress(xa_kv[(nk * 16) * HD + d]), HD);
-#else
-            const XB kb = xb_load_cm((half*) (k0 + (nk * 16) * HD + d), HD);
-#endif
-            s = xmma(qa, kb, s);
-        }
+    [unroll] for (uint d = 0; d < HD; d += 16) {
+        const XA qa = xa_load_tg(__getAddress(xa_q[(mq * 8) * (HD / 8) + d / 8]), HD / 8);
+        const XB kb = xb_load_tg_cm(__getAddress(xa_kv[(nk * 16) * (HD / 8) + d / 8]), HD / 8);
+        s = xmma(qa, kb, s);
     }
     s.Store<XRM>(__getAddress(xa_ss[(mq * 8) * AKC + nk * 16]), AKC);
 }
 
-// G[j][c] = R[j] . relb[dlo + c] for j < AQ, c < AGC (R row j at r0 + j * rstride; rows >= nq repeat row nq - 1)
+// o0/o1 = o0/o1 * xa_sr[row] + P.V with P = xa_sp (AQ x AKC, row stride AKC) and V = xa_kv
 [ForceInline]
-void xa_g<let AGC : int>(float* r0, uint rstride, uint nq, float* relb, int dlo, uint tid) {
-    const uint j = tid / 8;
-    float r[NREL];
-    float* rp = r0 + min(j, nq - 1) * rstride;
-    [unroll] for (uint i = 0; i < NREL; i++) r[i] = rp[i];
-    for (uint c = tid % 8; c < AGC; c += 8) {
-        float* bp = relb + (uint) (dlo + int(c)) * NREL;
-        float acc = 0.0f;
-        [unroll] for (uint i = 0; i < NREL; i++) acc += r[i] * bp[i];
-        xa_G[j * AGC + c] = acc;
-    }
-}
-
-// o0/o1 = o0/o1 * xa_sr[row] + P.V with P = xa_sp (AQ x AKC, row stride AKC), V row c at v0 + c * HD (KV8: staged)
-[ForceInline]
-void xa_pv<let AKC : int>(kv_t* v0, uint sgi, inout XC o0, inout XC o1) {
+void xa_pv<let AKC : int>(uint sgi, inout XC o0, inout XC o1) {
     const uint mq = sgi / 4, nd0 = (sgi % 4) * 2;
     [unroll] for (uint i = 0; i < 8; i++) { const float r = xa_sr[mq * 8 + i]; o0[i] = o0[i] * r; o1[i] = o1[i] * r; }
     [unroll] for (uint kk = 0; kk < AKC; kk += 16) {
         const XA p = XA.Load<XRM>(__getAddress(xa_sp[(mq * 8) * AKC + kk]), AKC);
-#ifdef KV8
-        const XB vb0 = XB.Load<XRM>(__getAddress(xa_kv[kk * HD + nd0 * 16]), HD);
-        const XB vb1 = XB.Load<XRM>(__getAddress(xa_kv[kk * HD + nd0 * 16 + 16]), HD);
-#else
-        const XB vb0 = xb_load_rm((half*) (v0 + kk * HD + nd0 * 16), HD);
-        const XB vb1 = xb_load_rm((half*) (v0 + kk * HD + nd0 * 16 + 16), HD);
-#endif
+        const XB vb0 = xb_load_tg_rm(__getAddress(xa_kv[kk * (HD / 8) + nd0 * 2]), HD / 8);
+        const XB vb1 = xb_load_tg_rm(__getAddress(xa_kv[kk * (HD / 8) + nd0 * 2 + 2]), HD / 8);
         o0 = xmma(p, vb0, o0);
         o1 = xmma(p, vb1, o1);
     }
@@ -128,6 +121,7 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
         S[jj] = 2980.9579870417283f;
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
+    xa_stage_q(qbase, NH * HD, nq, tid);
     const uint pfirst = a.p0 + t0, plast = a.p0 + t0 + nq - 1;
     uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
     kstart = kstart / AK * AK;
@@ -135,15 +129,12 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
         const uint idx = (uint) ((int) kc - a.kpos0);
         kv_t* kc0 = kbase + idx * HD;
         kv_t* vc0 = vbase + idx * HD;
-#ifdef KV8
         xa_stage_kv(kc0, AK, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_qk<AK>(qbase, NH * HD, nq, kc0, sgi, lane);
+        xa_qk<AK>(sgi);
         const int D0 = int(pfirst) - int(kc);            // dist(j, col) = D0 + j - col
         const int dlo = max(D0 - (AK - 1), 0);
         const bool bias = dlo < EXT;
-        if (bias) xa_g<AG>(rbase, NH * NREL, nq, relb, dlo, tid);
         GroupMemoryBarrierWithGroupSync();
         const bool fast = nq == AQ && D0 >= AK - 1 && (a.window == 0 || D0 + AQ - 1 < (int) a.window) && (!bias || D0 + AQ - 1 < EXT);
         float ks[4], vs[4];
@@ -156,26 +147,21 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
         }
         [unroll] for (uint jj = 0; jj < 2; jj++) {
             const uint j = sgi + 16 * jj;
+            float* rr = rbase + min(j, nq - 1) * (NH * NREL);
             float s[4];
             [unroll] for (uint q = 0; q < 4; q++) {
                 const int col = int(lane + 16 * q);
                 s[q] = xa_ss[j * AK + col] * ks[q];
                 const int d = D0 + int(j) - col;
-                if (fast) {
-                    if (bias) s[q] += xa_G[j * AG + (d - dlo)];
-                } else {
-                    if (bias && d < EXT) s[q] += xa_G[j * AG + clamp(d - dlo, 0, AG - 1)];
-                    if (!(j < nq && d >= 0 && (a.window == 0 || d < (int) a.window))) s[q] = -INFINITY;
-                }
+                if (bias && d >= 0 && d < EXT) s[q] += xa_relbias(rr, relb, d);
+                if (!fast && !(j < nq && d >= 0 && (a.window == 0 || d < (int) a.window))) s[q] = -INFINITY;
             }
             xa_softmax_row<AK>(j, s, vs, lane, M[jj], S[jj]);
         }
         GroupMemoryBarrierWithGroupSync();
-#ifdef KV8
         xa_stage_kv(vc0, AK, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_pv<AK>(vc0, sgi, o0, o1);
+        xa_pv<AK>(sgi, o0, o1);
         GroupMemoryBarrierWithGroupSync();
     }
     [unroll] for (uint jj = 0; jj < 2; jj++) { if (lane == 0) xa_sr[sgi + 16 * jj] = 1.0f / S[jj]; }
@@ -219,6 +205,7 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
         S[jj] = 2980.9579870417283f;
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
+    xa_stage_q(qbase, NH * HD, nq, tid);
     uint kstart = (window > 0 && pfirst + 1u > window) ? (pfirst + 1u - window) : 0u;
     kstart = kstart / AKP * AKP;
     for (uint kc = kstart; kc <= plast; kc += AKP) {
@@ -226,15 +213,12 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
         const uint pid = pt[bidx];
         kv_t* kblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0);
         kv_t* vblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1);
-#ifdef KV8
         xa_stage_kv(kblk, AKP, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_qk<AKP>(qbase, NH * HD, nq, kblk, sgi, lane);
+        xa_qk<AKP>(sgi);
         const int D0 = int(pfirst) - int(kc);
         const int dlo = max(D0 - (AKP - 1), 0);
         const bool bias = dlo < EXT;
-        if (bias) xa_g<AGP>(rbase, NH * NREL, nq, relb, dlo, tid);
         GroupMemoryBarrierWithGroupSync();
         float ks[2], vs[2];
         [unroll] for (uint q = 0; q < 2; q++) {
@@ -246,22 +230,21 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
         }
         [unroll] for (uint jj = 0; jj < 2; jj++) {
             const uint j = sgi + 16 * jj;
+            float* rr = rbase + min(j, nq - 1u) * (NH * NREL);
             float sc[2];
             [unroll] for (uint q = 0; q < 2; q++) {
                 const int col = int(lane + 16 * q);
                 sc[q] = xa_ss[j * AKP + col] * ks[q];
                 const int d0 = D0 + int(j) - col;
-                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_G[j * AGP + clamp(d0 - dlo, 0, AGP - 1)];
+                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_relbias(rr, relb, d0);
                 if (!(j < nq && d0 >= 0 && (window == 0 || d0 < (int) window))) sc[q] = -INFINITY;
             }
             xa_softmax_row<AKP>(j, sc, vs, lane, M[jj], S[jj]);
         }
         GroupMemoryBarrierWithGroupSync();
-#ifdef KV8
         xa_stage_kv(vblk, AKP, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_pv<AKP>(vblk, sgi, o0, o1);
+        xa_pv<AKP>(sgi, o0, o1);
         GroupMemoryBarrierWithGroupSync();
     }
     [unroll] for (uint jj = 0; jj < 2; jj++) { if (lane == 0) xa_sr[sgi + 16 * jj] = 1.0f / S[jj]; }
@@ -309,6 +292,7 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
         S[jj] = 2980.9579870417283f;
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
+    xa_stage_q(qbase, HD, nrows, tid);
     uint kstart = (window > 0 && pfirst + 1u > window) ? (pfirst + 1u - window) : 0u;
     kstart = kstart / AKP * AKP;
     for (uint kc = kstart; kc <= plast; kc += AKP) {
@@ -316,15 +300,12 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
         const uint pid = pt[bidx];
         kv_t* kblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0);
         kv_t* vblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1);
-#ifdef KV8
         xa_stage_kv(kblk, AKP, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_qk<AKP>(qbase, HD, nrows, kblk, sgi, lane);
+        xa_qk<AKP>(sgi);
         const int D0 = int(pfirst) - int(kc);
         const int dlo = max(D0 - (AKP - 1), 0);
         const bool bias = dlo < EXT;
-        if (bias) xa_g<AGP>(rbase, NREL, nrows, relb, dlo, tid);
         GroupMemoryBarrierWithGroupSync();
         float ks[2], vs[2];
         [unroll] for (uint q = 0; q < 2; q++) {
@@ -337,22 +318,21 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
         [unroll] for (uint jj = 0; jj < 2; jj++) {
             const uint r = sgi + 16 * jj;
             const uint j = r / 3u;
+            float* rr = rbase + min(r, nrows - 1u) * NREL;
             float sc[2];
             [unroll] for (uint q = 0; q < 2; q++) {
                 const int col = int(lane + 16 * q);
                 sc[q] = xa_ss[r * AKP + col] * ks[q];
                 const int d0 = D0 + int(j) - col;
-                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_G[r * AGP + clamp(d0 - dlo, 0, AGP - 1)];
+                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_relbias(rr, relb, d0);
                 if (!(r < nrows && d0 >= 0 && (window == 0 || d0 < (int) window))) sc[q] = -INFINITY;
             }
             xa_softmax_row<AKP>(r, sc, vs, lane, M[jj], S[jj]);
         }
         GroupMemoryBarrierWithGroupSync();
-#ifdef KV8
         xa_stage_kv(vblk, AKP, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_pv<AKP>(vblk, sgi, o0, o1);
+        xa_pv<AKP>(sgi, o0, o1);
         GroupMemoryBarrierWithGroupSync();
     }
     [unroll] for (uint jj = 0; jj < 2; jj++) { if (lane == 0) xa_sr[sgi + 16 * jj] = 1.0f / S[jj]; }
@@ -409,6 +389,7 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
     float M[2], S[2];
     [unroll] for (uint jj = 0; jj < 2; jj++) { M[jj] = xa_qsink[sgi + 16 * jj]; S[jj] = 2980.9579870417283f; }
     float* relb = (float*) (pc.PB + a.relbias_w);
+    xa_stage_q(qbase, HD, nq, tid);
     uint kstart = 0;
     if (a.window > 0 && min_qp + 1u > a.window) {
         const uint vis_p0 = min_qp + 1u - a.window;
@@ -417,15 +398,12 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
     for (uint kc = kstart; kc < a.pre_n; kc += AK) {
         kv_t* kc0 = kbase + (uint64_t) kc * HD;
         kv_t* vc0 = vbase + (uint64_t) kc * HD;
-#ifdef KV8
         xa_stage_kv(kc0, AK, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_qk<AK>(qbase, HD, nq, kc0, sgi, lane);
+        xa_qk<AK>(sgi);
         const int kp0 = int(a.pre_p0 + kc);
         const int dlo = max(int(min_qp) - (kp0 + AK - 1), 0);
         const bool bias = dlo < EXT;
-        if (bias && small_spread) xa_g<AG>(rbase, NREL, nq, relb, dlo, tid);
         GroupMemoryBarrierWithGroupSync();
         const bool full_chunk = kc + AK <= a.pre_n;
         const bool fast = same_pos && full_chunk && (a.window == 0 || int(min_qp) - kp0 < (int) a.window) && (!bias || int(min_qp) - kp0 < EXT);
@@ -444,31 +422,16 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
                 const int col = int(lane + 16 * q);
                 sc[q] = xa_ss[j * AK + col] * ks[q];
                 const int d = int(xa_qpos[j]) - (kp0 + col);
-                if (fast) {
-                    if (bias) sc[q] += xa_G[j * AG + (int(min_qp) - kp0 - dlo - col)];
-                } else {
-                    const bool v = j < nq && kc + uint(col) < a.pre_n && d >= 0 && (a.window == 0 || d < (int) a.window);
-                    if (bias && v && d < EXT) {
-                        if (small_spread) sc[q] += xa_G[j * AG + clamp(d - dlo, 0, AG - 1)];
-                        else {
-                            float* rp = rbase + min(j, nq - 1u) * NREL;
-                            float* bp = relb + d * NREL;
-                            float acc = 0.0f;
-                            [unroll] for (uint i = 0; i < NREL; i++) acc += rp[i] * bp[i];
-                            sc[q] += acc;
-                        }
-                    }
-                    if (!v) sc[q] = -INFINITY;
-                }
+                const bool v = fast || (j < nq && kc + uint(col) < a.pre_n && d >= 0 && (a.window == 0 || d < (int) a.window));
+                if (bias && v && d >= 0 && d < EXT) sc[q] += xa_relbias(rbase + min(j, nq - 1u) * NREL, relb, d);
+                if (!v) sc[q] = -INFINITY;
             }
             xa_softmax_row<AK>(j, sc, vs, lane, M[jj], S[jj]);
         }
         GroupMemoryBarrierWithGroupSync();
-#ifdef KV8
         xa_stage_kv(vc0, AK, tid);
         GroupMemoryBarrierWithGroupSync();
-#endif
-        xa_pv<AK>(vc0, sgi, o0, o1);
+        xa_pv<AK>(sgi, o0, o1);
         GroupMemoryBarrierWithGroupSync();
     }
     const float inv_e8 = 0.00033546262790251185f;

@@ -122,3 +122,53 @@ struct PCGridY { uint* y; };
 void k_st_grid_y(uniform PCGridY pc, uint3 tgid : SV_GroupID, uint tid : SV_GroupIndex) {
     if (tid == 0) pc.y[tgid.y] = tgid.y + 1;
 }
+
+// operand layouts: out[(m * 16 + lane) * 16 + i] = (row << 8 | col) of element i of lane `lane`, m = 0 for A (8x16),
+// 1 for B (16x16); out[(m * 16 + lane) * 16 + 15] = elements per lane
+typealias StMBl = linalg.CoopMat<half, MemoryScope.Subgroup, 16, 16, linalg.CoopMatMatrixUse.MatrixB>;
+groupshared half st_ab[16 * 16];
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(16, 1, 1)]
+void k_st_operand_layout(uniform PCLayout pc, uint tid : SV_GroupIndex) {
+    for (uint i = tid; i < 256; i += 16) st_ab[i] = half(float(((i / 16) << 4) | (i % 16)));
+    GroupMemoryBarrierWithGroupSync();
+    const StMA a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_ab[0]), 16u);
+    const StMBl b = StMBl.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_ab[0]), 16u);
+    for (uint i = 0; i < min(a.GetLength(), 15u); i++) pc.out[tid * 16 + i] = float(a[i]);
+    pc.out[tid * 16 + 15] = float(a.GetLength());
+    for (uint i = 0; i < min(b.GetLength(), 15u); i++) pc.out[(16 + tid) * 16 + i] = float(b[i]);
+    pc.out[(16 + tid) * 16 + 15] = float(b.GetLength());
+}
+
+// XMX microbenchmarks: every subgroup runs `iters` steps of 4 multiply-adds (8x16x16) into 4 accumulators.
+// mode 0: A/B in registers; 1: + a 16x16 B load from threadgroup memory per step; 2: + an 8x16 A load from device memory per step
+groupshared half st_mb[64 * 16 * 2];
+struct PCMma { half* x; float* out; uint* args; };
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_st_mma(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) {
+    const uint iters = pc.args[0], mode = pc.args[1];
+    for (uint i = tid; i < 64 * 32; i += TG) st_mb[i] = half(float(i % 7) * 0.01);
+    GroupMemoryBarrierWithGroupSync();
+    StMA a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[0]), 16u);
+    StMBl b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[256]), 16u);
+    StMC c0 = StMC(0.0), c1 = StMC(0.0), c2 = StMC(0.0), c3 = StMC(0.0);
+    const uint sg = tid / 16;
+    for (uint it = 0; it < iters; it++) {
+        if (mode == 1) b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[((it + sg) & 7) * 256]), 32u);
+        if (mode == 3 || mode == 4) a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[((it + sg) & 7) * 256]), 32u);
+        if (mode == 4) b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[((it + sg + 3) & 7) * 256]), 32u);
+        if (mode == 2) {
+            half* p = pc.x + ((gid.x * 16 + sg) & 255) * 8 * 2304 + (it % 144) * 16;
+            let l = 0; uint stride = 2304;
+            a = spirv_asm { result:$$StMA = OpCooperativeMatrixLoadKHR $p $l $stride Aligned !16; };
+        }
+        c0 = linalg.coopMatMulAdd<float, false>(a, b, c0);
+        c1 = linalg.coopMatMulAdd<float, false>(a, b, c1);
+        c2 = linalg.coopMatMulAdd<float, false>(a, b, c2);
+        c3 = linalg.coopMatMulAdd<float, false>(a, b, c3);
+    }
+    if (tid % 16 == 0 && c0[0] + c1[0] + c2[0] + c3[0] == 12345.0f) pc.out[gid.x] = 1.0f;
+}

@@ -14,10 +14,11 @@ void k_wo_post_impl<let NSG : int, let HCS : bool>(uint8_t* W, uint8_t* PB, floa
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint r0 = tgq.y * 64, t0 = (tgq.x * NSG + tgi) * 16, K = a.K, B = a.B;
     const uint nt = t0 < B ? min(16u, B - t0) : 0u;
-    uint8_t* wr[1];
-    wr[0] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) min(r0 + tid / 2, a.nrows - 1u) * a.row_bytes;
+    uint8_t* wr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++)
+        wr[c] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) min(r0 + (tid + c * NSG * 32) / 2, a.nrows - 1u) * a.row_bytes;
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile<1>((half*) (A + a.xh_off) + (uint64_t) (nt > 0 ? t0 : 0) * K, K, nt, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>((half*) (A + a.xh_off) + (uint64_t) (tgq.x * NSG * 16) * K, K, K, XE_NTG(B, tgq.x * NSG * 16, NSG), wr, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     const uint64_t branch_base = cs_branch_base(a.layer_slot, 2u, a.max_batch);
     uint* seq_cs = META + a.seq_cs_off;
@@ -56,19 +57,19 @@ struct PC_wo_post_hcs { uint8_t* W; uint8_t* PB; float* A; uint64_t _p3; half* C
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_wo_post_sg8(uniform PC_wo_post pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<8, false>(pc.W, pc.PB, pc.A, pc.CS, (half*) pc.CS, pc.a, pc.META, gid.xy, tid); }
+void k_wo_post_sg8(uniform PC_wo_post pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<8, false>(pc.W, pc.PB, pc.A, pc.CS, (half*) pc.CS, pc.a, pc.META, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_wo_post_sg4(uniform PC_wo_post pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<4, false>(pc.W, pc.PB, pc.A, pc.CS, (half*) pc.CS, pc.a, pc.META, gid.xy, tid); }
+void k_wo_post_sg4(uniform PC_wo_post pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<4, false>(pc.W, pc.PB, pc.A, pc.CS, (half*) pc.CS, pc.a, pc.META, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_wo_post_sg8_hcs(uniform PC_wo_post_hcs pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<8, true>(pc.W, pc.PB, pc.A, (float*) pc.CS, pc.CS, pc.a, pc.META, gid.xy, tid); }
+void k_wo_post_sg8_hcs(uniform PC_wo_post_hcs pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<8, true>(pc.W, pc.PB, pc.A, (float*) pc.CS, pc.CS, pc.a, pc.META, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_wo_post_sg4_hcs(uniform PC_wo_post_hcs pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<4, true>(pc.W, pc.PB, pc.A, (float*) pc.CS, pc.CS, pc.a, pc.META, gid.xy, tid); }
+void k_wo_post_sg4_hcs(uniform PC_wo_post_hcs pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_wo_post_impl<4, true>(pc.W, pc.PB, pc.A, (float*) pc.CS, pc.CS, pc.a, pc.META, xe_ysweep(gid), tid); }
 
 // ---- fused lm_head + per-chunk argmax: TG = (16 NSG tokens, LM_VSTEP x 64-row vocab chunk); part[(t, chunk)] = (max, idx)
 // (ties: the smaller index). grid (B / (16 NSG), nvch)
@@ -87,10 +88,10 @@ void k_lmhead_argmax_impl<let NSG : int>(uint8_t* W, float* A, LmHeadArgs* a, ui
     for (uint vb = 0; vb < LM_VSTEP; vb++) {
         const uint r0 = v0 + vb * 64;
         if (r0 >= a.n_vocab) break;
-        uint8_t* wr[1];
-        wr[0] = W + wbase + (uint64_t) min(r0 + tid / 2, a.n_vocab - 1u) * a.row_bytes;
+        uint8_t* wr[XE_NCH(NSG)];
+        [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) wr[c] = W + wbase + (uint64_t) min(r0 + (tid + c * NSG * 32) / 2, a.n_vocab - 1u) * a.row_bytes;
         Acc4 acc = xe_acc4_zero();
-        xe_hgemm_tile<1>((half*) (A + a.xh_off) + (uint64_t) (nt > 0 ? t0 : 0) * K, K, nt, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
+        xe_hgemm_tile2<XE_NCH(NSG)>((half*) (A + a.xh_off) + (uint64_t) (tgq.x * NSG * 16) * K, K, K, XE_NTG(B, tgq.x * NSG * 16, NSG), wr, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
         if (nt > 0) {
             [unroll] for (uint nb = 0; nb < 2; nb++) {
                 const uint idx = r0 + nb * 32 + rh * 16 + lane;
@@ -125,11 +126,11 @@ struct PC_lmhead { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3, _p4; LmHead
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_lmhead_argmax_sg8(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_argmax_impl<8>(pc.W, pc.A, pc.a, gid.xy, tid); }
+void k_lmhead_argmax_sg8(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_argmax_impl<8>(pc.W, pc.A, pc.a, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_lmhead_argmax_sg4(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_argmax_impl<4>(pc.W, pc.A, pc.a, gid.xy, tid); }
+void k_lmhead_argmax_sg4(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_argmax_impl<4>(pc.W, pc.A, pc.a, xe_ysweep(gid), tid); }
 
 // ---- lm_head over a vocab slice: part[t][rloc + r] (f32), rows vstart + rloc + r. grid (B / (16 NSG), vcount / 64)
 [ForceInline]
@@ -137,10 +138,10 @@ void k_lmhead_slice_impl<let NSG : int>(uint8_t* W, float* A, LmHeadArgs* a, uin
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint rloc = tgq.y * 64, r0 = a.vstart + rloc, t0 = (tgq.x * NSG + tgi) * 16, K = a.K, B = a.B;
     const uint nt = t0 < B ? min(16u, B - t0) : 0u;
-    uint8_t* wr[1];
-    wr[0] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) min(r0 + tid / 2, a.n_vocab - 1u) * a.row_bytes;
+    uint8_t* wr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) wr[c] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) min(r0 + (tid + c * NSG * 32) / 2, a.n_vocab - 1u) * a.row_bytes;
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile<1>((half*) (A + a.xh_off) + (uint64_t) (nt > 0 ? t0 : 0) * K, K, nt, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>((half*) (A + a.xh_off) + (uint64_t) (tgq.x * NSG * 16) * K, K, K, XE_NTG(B, tgq.x * NSG * 16, NSG), wr, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     const uint nr = min(64u, a.vcount - rloc);
     [unroll] for (uint nb = 0; nb < 2; nb++) {
@@ -158,11 +159,11 @@ void k_lmhead_slice_impl<let NSG : int>(uint8_t* W, float* A, LmHeadArgs* a, uin
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_lmhead_slice_sg8(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_slice_impl<8>(pc.W, pc.A, pc.a, gid.xy, tid); }
+void k_lmhead_slice_sg8(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_slice_impl<8>(pc.W, pc.A, pc.a, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_lmhead_slice_sg4(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_slice_impl<4>(pc.W, pc.A, pc.a, gid.xy, tid); }
+void k_lmhead_slice_sg4(uniform PC_lmhead pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_lmhead_slice_impl<4>(pc.W, pc.A, pc.a, xe_ysweep(gid), tid); }
 
 // ---- WS2P pass-0 bridge: out[t, r] = pre[t, r] + W_f16[r, :] . xh[t, :] + bias[r]. grid (B / (16 NSG), E / 64)
 [ForceInline]
@@ -170,10 +171,10 @@ void k_p0_bridge_impl<let NSG : int>(half* W, float* BIAS, float* A, P0BridgeSgA
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint r0 = tgq.y * 64, t0 = (tgq.x * NSG + tgi) * 16, B = a.B;
     const uint nt = t0 < B ? min(16u, B - t0) : 0u;
-    uint8_t* wr[1];
-    wr[0] = (uint8_t*) (W + (uint64_t) (r0 + tid / 2) * E);
+    uint8_t* wr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) wr[c] = (uint8_t*) (W + (uint64_t) (r0 + (tid + c * NSG * 32) / 2) * E);
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile<1>((half*) (A + a.xh_off) + (uint64_t) (nt > 0 ? t0 : 0) * E, E, nt, wr, 1, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>((half*) (A + a.xh_off) + (uint64_t) (tgq.x * NSG * 16) * E, E, E, XE_NTG(B, tgq.x * NSG * 16, NSG), wr, wr, 1, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     [unroll] for (uint nb = 0; nb < 2; nb++) {
         const uint r = r0 + nb * 32 + rh * 16 + lane;
@@ -193,11 +194,11 @@ struct PC_p0_bridge { half* W; float* BIAS; float* A; uint64_t _p3, _p4; P0Bridg
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_p0_bridge_sg8(uniform PC_p0_bridge pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_p0_bridge_impl<8>(pc.W, pc.BIAS, pc.A, pc.a, gid.xy, tid); }
+void k_p0_bridge_sg8(uniform PC_p0_bridge pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_p0_bridge_impl<8>(pc.W, pc.BIAS, pc.A, pc.a, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_p0_bridge_sg4(uniform PC_p0_bridge pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_p0_bridge_impl<4>(pc.W, pc.BIAS, pc.A, pc.a, gid.xy, tid); }
+void k_p0_bridge_sg4(uniform PC_p0_bridge pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_p0_bridge_impl<4>(pc.W, pc.BIAS, pc.A, pc.a, xe_ysweep(gid), tid); }
 
 // ---- persona: grouped MoE gate/up + both per-expert LoRA B terms in registers before SiTU * routing weight
 [ForceInline]
@@ -208,11 +209,14 @@ void k_moe_sg_lora_impl<let NSG : int>(uint8_t* W, float* A, MoeGemmHArgs* a, PL
     uint* tl = (uint*) (A + a.tiles_off) + tgq.x * 4;
     const uint e = tl[0], as0 = tl[1], cnt = tl[2], ts0 = tgi * 16;
     const uint nt = ts0 < cnt ? min(16u, cnt - ts0) : 0u;
-    const uint K = a.K, rr = tid / 2;
-    uint8_t* wr[1];
-    wr[0] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes + (uint64_t) ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) * a.row_bytes;
+    const uint K = a.K;
+    uint8_t* wr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) {
+        const uint rr = (tid + c * NSG * 32) / 2;
+        wr[c] = W + (uint64_t(a.w_hi) << 32 | a.w_lo) + (uint64_t) e * a.expert_bytes + (uint64_t) ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) * a.row_bytes;
+    }
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile<1>((half*) (A + a.xh_off) + (uint64_t) (as0 + (nt > 0 ? ts0 : 0)) * K, K, nt, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>((half*) (A + a.xh_off) + (uint64_t) as0 * K, K, K, min(cnt, NSG * 16u), wr, wr, a.wtype, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     half* act = (half*) (A + a.out_off);
     const bool l0 = (la.flags & 1u) != 0u, l1 = (la.flags & 2u) != 0u;
@@ -242,8 +246,8 @@ struct PC_moe_lora { uint8_t* W; uint64_t _p1; float* A; uint64_t _p3, _p4; MoeG
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_moe_sg8_lora(uniform PC_moe_lora pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_moe_sg_lora_impl<8>(pc.W, pc.A, pc.a, pc.la, pc.AD0, pc.AD1, gid.xy, tid); }
+void k_moe_sg8_lora(uniform PC_moe_lora pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_moe_sg_lora_impl<8>(pc.W, pc.A, pc.a, pc.la, pc.AD0, pc.AD1, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_moe_sg4_lora(uniform PC_moe_lora pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_moe_sg_lora_impl<4>(pc.W, pc.A, pc.a, pc.la, pc.AD0, pc.AD1, gid.xy, tid); }
+void k_moe_sg4_lora(uniform PC_moe_lora pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_moe_sg_lora_impl<4>(pc.W, pc.A, pc.a, pc.la, pc.AD0, pc.AD1, xe_ysweep(gid), tid); }

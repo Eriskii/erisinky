@@ -13,12 +13,14 @@ void k_ds_lin_q4_impl<let NSG : int>(uint8_t* W_QS, half* W_SC, half* X, half* O
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint r0 = tgq.y * 64, t0 = (tgq.x * NSG + tgi) * 16, K = a.K, T = a.T;
     const uint nt = t0 < T ? min(16u, T - t0) : 0u;
-    const uint wrow = min(r0 + tid / 2, a.N - 1u);
-    uint8_t* wr[1]; uint8_t* sr[1];
-    wr[0] = W_QS + (uint64_t) wrow * (K >> 1);
-    sr[0] = (uint8_t*) (W_SC + (uint64_t) wrow * (K >> 5));
+    uint8_t* wr[XE_NCH(NSG)]; uint8_t* sr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) {
+        const uint wrow = min(r0 + (tid + c * NSG * 32) / 2, a.N - 1u);
+        wr[c] = W_QS + (uint64_t) wrow * (K >> 1);
+        sr[c] = (uint8_t*) (W_SC + (uint64_t) wrow * (K >> 5));
+    }
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile2<1>(X + a.x_off + (uint64_t) (nt > 0 ? t0 : 0) * a.ldx, K, a.ldx, nt, wr, sr, 32, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>(X + a.x_off + (uint64_t) (tgq.x * NSG * 16) * a.ldx, K, a.ldx, XE_NTG(T, tgq.x * NSG * 16, NSG), wr, sr, 32, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     half* yo = OUT + a.out_off;
     [unroll] for (uint nb = 0; nb < 2; nb++) {
@@ -36,11 +38,11 @@ struct PC_ds_lin { uint8_t* W_QS; half* W_SC; half* X; half* OUT; uint64_t _p4; 
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_lin_q4_sg8(uniform PC_ds_lin pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_lin_q4_impl<8>(pc.W_QS, pc.W_SC, pc.X, pc.OUT, pc.a, gid.xy, tid); }
+void k_ds_lin_q4_sg8(uniform PC_ds_lin pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_lin_q4_impl<8>(pc.W_QS, pc.W_SC, pc.X, pc.OUT, pc.a, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_lin_q4_sg4(uniform PC_ds_lin pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_lin_q4_impl<4>(pc.W_QS, pc.W_SC, pc.X, pc.OUT, pc.a, gid.xy, tid); }
+void k_ds_lin_q4_sg4(uniform PC_ds_lin pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_lin_q4_impl<4>(pc.W_QS, pc.W_SC, pc.X, pc.OUT, pc.a, xe_ysweep(gid), tid); }
 
 // ---- fused gate + up + SiLU (Q4_32): out[t][cb*32 + r] = silu(G.x) * (U.x). grid (T / (16 NSG), DS_FF / 32)
 [ForceInline]
@@ -49,14 +51,16 @@ void k_ds_gate_up_silu_impl<let NSG : int>(uint8_t* G_QS, half* G_SC, uint8_t* U
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint cb = tgq.y, t0 = (tgq.x * NSG + tgi) * 16, K = a.K, T = a.T;
     const uint nt = t0 < T ? min(16u, T - t0) : 0u;
-    const uint rr = tid / 2;
-    const bool is_up = rr >= 32u;
-    const uint wrow = cb * 32u + (is_up ? rr - 32u : rr);
-    uint8_t* wr[1]; uint8_t* sr[1];
-    wr[0] = (is_up ? U_QS : G_QS) + (uint64_t) wrow * (K >> 1);
-    sr[0] = (uint8_t*) ((is_up ? U_SC : G_SC) + (uint64_t) wrow * (K >> 5));
+    uint8_t* wr[XE_NCH(NSG)]; uint8_t* sr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++) {
+        const uint rr = (tid + c * NSG * 32) / 2;
+        const bool is_up = rr >= 32u;
+        const uint wrow = cb * 32u + (is_up ? rr - 32u : rr);
+        wr[c] = (is_up ? U_QS : G_QS) + (uint64_t) wrow * (K >> 1);
+        sr[c] = (uint8_t*) ((is_up ? U_SC : G_SC) + (uint64_t) wrow * (K >> 5));
+    }
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile2<1>(X + a.x_off + (uint64_t) (nt > 0 ? t0 : 0) * a.ldx, K, a.ldx, nt, wr, sr, 32, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>(X + a.x_off + (uint64_t) (tgq.x * NSG * 16) * a.ldx, K, a.ldx, XE_NTG(T, tgq.x * NSG * 16, NSG), wr, sr, 32, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     half* yo = OUT + a.out_off;
     const uint col = cb * 32u + rh * 16 + lane;
@@ -73,11 +77,11 @@ struct PC_ds_gu { uint8_t* G_QS; half* G_SC; uint8_t* U_QS; half* U_SC; half* X;
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_gate_up_silu_q4_sg8(uniform PC_ds_gu pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_gate_up_silu_impl<8>(pc.G_QS, pc.G_SC, pc.U_QS, pc.U_SC, pc.X, pc.a, pc.OUT, gid.xy, tid); }
+void k_ds_gate_up_silu_q4_sg8(uniform PC_ds_gu pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_gate_up_silu_impl<8>(pc.G_QS, pc.G_SC, pc.U_QS, pc.U_SC, pc.X, pc.a, pc.OUT, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_gate_up_silu_q4_sg4(uniform PC_ds_gu pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_gate_up_silu_impl<4>(pc.G_QS, pc.G_SC, pc.U_QS, pc.U_SC, pc.X, pc.a, pc.OUT, gid.xy, tid); }
+void k_ds_gate_up_silu_q4_sg4(uniform PC_ds_gu pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_gate_up_silu_impl<4>(pc.G_QS, pc.G_SC, pc.U_QS, pc.U_SC, pc.X, pc.a, pc.OUT, xe_ysweep(gid), tid); }
 
 // ---- batched Markov context (BF16 RNN_W columns col_off..col_off + DS_E): OUT[t][3 RANK] = ACT[t] . W^T + (bias | FRNN_CTX)
 // grid (T / (16 NSG), 3 RANK / 64)
@@ -87,11 +91,11 @@ void k_ds_markov_ctx_impl<let NSG : int>(uint16_t* RNN_W, uint16_t* RNN_B, half*
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16, tgi = sgi / 2, rh = sgi & 1;
     const uint r0 = tgq.y * 64, t0 = (tgq.x * NSG + tgi) * 16, T = a.T;
     const uint nt = t0 < T ? min(16u, T - t0) : 0u;
-    const uint wrow = min(r0 + tid / 2, 3u * DS_RANK - 1u);
-    uint8_t* wr[1];
-    wr[0] = (uint8_t*) (RNN_W + (uint64_t) wrow * (2u * DS_RANK + 2u * DS_E) + a.col_off);
+    uint8_t* wr[XE_NCH(NSG)];
+    [unroll] for (uint c = 0; c < XE_NCH(NSG); c++)
+        wr[c] = (uint8_t*) (RNN_W + (uint64_t) min(r0 + (tid + c * NSG * 32) / 2, 3u * DS_RANK - 1u) * (2u * DS_RANK + 2u * DS_E) + a.col_off);
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile2<1>(ACT + a.x_off + (uint64_t) (nt > 0 ? t0 : 0) * DS_E, DS_E, DS_E, nt, wr, wr, 30, tid, NSG * 32, sgi, lane, acc);
+    xe_hgemm_tile2<XE_NCH(NSG)>(ACT + a.x_off + (uint64_t) (tgq.x * NSG * 16) * DS_E, DS_E, DS_E, XE_NTG(T, tgq.x * NSG * 16, NSG), wr, wr, 30, tid, NSG * 32, sgi, lane, acc);
     if (nt == 0) return;
     [unroll] for (uint nb = 0; nb < 2; nb++) {
         const uint r = r0 + nb * 32 + rh * 16 + lane;
@@ -112,11 +116,11 @@ struct PC_ds_ctx { uint16_t* RNN_W; uint16_t* RNN_B; half* ACT; float* FRNN_CTX;
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_markov_ctx_sg8(uniform PC_ds_ctx pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_markov_ctx_impl<8>(pc.RNN_W, pc.RNN_B, pc.ACT, pc.FRNN_CTX, pc.OUT, pc.a, gid.xy, tid); }
+void k_ds_markov_ctx_sg8(uniform PC_ds_ctx pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_markov_ctx_impl<8>(pc.RNN_W, pc.RNN_B, pc.ACT, pc.FRNN_CTX, pc.OUT, pc.a, xe_ysweep(gid), tid); }
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_ds_markov_ctx_sg4(uniform PC_ds_ctx pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_markov_ctx_impl<4>(pc.RNN_W, pc.RNN_B, pc.ACT, pc.FRNN_CTX, pc.OUT, pc.a, gid.xy, tid); }
+void k_ds_markov_ctx_sg4(uniform PC_ds_ctx pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_ds_markov_ctx_impl<4>(pc.RNN_W, pc.RNN_B, pc.ACT, pc.FRNN_CTX, pc.OUT, pc.a, xe_ysweep(gid), tid); }
 
 // ---- Q8_32 fused Markov projection + base logits + fold bias: register argmax over 1024 vocab rows per threadgroup
 // (16 tiles of 64) for 64 streams. grid (B / 64, n_vocab / 1024), 128 threads
@@ -136,12 +140,14 @@ void k_ds_markov_argmax_q8_sg4(uniform PC_ds_markov pc, uint3 gid : SV_GroupID, 
     uint bi[16];
     [unroll] for (uint i = 0; i < 16; i++) { bv[i] = -INFINITY; bi[i] = 0x7fffffffu; }
     for (uint r0 = c0; r0 < c1; r0 += 64) {
-        const uint wrow = min(r0 + tid / 2, a.n_vocab - 1u);
         uint8_t* wr[1]; uint8_t* sr[1];
-        wr[0] = (uint8_t*) (pc.FOLD_QS + (uint64_t) wrow * DS_RANK);
-        sr[0] = (uint8_t*) (pc.FOLD_SC + (uint64_t) wrow * (DS_RANK / 32u));
+        [unroll] for (uint c = 0; c < 1; c++) {
+            const uint wrow = min(r0 + (tid + c * 128) / 2, a.n_vocab - 1u);
+            wr[c] = (uint8_t*) (pc.FOLD_QS + (uint64_t) wrow * DS_RANK);
+            sr[c] = (uint8_t*) (pc.FOLD_SC + (uint64_t) wrow * (DS_RANK / 32u));
+        }
         Acc4 acc = xe_acc4_zero();
-        xe_hgemm_tile2<1>(pc.LATENT_H + (uint64_t) (nt > 0 ? t0 : 0) * DS_RANK, DS_RANK, DS_RANK, nt, wr, sr, 33, tid, 128, sgi, lane, acc);
+        xe_hgemm_tile2<1>(pc.LATENT_H + (uint64_t) (gid.x * 64u) * DS_RANK, DS_RANK, DS_RANK, XE_NTG(B, gid.x * 64u, 4), wr, sr, 33, tid, 128, sgi, lane, acc);
         if (nt > 0) {
             [unroll] for (uint nb = 0; nb < 2; nb++) {
                 const uint idx = r0 + nb * 32 + rh * 16 + lane;
@@ -187,12 +193,14 @@ void k_ds_markov_slice_q8_sg4(uniform PC_ds_markov pc, uint3 gid : SV_GroupID, u
     const uint r_loc = gid.y * 64, r0 = a.vstart + r_loc;
     const uint t0 = (gid.x * 4u + tgi) * 16u, B = a.B;
     const uint nt = t0 < B ? min(16u, B - t0) : 0u;
-    const uint wrow = min(r0 + tid / 2, a.n_vocab - 1u);
     uint8_t* wr[1]; uint8_t* sr[1];
-    wr[0] = (uint8_t*) (pc.FOLD_QS + (uint64_t) wrow * DS_RANK);
-    sr[0] = (uint8_t*) (pc.FOLD_SC + (uint64_t) wrow * (DS_RANK / 32u));
+    [unroll] for (uint c = 0; c < 1; c++) {
+        const uint wrow = min(r0 + (tid + c * 128) / 2, a.n_vocab - 1u);
+        wr[c] = (uint8_t*) (pc.FOLD_QS + (uint64_t) wrow * DS_RANK);
+        sr[c] = (uint8_t*) (pc.FOLD_SC + (uint64_t) wrow * (DS_RANK / 32u));
+    }
     Acc4 acc = xe_acc4_zero();
-    xe_hgemm_tile2<1>(pc.LATENT_H + (uint64_t) (nt > 0 ? t0 : 0) * DS_RANK, DS_RANK, DS_RANK, nt, wr, sr, 33, tid, 128, sgi, lane, acc);
+    xe_hgemm_tile2<1>(pc.LATENT_H + (uint64_t) (gid.x * 64u) * DS_RANK, DS_RANK, DS_RANK, XE_NTG(B, gid.x * 64u, 4), wr, sr, 33, tid, 128, sgi, lane, acc);
     if (nt == 0) return;
     [unroll] for (uint nb = 0; nb < 2; nb++) {
         const uint rl = r_loc + nb * 32 + rh * 16 + lane, r = a.vstart + rl;
