@@ -4,7 +4,7 @@ use crate::engine::Engine;
 use crate::metal::CmdBuf;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::MTLCommandBuffer;
+use crate::metal::MTLCommandBuffer;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

@@ -1,23 +1,17 @@
 //! Exercise a paired gate/forget epilogue on the actual device without model weights.
 use super::{CtrlGfArgs, CtrlGfJob, E};
-use crate::metal::{Enc, Gpu};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus};
+use crate::metal::{cmd_completed, Enc, Gpu, MTLBuffer, MTLCommandBuffer};
 
 #[test]
-#[ignore = "requires a Metal 4 GPU"]
+#[cfg_attr(target_os = "macos", ignore = "requires a Metal 4 GPU")]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires a GPU or INK_BACKEND=emu")]
 fn paired_controller_matches_cpu_on_ragged_tile() {
     // 19 tokens exercise both token rows in M4 registers, plus a partial second SIMD tile.
     const TOKENS: usize = 19;
     const CHANNELS: usize = 32;
     const RANK: usize = 64;
-    let gpu = Gpu::new(
-        concat!(
-            include_str!("../kernels.metal"),
-            "\n",
-            include_str!("../prefill.metal")
-        ),
-        &["k_ctrl_gf4"],
-    );
+    // The stock geometry: the same source that the engine and the emulator build.
+    let gpu = Gpu::new(&crate::klibs::main_src(128, 1152, false), &["k_ctrl_gf4"]);
     let params = gpu.buffer(2 * CHANNELS * RANK * 2);
     let act = gpu.buffer(TOKENS * (RANK / 2 + 3 * E) * 4);
     let u = TOKENS * RANK / 2;
@@ -67,7 +61,7 @@ fn paired_controller_matches_cpu_on_ragged_tile() {
     enc.end();
     cb.commit();
     cb.waitUntilCompleted();
-    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+    assert!(cmd_completed(&cb));
     for tok in 0..TOKENS {
         for row in 0..CHANNELS {
             let expected = 0.25 * (1.0 - forget(row, tok).tanh()) + 0.75 * gain(row, tok).tanh();
@@ -86,7 +80,8 @@ fn paired_controller_matches_cpu_on_ragged_tile() {
 }
 
 #[test]
-#[ignore = "requires a Metal 4 GPU"]
+#[cfg_attr(target_os = "macos", ignore = "requires a Metal 4 GPU")]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires a GPU or INK_BACKEND=emu")]
 fn attention_matches_cpu_across_two_key_tiles() {
     use super::{AttnBArgs, HD, NH, NREL};
     use crate::kv_share::f32_to_f16;
@@ -95,14 +90,8 @@ fn attention_matches_cpu_across_two_key_tiles() {
     // of the second tile force the kernel to rescale the first tile per row.
     const QUERIES: usize = 19;
     const CAP: usize = 128;
-    let gpu = Gpu::new(
-        concat!(
-            include_str!("../kernels.metal"),
-            "\n",
-            include_str!("../prefill.metal")
-        ),
-        &["k_attn_h"],
-    );
+    // The stock geometry: the same source that the engine and the emulator build.
+    let gpu = Gpu::new(&crate::klibs::main_src(128, 1152, false), &["k_attn_h"]);
     let params = gpu.buffer_with(&vec![0; 128 * NREL * 4]);
     let rp = QUERIES * NH * HD / 2;
     let sink = rp + QUERIES * NH * NREL;
@@ -146,7 +135,7 @@ fn attention_matches_cpu_across_two_key_tiles() {
     enc.end();
     cb.commit();
     cb.waitUntilCompleted();
-    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+    assert!(cmd_completed(&cb));
     for row in 0..QUERIES {
         let mass = (row + 1) as f32 * query(row).exp();
         for dim in 0..HD {

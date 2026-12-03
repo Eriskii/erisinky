@@ -15,7 +15,7 @@ use crate::engine::{
     TOPK,
 };
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 

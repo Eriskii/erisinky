@@ -10,7 +10,7 @@ use crate::multistream::{json_escape, parse_json, JVal};
 use crate::sampler::Sampler;
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

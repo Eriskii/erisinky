@@ -12,7 +12,7 @@ use crate::tokenizer::Tokenizer;
 use crate::ws_edit::{
     f32_to_f16, solve_procrustes, solve_ridge_ex, ReplaceMeBridge, WsPatch,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::path::Path;
 use std::time::Instant;
 

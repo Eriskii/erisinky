@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -860,15 +860,9 @@ impl Engine {
         }
         let geom = ModelGeom { nexp, ff, n_phys, n_pass, loop_start, loop_end, block_size, n_slot, n_full, n_swa, is_varloop };
 
-        let src = format!(
-            "#define NEXP {nexp}\n#define FF {ff}\n{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            if kv8 { "#define KV8 1\n" } else { "" },
-            include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"),
-            include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"),
-            include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal")
-        );
-        let kvb = if kv8 { 1 } else { 2 };
+        let src = crate::klibs::main_src(nexp, ff, kv8);
         let gpu = Gpu::new(&src, KERNELS);
+        let kvb = if kv8 { 1 } else { 2 };
         let w = gpu.buffer_nocopy(g.map, g.map_len);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
@@ -899,7 +893,7 @@ impl Engine {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            crate::platform::set_nocache(std::os::fd::AsRawFd::as_raw_fd(&file));
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
@@ -2401,7 +2395,7 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 32);
             e.end(); cb.commit(); cb.waitUntilCompleted();
-            if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed { return false; }
+            if !crate::metal::cmd_completed(&cb) { return false; }
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 32 * 64) };
             for t in 0..32 {
                 if o[t * 64 + 63] != 32 { return false; }
@@ -2424,7 +2418,7 @@ impl Engine {
             e.pso(&self.gpu.pso("k_layout_att")); e.bytes(&out_off, 5);
             e.dispatch((1, 1, 1), 256);
             e.end(); cb.commit(); cb.waitUntilCompleted();
-            if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed { return false; }
+            if !crate::metal::cmd_completed(&cb) { return false; }
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 256 * 64) };
             for t in 0..256 {
                 if o[t * 64 + 63] != 16 { return false; }
@@ -2778,11 +2772,10 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
-                 self.gpu.dev.name(),
-                 self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
-                 self.gpu.dev.maxBufferLength() as f64 / (1u64 << 30) as f64);
+                 self.gpu.device_name(),
+                 self.gpu.working_set() as f64 / (1u64 << 30) as f64,
+                 self.gpu.max_buffer_len() as f64 / (1u64 << 30) as f64);
         self.ensure_batch(512);
         let b = self.ba.get();
         let h = self.act.borrow().contents().as_ptr() as *mut u16;

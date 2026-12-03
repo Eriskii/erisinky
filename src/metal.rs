@@ -4,6 +4,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
+pub use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -111,7 +112,42 @@ impl Gpu {
     }
 
     pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
+
+    // ---- portable device API (the same methods exist on the CUDA / ROCm backend, see gpu/mod.rs)
+
+    /// Buffer in GPU memory. Apple Silicon has one memory, so this is `buffer`.
+    pub fn buffer_dev(&self, len: usize) -> Buf { self.buffer(len) }
+    /// Copy from a buffer to host memory.
+    pub fn read(&self, b: &Buf, off: usize, dst: &mut [u8]) {
+        assert!(off + dst.len() <= b.length());
+        unsafe { std::ptr::copy_nonoverlapping((b.contents().as_ptr() as *const u8).add(off), dst.as_mut_ptr(), dst.len()); }
+    }
+    /// Copy host memory into a buffer.
+    pub fn write(&self, b: &Buf, off: usize, src: &[u8]) {
+        assert!(off + src.len() <= b.length());
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), (b.contents().as_ptr() as *mut u8).add(off), src.len()); }
+    }
+    pub fn device_name(&self) -> String { self.dev.name().to_string() }
+    /// (total, free) bytes the GPU can use
+    pub fn device_mem(&self) -> (usize, usize) {
+        let t = self.dev.recommendedMaxWorkingSetSize() as usize;
+        (t, t.saturating_sub(self.dev.currentAllocatedSize() as usize))
+    }
+    pub fn max_buffer_len(&self) -> usize { self.dev.maxBufferLength() as usize }
+    pub fn working_set(&self) -> usize { self.dev.recommendedMaxWorkingSetSize() as usize }
+    /// CPU and GPU share one memory
+    pub fn unified(&self) -> bool { true }
+    /// The same question before any kernel library exists.
+    pub fn device_unified() -> bool { true }
+    pub fn has_kernel(&self, name: &str) -> bool { self.lib.newFunctionWithName(&NSString::from_str(name)).is_some() }
+    /// wait for all committed work (Metal: callers wait on their command buffers)
+    pub fn sync(&self) {}
+    /// per-kernel timing of the CUDA / ROCm driver; nothing to do on Metal (use Instruments)
+    pub fn prof_mark(&self, _label: &str) {}
 }
+
+/// true if the command buffer ran to completion without an error (call after `waitUntilCompleted`)
+pub fn cmd_completed(cb: &CmdBuf) -> bool { cb.status() == MTLCommandBufferStatus::Completed }
 
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,

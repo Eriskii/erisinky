@@ -8,7 +8,7 @@
 
 use crate::engine::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -294,7 +294,7 @@ impl PagedKvPool {
     pub fn try_new(gpu: &Gpu, kvb: usize, init_swa: usize, init_full: usize, max_kv_bytes: usize) -> Result<PagedKvPool, String> {
         let init_swa = init_swa.max(1);
         let init_full = init_full.max(1);
-        let max_buf = gpu.dev.maxBufferLength() as usize;
+        let max_buf = gpu.max_buffer_len();
         let swa_bytes = init_swa * Self::swa_page_bytes(kvb);
         let full_bytes = init_full * Self::full_page_bytes(kvb);
         if swa_bytes > max_buf {
@@ -325,7 +325,7 @@ impl PagedKvPool {
 
     /// Ensure at least `need_swa` and `need_full` free pages exist within `max_kv_bytes`. GPU MUST be idle if growth occurs.
     pub fn ensure_free(&mut self, gpu: &Gpu, need_swa: usize, need_full: usize, max_kv_bytes: usize) {
-        let max_buf = gpu.dev.maxBufferLength() as usize;
+        let max_buf = gpu.max_buffer_len();
         let spb = Self::slot_page_bytes(self.kvb);
         if self.swa_free.len() < need_swa {
             let pb = N_SWA * spb;
@@ -487,7 +487,7 @@ impl<'a> BatchEngine<'a> {
     /// Compute a safe hard memory cap for BatchEngine working GPU memory (KV + CS + Act + Meta).
     /// Always leaves generous unified-memory headroom below Metal's recommendedMaxWorkingSetSize so macOS can NEVER OOM.
     pub fn safe_mem_limit(eng: &Engine, requested_gb: Option<f64>) -> usize {
-        let rec = eng.gpu.dev.recommendedMaxWorkingSetSize() as usize;
+        let rec = eng.gpu.working_set();
         let weights = eng.g.file_len as usize + eng.pb.length();
         // Absolute hard ceiling: leave at least 6 GiB below recommendedMaxWorkingSetSize
         let hard_ceil = rec.saturating_sub(weights + (6usize << 30)).max(512usize << 20);

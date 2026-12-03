@@ -14,7 +14,7 @@ use crate::engine::*;
 use crate::gguf::{T_BF16, T_Q6_K};
 use crate::metal::*;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -106,25 +106,43 @@ struct RusageInfoV4 {
     ri_runnable_time: u64,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
 }
 
-/// Current macOS process physical memory footprint in bytes (via `proc_pid_rusage(RUSAGE_INFO_V4)`).
+/// Current process physical memory footprint in bytes (macOS: `proc_pid_rusage(RUSAGE_INFO_V4)`; Linux: resident set).
 pub fn proc_phys_footprint_bytes() -> u64 {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 { info.ri_phys_footprint } else { 0 }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = RusageInfoV4::default();
+        let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
+        if rc == 0 { info.ri_phys_footprint } else { 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = RusageInfoV4::default(); crate::platform::phys_footprint() }
 }
 
 /// Returns `(phys_footprint, lifetime_max_phys_footprint, disk_bytes_read, disk_bytes_written)`.
 pub fn proc_rusage_summary() -> (u64, u64, u64, u64) {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 {
-        (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
-    } else {
-        (0, 0, 0, 0)
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = RusageInfoV4::default();
+        let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
+        if rc == 0 {
+            (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Linux: /proc/self/status (VmHWM) and /proc/self/io
+        let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let hwm = st.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+        let f = |k: &str| io.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        (crate::platform::phys_footprint(), hwm, f("read_bytes:"), f("write_bytes:"))
     }
 }
 
@@ -140,9 +158,9 @@ fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
         .truncate(true)
         .open(&path)
         .map_err(|e| format!("open nocache temp file {}: {e}", path.display()))?;
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    let ok = crate::platform::set_nocache(file.as_raw_fd());
     let _ = std::fs::remove_file(&path); // immediately unlinked: guaranteed cleanup on exit/crash
-    if rc < 0 {
+    if !ok {
         return Err(format!("fcntl(F_NOCACHE) failed on {}", path.display()));
     }
     Ok(file)
@@ -164,7 +182,7 @@ impl MemGuard {
     }
     pub fn try_alloc(&mut self, gpu: &Gpu, bytes: usize, tag: &str) -> Result<Buf, String> {
         let req = bytes.max(16);
-        let max_buf = gpu.dev.maxBufferLength() as usize;
+        let max_buf = gpu.max_buffer_len();
         if req > max_buf {
             return Err(format!(
                 "buffer `{tag}` ({:.2} GiB) exceeds Metal maxBufferLength ({:.2} GiB)",

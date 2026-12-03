@@ -18,7 +18,7 @@ use crate::spec::{
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -487,7 +487,7 @@ impl DSpark {
             ));
         }
         let t0 = Instant::now();
-        let psos = eng.gpu.compile_lib(include_str!("dspark.metal"), DSPARK_KERNELS);
+        let psos = eng.gpu.compile_lib(crate::klibs::dspark_src(), DSPARK_KERNELS);
         let use_q4 = use_q8;
         let use_fold_q4 = use_q4 && !fold_q8;
         let mut st = SafeTensorsFile::open(path)?;
