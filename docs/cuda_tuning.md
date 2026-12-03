@@ -543,6 +543,29 @@ Before this round a pool above 65,536 tokens was in the slow case on this card (
 For this card the pool is the better place for a long context than the dense engine: at 30k tokens it decodes at 98
 against 72 tokens/s and holds the K/V in a quarter of the memory.
 
+### Cards with 16 and 24 GB
+
+One pass with the build of this round on an RTX 4090 (24 GB, secure cloud, 32-core host), against the paths of the
+start of the round on the same card (`INK_NO_MARKS=1 INK_GRAPH=0 INK_GPU_SAMPLE=0`, and for cartridges
+`INK_IKV_GPU_DECODE=0 INK_SPARSE_DENSE_CTX=0`). No 16 GB card could be rented that day; the rows "16 GB budget" are
+the RTX 4090 with `INK_VRAM=15`, which limits what the engine uses and not what the card is.
+
+| What | Before | Now |
+|---|---:|---:|
+| Q2_K, exact decode, short context, greedy | 162.6 tokens/s | 177.0 tokens/s |
+| Q2_K, exact decode with sampling | not measured there | 174.2 tokens/s |
+| Q2_K, 133 cartridges (257,555 tokens): mount / time to first token | 4,050 / 4,309 ms | 382 / 639 ms |
+| Q2_K, decode with those 257,586 tokens mounted | 111.3 tokens/s | 116.0 tokens/s |
+| Q2_K, one cartridge of 29,399 tokens: mount / time to first token / decode | not measured there | 70 ms / 264 ms / 129.4 tokens/s |
+| Q2_K, 16 GB budget: exact decode short; 257,586 tokens mounted | not measured | 177.1; 116.7 tokens/s (every expert resident) |
+| Stock `Q4_K_M`, exact decode, short context | 116.8 tokens/s | 124.8 tokens/s |
+| Stock `Q4_K_M`, 16 GB budget (85% of its experts) | not measured | 56.6 tokens/s |
+
+The hashes, the verify check, `check-spec` and the pool hash after the mount are the ones of the 12 GB card; the
+sampled text for seed 7 is the same on both cards. A cartridge packed on either card has the same hash.
+The stock model on 16 GB is in the slow case (see "all or nothing" above); the Q2_K model is not, up to a pool of
+262,144 tokens.
+
 ### What was measured first
 
 - **The two steps "in flight" never overlapped.** `Session::generate` keeps two decode steps in the queue so that the
@@ -614,6 +637,17 @@ against 72 tokens/s and holds the K/V in a quarter of the memory.
   slower (more registers per thread): 127.9 -> 119.8 tokens/s. With 5 steps: no change in the total.
 - **`k_mv` without the Q2_K and Q3_K paths** (a kernel with fewer branches): no change.
 - **`k_attn_combine` merged into `k_attn`** (`INK_FUSE_COMB=1`, 48 launches fewer per token): 127.9 -> 126.8.
+- **An fp16 sliding-window pool instead of the tiered one** (`use_tiered_swa: false`): 96.6 -> 93.5 tokens/s at 63k
+  tokens, 93.9 -> 90.7 at 120k.
+
+Measured and left as a switch, because it changes the answer: **fewer full-attention pages on the GPU**
+(`INK_IKV_HOT_PAGES=N` of `inkling-ikv`). A page the scorer selects that is not on the GPU is attended through its
+summary. With 1,024 of 4,104 pages, 258k tokens decode at 90.5 tokens/s with 9.4 GiB in use (87.4 and 11.0 GiB with
+all pages), and the mount takes 3.9 s instead of 0.8. On a budget of 9.5 GiB (a 12 GB card with a desktop on it) and
+a pool of 131,072 tokens it is the difference between 87% of the experts at 57 tokens/s and all of them at 96.
+
+What the residency checks cost when nothing is missing (`INK_XALL=0`: checks in every kernel, no marks, no graphs):
+128.4 -> 102.1 tokens/s. The rest of the way down to 56 with experts missing is faults.
 
 ### Where the time goes now
 
@@ -641,14 +675,58 @@ of the 8 full-attention visits (0.9 to 1.2 ms), page scoring (0.3 ms at 29k, 1.2
 Around a mount, two small prefills now cost more than the mount: the system prompt of 14 tokens 176 ms (99 ms in
 kernels, 85 ms in the host with 8 host pointers into shared buffers), the question of 17 tokens 132 ms (578 waits).
 
+### What was run, and what was not
+
+Run on the RTX 4070 Ti with the Q2_K model, with the result stated in this section:
+
+- Exact decode, greedy and sampled (temperature 1.0, top-k 64, top-p 0.95), 256 and 1,024 tokens; prefill of 23 and
+  2,394 tokens; the dense engine at 33k tokens. Logit hashes of decode and prefill; text of 200 tokens against the
+  old path (greedy, seeds 7 and 8).
+- The verify path check (32 positions in batches of 8), fast mode (`--turbo ws3p`, `run` with its defaults),
+  `check-spec` on dense and sparse.
+- `inkling-ikv read --sparse` with 1, 43, 64 and 133 cartridges; pools of 65,536, 131,072, 196,608 and 262,144
+  tokens; budgets of 9.5 and 10 GiB (`INK_VRAM`). Pool and sliding-window hashes with the CPU decoder against the
+  kernels. The CPU decoder with a scratch space smaller than the cartridge (slices): the same hashes.
+- `inkling-ikv check`, `read --ikv` (dense), `pack`, `pack-list`; `bench-256k` with one stream.
+- The stock model with a pool of 57% of its experts (fault path): hash and speed.
+- The emulator build of every library and its self-test, and NVRTC on the self-test library
+  (`tools/modal_emu_check.py`).
+
+Run on the RTX 4090: the one pass of "Cards with 16 and 24 GB".
+
+Not run:
+
+- **Metal.** Nothing of this round ran on an Apple GPU. The new kernels are compiled for CUDA / ROCm only, the
+  sampler on the device and the memory account are switched on only for a GPU with memory of its own, and the
+  macOS build was type-checked; the Metal paths should be as they were.
+- **ROCm / HIP.** Marks and graphs are off there (waits are for the whole stream, as before). The new kernels
+  (sampler, cartridge pages, sliding-window tail) would be used; they compile in the emulator, they did not run
+  on an AMD card.
+- **A real 16 GB card**, and any 12 GB card other than the RTX 4070 Ti.
+- **The harness** (`inkling-ikv` TUI and worker). `read --sparse` sets up its pool the same way, and
+  `set_sparse_reserve` is called when the harness starts sparse; a session did not run.
+- **Cartridges of the other codecs** (fp16, WHT-K3V2). They take the CPU decoder; the slice path for long ones
+  ran only with WHT-KV4 cartridges forced onto it.
+- **8-bit dense K/V** (`--kv8`): the sliding-window tail is decoded on the CPU there.
+- **Several streams** in a pool or in the batched engine with marks and graphs; `--kv-disk`.
+- **The sampler on the device with other settings:** top-k above 64 falls back to the host sampler (not run);
+  other temperatures and top-p values, LoopCD, and a stop at an end-of-sequence token in a sampled run were not
+  checked one by one.
+- **A context that outgrows the memory account:** a system prompt longer than the dense context that was set aside
+  for a pool session (16,384 tokens, or 4,096 after the automatic fit) takes managed memory beyond the account;
+  what that costs was not measured.
+
 ### Next, in order
 
-1. The build of this round on a card with 16 to 24 GB: decode at 258k tokens there (108 tokens/s on the RTX 4090
-   before this round), the graph gain on a card with twice the bandwidth.
-2. The two small prefills around a mount (above).
-3. Decode with a pool: the tiered sliding-window attention.
+1. The two small prefills around a mount (above): with a mount of 70 to 170 ms they are most of the time to the
+   first token.
+2. The slow case: a card that misses a few experts loses half its speed. Softer forms: fewer pages on the GPU by
+   choice of the engine (it changes the answer, see above), or kernels that check residency only for the experts
+   of the step.
+3. Decode with a pool: the tiered sliding-window attention (1.2 ms per token against 0.45 for the dense form).
 4. Bytes per token on 12 GB cards: a question for the model (dense matrices and output head below Q4_K / Q6_K).
 5. Fast mode: at 101 tokens/s against 128 for exact decode it is not worth using on this card either.
+6. The items of "Not run" that matter to a user: the harness, a real 16 GB card, Metal.
 
 ## How to measure
 
