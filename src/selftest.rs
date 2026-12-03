@@ -428,6 +428,45 @@ pub fn bench_mm() -> bool {
     bad == 0
 }
 
+/// `inkling bench-launch`: what one kernel launch costs when many are queued and waited for once, for empty kernels of
+/// several sizes and for kernels with a known amount of register work or of memory reads per thread.
+pub fn bench_launch() -> bool {
+    let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let n = env("INK_BENCH_N", 2000);
+    let gpu = Gpu::new(src(), &[]);
+    let t = T { gpu: &gpu };
+    let o = t.zeros(4096);
+    const NI: usize = 1 << 24;                                    // 64 MiB of input: larger than the cache of the device
+    let inp = t.zeros(NI * 4);
+    println!("bench-launch on {}: {n} launches in one command buffer, then one wait", gpu.device_name());
+    println!("  {:>12} {:>8} {:>14} {:>12} | {:>14} {:>16}", "threadgroups", "threads", "multiply-adds", "floats read", "us per launch", "ns per thread");
+    let cases: &[(usize, usize, u32, u32)] = &[
+        (1, 32, 0, 0), (1, 128, 0, 0), (64, 128, 0, 0), (512, 128, 0, 0), (2048, 128, 0, 0), (16384, 128, 0, 0),
+        (2048, 128, 100, 0), (2048, 128, 1000, 0), (128, 128, 16000, 0),        // the last two: the same work in 16 times fewer threads
+        (2048, 128, 0, 12), (512, 128, 0, 48), (128, 128, 0, 192), (128, 32, 0, 768),      // 12.6 MB read per launch each
+    ];
+    for &(tgs, tg, work, reads) in cases {
+        let args = StArgs { n: NI as u32, a: work, b: reads, c: 0 };
+        let run = |count: usize| {
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+            e.pso(&gpu.pso("st_launch"));
+            e.buf(&o, 0, 0); e.buf(&inp, 0, 1);
+            for _ in 0..count { e.bytes(&args, 5); e.dispatch((tgs, 1, 1), tg); e.barrier(); }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+        };
+        run(20);
+        let count = if (tgs * tg) as u64 * (work as u64 + 40 * reads as u64 + 10) > 400_000_000 { n / 10 } else { n }.max(10);
+        let t0 = std::time::Instant::now();
+        run(count);
+        let dt = t0.elapsed().as_secs_f64() / count as f64;
+        println!("  {tgs:>12} {tg:>8} {work:>14} {reads:>12} | {:>14.2} {:>16.2}", dt * 1e6, dt * 1e9 / (tgs * tg) as f64);
+    }
+    true
+}
+
 /// `inkling gpu-selftest`: print the results, return true if all passed.
 pub fn main() -> bool {
     let gpu = Gpu::new(src(), &[]);

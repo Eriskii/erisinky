@@ -115,6 +115,10 @@ pub struct CudaDrv {
     prof: bool,
     prof_tab: RefCell<HashMap<u64, (u64, f64, u64)>>,
     prof_t0: Cell<Option<std::time::Instant>>,
+    /// INK_GPU_HOST=1: where the host thread spends its time. [launch calls, waits for the queue, staging copies, read-backs] in ns,
+    /// then the launch count and the wait count at the last mark
+    host: bool,
+    host_ns: Cell<[u64; 6]>,
     /// debug mode: live allocations (address -> (bytes, CPU-visible)), allocations the probe kernel has read, the
     /// description of the launch that runs now
     allocs: RefCell<std::collections::BTreeMap<u64, (usize, bool)>>,
@@ -333,6 +337,7 @@ impl CudaDrv {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
+            host: std::env::var("INK_GPU_HOST").is_ok(), host_ns: Default::default(),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
@@ -418,7 +423,9 @@ impl CudaDrv {
     }
     pub fn d2h(&self, dev: u64, dst: &mut [u8]) {
         if dst.is_empty() { return; }
+        let t0 = self.host_now();
         check(self.vendor, "copy from the device", unsafe { (self.api.d2h)(dst.as_mut_ptr() as *mut c_void, dev, dst.len()) });
+        self.host_add(3, t0);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -550,8 +557,15 @@ impl CudaDrv {
     // ---------------------------------------------------------------------------------------
     // launches
     // ---------------------------------------------------------------------------------------
+    #[inline] fn host_add(&self, k: usize, t0: Option<std::time::Instant>) {
+        if let Some(t) = t0 { let mut h = self.host_ns.get(); h[k] += t.elapsed().as_nanos() as u64; self.host_ns.set(h); }
+    }
+    #[inline] fn host_now(&self) -> Option<std::time::Instant> { if self.host { Some(std::time::Instant::now()) } else { None } }
+
     fn stream_sync(&self) {
+        let t0 = self.host_now();
         let rc = unsafe { (self.api.stream_sync)(self.stream) };
+        self.host_add(1, t0);
         check(self.vendor, "stream synchronize (a kernel failed)", rc);
     }
 
@@ -559,6 +573,19 @@ impl CudaDrv {
     /// Each launch is timed from the call to the end of the kernel, so a kernel with many short launches shows the
     /// cost of a launch (see the `avg` column), not only GPU work.
     pub fn prof_mark(&self, label: &str) {
+        if self.host {
+            self.stream_sync();
+            let wall = self.prof_t0.replace(Some(std::time::Instant::now())).map_or(0.0, |t| t.elapsed().as_secs_f64());
+            let (h, st) = (self.host_ns.get(), self.stats.get());
+            self.host_ns.set([0, 0, 0, 0, st.launches + st.replayed, st.syncs]);
+            if !label.is_empty() {
+                let ms = |k: usize| h[k] as f64 / 1e6;
+                let n = st.launches + st.replayed - h[4];
+                eprintln!("[host] {label}: {:.1} ms wall | {n} launches: {:.1} ms in the launch calls ({:.2} us each) | {} waits: {:.1} ms | staging copies {:.1} ms | read-backs {:.1} ms | rest of the host {:.1} ms",
+                          wall * 1e3, ms(0), h[0] as f64 / 1e3 / n.max(1) as f64, st.syncs - h[5], ms(1), ms(2), ms(3), wall * 1e3 - ms(0) - ms(1) - ms(2) - ms(3));
+            }
+            return;
+        }
         if !self.prof { return; }
         self.stream_sync();
         let wall = self.prof_t0.replace(Some(std::time::Instant::now())).map_or(0.0, |t| t.elapsed().as_secs_f64());
@@ -647,7 +674,9 @@ impl CudaDrv {
         }
         let mut arg: u64 = bind;
         let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
+        let t0 = self.host_now();
         let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+        self.host_add(0, t0);
         if rc != 0 || self.debug {
             // INK_GPU_DEBUG=1: wait after every launch, so a kernel that fails is named (slow)
             let rc2 = if rc == 0 { unsafe { (self.api.stream_sync)(self.stream) } } else { 0 };
@@ -708,7 +737,9 @@ impl CudaDrv {
         // bind blocks, and nothing waits for kernels that still run. The region stays unchanged until the next sync.
         let host = unsafe { self.ring_host.get().0.add(used) };
         unsafe { std::ptr::copy_nonoverlapping(stage.as_ptr() as *const u8, host, stage.len() * 8); }
+        let t0 = self.host_now();
         check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(base, host as *const c_void, stage.len() * 8, self.stream) });
+        self.host_add(2, t0);
         self.ring.set((ring, size, used + need));
         let mut st = self.stats.get();
         st.staged_bytes += need as u64;
