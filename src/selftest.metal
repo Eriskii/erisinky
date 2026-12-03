@@ -275,14 +275,16 @@ kernel void st_xw(device const uchar * W [[buffer(0)]], device float * A [[buffe
     if (tid == 0) A[16 + tg] = (float) W[off + 7];
 }
 // launch-cost benchmark (`inkling bench-launch`): every thread runs a.a multiply-adds on registers and reads a.b floats;
-// one thread per threadgroup stores a result
+// one thread per threadgroup stores a result. a.n = threads per threadgroup, a.c = where this launch starts to read
+// (the host moves it from launch to launch, so that the reads do not come from the cache of the device).
 kernel void st_launch(device float * O [[buffer(0)]], device const float * I [[buffer(1)]], constant StArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     float s = (float) tid;
     for (uint i = 0; i < a.a; i++) s = fma(s, 1.0001f, 0.5f);
     // the 32 threads of a simdgroup read 32 neighbouring floats in each step (as the weight loads of the real kernels do)
-    const uint base = (tg * 128u + (tid & ~31u)) * a.b + (tid & 31u);
-    for (uint i = 0; i < a.b; i++) s += I[(base + i * 32u) & (a.n - 1u)];
+    const uint sgi = tg * (a.n / 32u) + (tid >> 5);
+    const uint base = a.c + sgi * 32u * a.b + (tid & 31u);
+    for (uint i = 0; i < a.b; i++) s += I[(base + i * 32u) & ((1u << 28) - 1u)];
     if (tid == 0) O[tg & 1023u] = s;
 }
 // in-place update: it must run exactly once per commit, also when the kernel before it faulted

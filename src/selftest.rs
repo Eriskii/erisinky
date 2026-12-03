@@ -428,31 +428,37 @@ pub fn bench_mm() -> bool {
     bad == 0
 }
 
-/// `inkling bench-launch`: what one kernel launch costs when many are queued and waited for once, for empty kernels of
-/// several sizes and for kernels with a known amount of register work or of memory reads per thread.
+/// `inkling bench-launch`: what one kernel launch costs when many are queued and waited for once: empty kernels of
+/// several grid shapes (the same number of threads in few large or many small threadgroups), kernels with a known
+/// amount of register work, and kernels that read a known amount of memory that is not in the cache of the device.
 pub fn bench_launch() -> bool {
     let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let n = env("INK_BENCH_N", 2000);
     let gpu = Gpu::new(src(), &[]);
     let t = T { gpu: &gpu };
     let o = t.zeros(4096);
-    const NI: usize = 1 << 24;                                    // 64 MiB of input: larger than the cache of the device
+    const NI: usize = 1 << 28;                                    // 1 GiB of input (the kernel wraps at this size)
     let inp = t.zeros(NI * 4);
     println!("bench-launch on {}: {n} launches in one command buffer, then one wait", gpu.device_name());
-    println!("  {:>12} {:>8} {:>14} {:>12} | {:>14} {:>16}", "threadgroups", "threads", "multiply-adds", "floats read", "us per launch", "ns per thread");
+    println!("  {:>12} {:>8} {:>9} {:>14} {:>12} | {:>14} {:>14}", "threadgroups", "threads", "total", "multiply-adds", "MB read", "us per launch", "ns per group");
     let cases: &[(usize, usize, u32, u32)] = &[
-        (1, 32, 0, 0), (1, 128, 0, 0), (64, 128, 0, 0), (512, 128, 0, 0), (2048, 128, 0, 0), (16384, 128, 0, 0),
-        (2048, 128, 100, 0), (2048, 128, 1000, 0), (128, 128, 16000, 0),        // the last two: the same work in 16 times fewer threads
-        (2048, 128, 0, 12), (512, 128, 0, 48), (128, 128, 0, 192), (128, 32, 0, 768),      // 12.6 MB read per launch each
+        (1, 32, 0, 0), (64, 128, 0, 0), (512, 128, 0, 0), (16384, 128, 0, 0),
+        (8192, 32, 0, 0), (2048, 128, 0, 0), (1024, 256, 0, 0), (512, 512, 0, 0), (256, 1024, 0, 0),      // 262,144 threads each
+        (2048, 128, 1000, 0), (256, 1024, 1000, 0),
+        (2048, 128, 0, 12), (512, 512, 0, 12), (256, 1024, 0, 12), (512, 128, 0, 48), (128, 1024, 0, 24), (128, 128, 0, 192),      // 12.6 MB each
+        (256, 1024, 0, 96), (256, 1024, 0, 384),                                                        // 100 MB and 403 MB
     ];
     for &(tgs, tg, work, reads) in cases {
-        let args = StArgs { n: NI as u32, a: work, b: reads, c: 0 };
+        let per_launch = (tgs * tg * reads as usize) as u32;
         let run = |count: usize| {
             let cb = gpu.cmd();
             let e = Enc::new(&cb);
             e.pso(&gpu.pso("st_launch"));
             e.buf(&o, 0, 0); e.buf(&inp, 0, 1);
-            for _ in 0..count { e.bytes(&args, 5); e.dispatch((tgs, 1, 1), tg); e.barrier(); }
+            for i in 0..count {
+                let args = StArgs { n: tg as u32, a: work, b: reads, c: (i as u32).wrapping_mul(per_launch) & (NI as u32 - 1) };
+                e.bytes(&args, 5); e.dispatch((tgs, 1, 1), tg); e.barrier();
+            }
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -462,7 +468,7 @@ pub fn bench_launch() -> bool {
         let t0 = std::time::Instant::now();
         run(count);
         let dt = t0.elapsed().as_secs_f64() / count as f64;
-        println!("  {tgs:>12} {tg:>8} {work:>14} {reads:>12} | {:>14.2} {:>16.2}", dt * 1e6, dt * 1e9 / (tgs * tg) as f64);
+        println!("  {tgs:>12} {tg:>8} {:>9} {work:>14} {:>12.1} | {:>14.2} {:>14.2}", tgs * tg, per_launch as f64 * 4.0 / 1e6, dt * 1e6, dt * 1e9 / tgs as f64);
     }
     true
 }
