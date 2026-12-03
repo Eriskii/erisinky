@@ -706,6 +706,8 @@ pub struct Engine {
     /// while set, `shrink_kv` keeps the K/V buffers (a caller that fills and empties them many times in a row sets it:
     /// on a GPU with memory of its own every new buffer costs page moves between host and device)
     pub kv_hold: std::cell::Cell<bool>,
+    /// host copy of the token buffer on a GPU with memory of its own (see `set_tokens`)
+    toks_host: RefCell<Vec<i32>>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -982,7 +984,7 @@ impl Engine {
             // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
             tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), toks_host: RefCell::new(Vec::new()),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -2450,6 +2452,17 @@ impl Engine {
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
         assert!(start + toks.len() <= self.max_ctx + 8, "set_tokens out of bounds: {}..{} > {}", start, start + toks.len(), self.max_ctx + 8);
+        if !self.gpu.unified_memory() {
+            // A GPU with memory of its own: one copy through the driver, and a host copy for `token_at`. Written through
+            // `contents()` the page of the token moved to the host at every token and back when the embedding kernel
+            // read it (0.25 to 0.4 ms per token on an RTX 4090).
+            let v: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+            self.gpu.write(&self.toks, start * 4, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
+            let mut h = self.toks_host.borrow_mut();
+            if h.len() < start + v.len() { h.resize(start + v.len(), 0); }
+            h[start..start + v.len()].copy_from_slice(&v);
+            return;
+        }
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
@@ -2520,7 +2533,10 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn token_at(&self, i: usize) -> u32 {
+        if !self.gpu.unified_memory() { return self.toks_host.borrow().get(i).copied().unwrap_or(0) as u32; }
+        unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
+    }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }

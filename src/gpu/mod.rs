@@ -443,11 +443,16 @@ impl Gpu {
     }
 
     /// Copy from a buffer to host memory (after all committed work that may write it).
+    /// On a GPU with memory of its own this is a copy through the driver for every kind of buffer: a CPU that reads a
+    /// shared (managed) buffer through `contents()` makes the driver move the pages it touches to the host, and the next
+    /// kernel that uses them moves them back, at a few hundred microseconds per round. Code that reads or writes a
+    /// shared buffer once per token uses `read` / `write`.
     pub fn read(&self, b: &Buf, off: usize, dst: &mut [u8]) {
         assert!(off + dst.len() <= b.len);
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) if b.host.is_null() => d.d2h(b.dev + off as u64, dst),
+            Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
+            #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
         }
     }
@@ -457,7 +462,8 @@ impl Gpu {
         assert!(off + src.len() <= b.len);
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) if b.host.is_null() => d.h2d(b.dev + off as u64, src),
+            Drv::Cuda(d) => d.h2d(b.dev + off as u64, src),
+            #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), b.host.add(off), src.len()) },
         }
     }

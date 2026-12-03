@@ -530,10 +530,13 @@ pub fn bench_dot() -> bool {
         ("bd_basep", 1, 4), ("bd_basep", 1, 16),
         // (four pairs per simdgroup need more registers per thread than a threadgroup of 1,024 threads can have)
         ("bd_r4", 4, 4), ("bd_r4", 4, 16), ("bd_r4w", 4, 4), ("bd_r4w", 4, 16), ("bd_r4s", 4, 4), ("bd_r4s", 4, 16), ("bd_r4p", 4, 4), ("bd_r4p", 4, 16),
+        // (CUDA / ROCm only) the input vector in 16-byte loads
+        ("bd_basev", 1, 4), ("bd_r4v", 4, 4), ("bd_r4v", 4, 16),
     ];
     let mut reference: Vec<f32> = Vec::new();
     let mut ok = true;
     for &(name, pairs, nsg) in forms {
+        if !gpu.has_kernel(name) { continue; }
         let grid = (FF / pairs / nsg, 8, 1);
         let run = |count: usize, fixed: bool| {
             let cb = gpu.cmd();

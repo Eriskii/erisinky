@@ -196,6 +196,74 @@ kernel void bd_r4p(device const uchar * W [[buffer(0)]], device float * A [[buff
     const float gt = bd_sum8(sgt), upv = bd_sum8(sup);
     if (sl == 0) A[a.act_off + k * BD_FF + i] = bd_act(gt, upv);
 }
+// bd_r4p with the input vector read in 16-byte loads (CUDA / ROCm only: the helper is in the runtime header)
+#ifdef INK_RT_H
+kernel void bd_r4v(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BdArgs & a [[buffer(5)]],
+                   uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint k = tgp.y, i = (tgp.x * a.nsg + sg) * 4 + (lane >> 3);
+    const ulong base = (ulong) (a.e0 + k) * BD_EXPERT;
+    device const uchar * gate = W + base + (ulong) i * BD_ROW;
+    device const uchar * up = W + base + (ulong) (BD_FF + i) * BD_ROW;
+    device const float * x = A + a.x_off;
+    const int sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    float sgt = 0.0f, sup = 0.0f;
+    BdBlk g = bd_load(gate, 0, j0), u = bd_load(up, 0, j0);
+    #pragma unroll
+    for (int ib = 0; ib < BD_E / 256; ib++) {
+        BdBlk gn = g, un = u;
+        if (ib + 1 < BD_E / 256) { gn = bd_load(gate, ib + 1, j0); un = bd_load(up, ib + 1, j0); }
+        float4 xv[8]; float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) {
+            xv[b] = ink_ld4f(x + ib * 256 + j0 + b * 32);
+            sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w);
+        }
+        sgt += bd_calc(g, hp, xv, sx);
+        sup += bd_calc(u, hp, xv, sx);
+        g = gn; u = un;
+    }
+    const float gt = bd_sum8(sgt), upv = bd_sum8(sup);
+    if (sl == 0) A[a.act_off + k * BD_FF + i] = bd_act(gt, upv);
+}
+// bd_base with the input vector read in 16-byte loads
+template <int NR>
+inline void bd_dot_v(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8]; float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) { xv[b] = ink_ld4f(xb + b * 32); sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w); }
+        for (int r = 0; r < NR; r++) {
+            device const block_q2_K * bk = (device const block_q2_K *)(w[r] + (ulong)ib * 84ul);
+            const uchar4 q0 = as_type<uchar4>(*(device const uint *)(bk->qs + j0));
+            const uchar4 q1 = as_type<uchar4>(*(device const uint *)(bk->qs + 32 + j0));
+            float acc_d = 0.0f, acc_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uchar sc0 = bk->scales[2 * b + hp];
+                const uchar sc1 = bk->scales[2 * (b + 4) + hp];
+                acc_d += float(sc0 & 0xFu) * dot(float4((q0 >> (2 * b)) & uchar4(3)), xv[b]);
+                acc_m += float(sc0 >> 4)   * sx[b];
+                acc_d += float(sc1 & 0xFu) * dot(float4((q1 >> (2 * b)) & uchar4(3)), xv[b + 4]);
+                acc_m += float(sc1 >> 4)   * sx[b + 4];
+            }
+            sumf[r] += float(bk->d) * acc_d - float(bk->dmin) * acc_m;
+        }
+    }
+}
+kernel void bd_basev(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BdArgs & a [[buffer(5)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint k = tgp.y, i = tgp.x * a.nsg + sg;
+    const ulong base = (ulong) (a.e0 + k) * BD_EXPERT;
+    device const uchar * wp[2] = { W + base + (ulong) i * BD_ROW, W + base + (ulong) (BD_FF + i) * BD_ROW };
+    float sumf[2] = {0, 0};
+    bd_dot_v<2>(wp, BD_E / 256, A + a.x_off, lane, sumf);
+    const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
+    if (lane == 0) A[a.act_off + k * BD_FF + i] = bd_act(gt, up);
+}
+#endif
+
 // one row pair per simdgroup (as bd_base: 3 or 2 of the 9 blocks per thread), words instead of bytes, pipelined
 kernel void bd_basep(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant BdArgs & a [[buffer(5)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {

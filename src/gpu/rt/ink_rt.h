@@ -540,6 +540,30 @@ INK_FN ulong ink_xw_all(const uchar * W, ulong tbase, uint e, ulong ebytes) {
 #endif
 
 // ------------------------------------------------------------------------------------------
+// Wide loads. A vector here has the alignment of its element (the kernels cast pointers of any alignment to vector
+// pointers), so `*(const float4 *) p` is four loads. Where a kernel knows that an address is 16-byte aligned it can
+// ask for one load of 16 bytes (NVIDIA: `ld.global.v4`); elsewhere these are the four loads.
+// ------------------------------------------------------------------------------------------
+INK_FN float4 ink_ld4f(const float * p) {
+#if defined(INK_CUDA)
+    float4 r;
+    asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+    return r;
+#else
+    return float4(p[0], p[1], p[2], p[3]);
+#endif
+}
+INK_FN uint4 ink_ld4u(const uint * p) {
+#if defined(INK_CUDA)
+    uint4 r;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+#else
+    return uint4(p[0], p[1], p[2], p[3]);
+#endif
+}
+
+// ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the
 // next barrier (this is how every kernel uses it); the accumulator keeps 2 of the 64 result
 // elements in each of the 32 lanes. m(i, j) = p[i * stride + j], or p[j * stride + i] transposed.
