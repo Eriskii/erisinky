@@ -149,10 +149,11 @@ kernel void st_mm_sg(device const half * X [[buffer(0)]], device const half * Wd
         if (cT.is_valid_element(i)) { const auto ix = cT.get_multidimensional_index(i); L[lane * 64 + i] = (ix[0] << 16) | ix[1]; } else L[lane * 64 + i] = -1;
     }
     L[lane * 64 + 63] = cT.get_capacity();
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    #pragma unroll
+    for (short i = 0; i < 32; ++i) {
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = ix[1];
-        if (t < a.n) for (int e = 0; e < 4; e++) O[t * ST_M + r + e] = cT[4 * q + e];
+        if (t < a.n) O[t * ST_M + r] = cT[i];
     }
 }
 
@@ -189,10 +190,11 @@ kernel void st_mm_bench(device const half * X [[buffer(0)]], device const half *
         buf ^= 1;
     }
     if (!on) return;
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    #pragma unroll
+    for (short i = 0; i < 32; ++i) {
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = r0 + ix[0], t = t0 + ix[1];
-        if (t < T) for (int e = 0; e < 4; e++) O[(ulong) t * a.R + r + e] = cT[4 * q + e];
+        if (t < T) O[(ulong) t * a.R + r] = cT[i];
     }
 }
 
@@ -217,6 +219,42 @@ kernel void st_mm_tg(device const half * Q [[buffer(0)]], device const half * Kd
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();
     mm_pv.run(tp, tv, co);
+    auto to = tensor(O, dextents<int32_t, 2>(128, 32), array<int, 2>({1, 128}));
+    co.store(to);
+}
+
+// 8b. the same with 8 simdgroups and a.n of the 32 queries, as k_attn_h runs it, plus the fp32 product of the relative bias:
+//     G[32 q][96] = R[32][16] * B[96][16]^T. O[32][128] as above; OG[32][96] = G.
+kernel void st_mm_tg8(device const half * Q [[buffer(0)]], device const half * Kd [[buffer(1)]], device const half * V [[buffer(2)]],
+                      device float * O [[buffer(3)]], device const float * RB [[buffer(4)]], constant StArgs & a [[buffer(5)]],
+                      device float * OG [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float ss[64 * 32];
+    threadgroup float gg[96 * 32];
+    threadgroup half sp[64 * 32];
+    const int nq = (int) a.n;
+    auto tq = tensor(Q, dextents<int32_t, 2>(128, nq), array<int, 2>({1, 128}));
+    auto tk = tensor(Kd, dextents<int32_t, 2>(128, 64), array<int, 2>({1, 128}));
+    auto tv = tensor(V, dextents<int32_t, 2>(128, 64), array<int, 2>({1, 128}));
+    auto tr = tensor(RB, dextents<int32_t, 2>(16, nq), array<int, 2>({1, 16}));
+    auto tb = tensor(RB + 32 * 16, dextents<int32_t, 2>(16, 96), array<int, 2>({1, 16}));
+    auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(64, 32));
+    auto tg = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(gg, dextents<int32_t, 2>(96, 32));
+    auto tp = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp, dextents<int32_t, 2>(64, 32));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 64, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_qk;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 96, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_g;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 128, 64, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+                              execution_simdgroups<8>> mm_pv;
+    { auto cs = mm_qk.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>(); mm_qk.run(tq, tk, cs); cs.store(ts); }
+    { auto cg = mm_g.template get_destination_cooperative_tensor<decltype(tr), decltype(tb), float>(); mm_g.run(tr, tb, cg); cg.store(tg); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64 * 32; i += 256) sp[i] = half(ss[i] * 0.125f);
+    for (uint i = tid; i < 96 * 32; i += 256) OG[i] = gg[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();
+    mm_pv.run(tp, tv, co);
+    mm_pv.run(tp, tv, co);          // twice: the accumulators persist between chunks in the kernel
     auto to = tensor(O, dextents<int32_t, 2>(128, 32), array<int, 2>({1, 128}));
     co.store(to);
 }

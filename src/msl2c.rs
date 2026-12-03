@@ -12,7 +12,7 @@
 //!   * template kernels plus `template [[host_name("x")]] kernel void k<...>(...);` instantiations
 //!     become a device function template plus one `INK_KERNEL(x)` wrapper per instantiation.
 //!   * address-space qualifiers (`device`, `thread`, `constant`, `threadgroup`) are removed;
-//!     `threadgroup T x[N];` declarations become `__shared__ T x[N];`.
+//!     `threadgroup T x[N];` declarations become `alignas(16) __shared__ T x[N];`.
 //!   * half literals (`8.0h`) become `half(8.0f)`; `char` becomes `schar` (MSL `char` is signed).
 //!   * items that need Apple-only APIs (Metal 4 tensors / MetalPerformancePrimitives) are dropped,
 //!     together with everything that refers to them.
@@ -305,7 +305,8 @@ fn rewrite_common(t: &[Tok]) -> Vec<Tok> {
                         j += 1;
                     }
                     i += 1;
-                    if decl { out.push(Tok { k: K::Ident, s: "__shared__".into(), pp: x.pp }); }
+                    // (16-byte alignment: the runtime header reads pairs of halves of a weight tile with 4-byte loads)
+                    if decl { out.push(Tok { k: K::Ident, s: "alignas(16) __shared__".into(), pp: x.pp }); }
                     else if i < t.len() && t[i].k == K::Ws && !t[i].s.contains('\n') { i += 1; }
                     continue;
                 }

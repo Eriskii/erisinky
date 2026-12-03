@@ -110,6 +110,8 @@ pub struct CudaDrv {
     /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
     debug: bool,
     /// INK_GPU_PROF=1: wait after every launch and add up the time per kernel: handle -> (launches, seconds, threads)
+    /// compute capability of the device (CUDA; (0, 0) if unknown)
+    pub cc: (u32, u32),
     prof: bool,
     prof_tab: RefCell<HashMap<u64, (u64, f64, u64)>>,
     prof_t0: Cell<Option<std::time::Instant>>,
@@ -258,7 +260,15 @@ impl CudaDrv {
         check(v, "cuCtxCreate", unsafe { ctx_create(&mut ctx, 0, dev) });
         let mut stream: *mut c_void = std::ptr::null_mut();
         check(v, "cuStreamCreate", unsafe { stream_create(&mut stream, 1) });      // 1 = non-blocking
-        Self::finish(v, api, name, stream, vec![cu, rtc])
+        // compute capability (8.0 = Ampere and newer: the tensor-core instruction the runtime header uses needs it)
+        let mut cc = (0 as c_int, 0 as c_int);
+        if let Ok(p) = cu.sym("cuDeviceComputeCapability") {
+            let f: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> c_int = unsafe { std::mem::transmute(p) };
+            unsafe { f(&mut cc.0, &mut cc.1, dev); }
+        }
+        let mut d = Self::finish(v, api, name, stream, vec![cu, rtc])?;
+        d.cc = (cc.0 as u32, cc.1 as u32);
+        Ok(d)
     }
 
     fn open_hip() -> Result<CudaDrv, String> {
@@ -325,7 +335,7 @@ impl CudaDrv {
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
-            managed: true, stats: Default::default(), _libs: libs,
+            managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
         };
         // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
         // so it is only a switch for the probe below)
@@ -439,6 +449,28 @@ impl CudaDrv {
         Ok(s)
     }
 
+    /// The prefill GEMMs run on tensor cores: an NVIDIA device of compute capability 8.0 or newer, unless `INK_TC=0`.
+    pub fn tensor_cores(&self) -> bool {
+        self.vendor == Vendor::Cuda && self.cc.0 >= 8 && std::env::var("INK_TC").map_or(true, |v| v != "0")
+    }
+
+    /// What this device puts in front of every kernel library: the width of the accumulator runs.
+    pub fn prefix(&self) -> &'static str {
+        if self.tensor_cores() { "#define INK_ACC_WIDTH 2\n" } else { crate::klibs::BACKEND_PREFIX }
+    }
+
+    /// Compiler options for this device: `compile_options`, and the target architecture when the kernels use
+    /// instructions that the default target (sm_52) does not have.
+    fn options(&self) -> Vec<String> {
+        let mut o = Self::compile_options(self.vendor);
+        if self.tensor_cores() {
+            // INK_TC must be known when the runtime header is read, which is before the library text: a compiler option
+            o.push("-DINK_TC=1".into());
+            if !o.iter().any(|x| x.starts_with("-arch") || x.starts_with("--gpu-architecture")) { o.insert(0, "--gpu-architecture=sm_80".into()); }
+        }
+        o
+    }
+
     pub fn compile_options(vendor: Vendor) -> Vec<String> {
         let mut o: Vec<String> = match vendor {
             Vendor::Cuda => vec!["--std=c++17".into(), "--device-as-default-execution-space".into(), "--disable-warnings".into()],
@@ -454,7 +486,7 @@ impl CudaDrv {
         let cname = CString::new("inkling_kernels").unwrap();
         let mut prog: *mut c_void = std::ptr::null_mut();
         check(v, "rtcCreateProgram", unsafe { (self.api.rtc_create)(&mut prog, csrc.as_ptr(), cname.as_ptr(), 0, std::ptr::null(), std::ptr::null()) });
-        let opts: Vec<CString> = Self::compile_options(v).into_iter().map(|s| CString::new(s).unwrap()).collect();
+        let opts: Vec<CString> = self.options().into_iter().map(|s| CString::new(s).unwrap()).collect();
         let optp: Vec<*const c_char> = opts.iter().map(|s| s.as_ptr()).collect();
         let rc = unsafe { (self.api.rtc_compile)(prog, optp.len() as c_int, optp.as_ptr()) };
         if rc != 0 {
@@ -480,7 +512,7 @@ impl CudaDrv {
         if self.mods.borrow().contains_key(&lib) { return lib; }
         let src = Self::full_source(self.vendor, msl).unwrap_or_else(|e| panic!("kernel translation failed: {e}"));
         // the cache key covers the translated source (translator + runtime header changes), the options and the device
-        let key = crate::msl2c::fnv1a(&format!("{src}\u{0}{:?}\u{0}{}", Self::compile_options(self.vendor), self.name));
+        let key = crate::msl2c::fnv1a(&format!("{src}\u{0}{:?}\u{0}{}", self.options(), self.name));
         let path = self.cache_path(key);
         let mut code = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         if code.is_empty() {

@@ -16,6 +16,7 @@ inline short sg_gate_base(short group) {
 template<typename Tensor>
 inline acc_float acc_read(thread Tensor &acc, short base) {
     acc_float values;
+    #pragma unroll
     for (short d = 0; d < ACC_WIDTH; ++d) values[d] = acc[base + d];
     return values;
 }
@@ -994,9 +995,11 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     device kv_t * vbase = KV + a.v_base + g * a.cap * HD;
     auto tv0 = tensor(vbase, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
+    #pragma unroll
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
     // Each contiguous group belongs to one query row.
     ushort cd[16 / ACC_WIDTH], cr[16 / ACC_WIDTH];
+    #pragma unroll
     for (short q = 0; q < 16 / ACC_WIDTH; ++q) { const auto ix = co.get_multidimensional_index(q * ACC_WIDTH); cd[q] = ix[0]; cr[q] = ix[1]; }
     // this simdgroup's query rows: j = jj * 8 + sg
     float M[4], S[4];
@@ -1061,8 +1064,10 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
         for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
             const float scale = sr[cr[q]];
+            #pragma unroll
             for (short d = 0; d < ACC_WIDTH; ++d) co[q * ACC_WIDTH + d] *= scale;
         }
         auto tv = tensor(vbase + idx * HD, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
@@ -1072,6 +1077,7 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
+    #pragma unroll
     for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const uint row = cr[q];
         if (row < nq) {
@@ -1313,6 +1319,7 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
     if (!on) return;
     if (S.hout) {
         device half * yo = (device half *) (A + S.out_off);
+        #pragma unroll
         for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
             const short i = q * ACC_WIDTH;
             const auto ix = cT.get_multidimensional_index(i);
@@ -1370,6 +1377,7 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     if (!on) return;
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
+        #pragma unroll
         for (short q = 0; q < 32 / ACC_WIDTH; ++q) {
             const short i = q * ACC_WIDTH;
             const auto ix = cT.get_multidimensional_index(i);
@@ -1379,6 +1387,7 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         return;
     }
     device half * act = (device half *) (A + a.out_off);
+    #pragma unroll
     for (short q = 0; q < 16 / ACC_WIDTH; ++q) {
         const short i = sg_gate_base(q);
         const auto ix = cT.get_multidimensional_index(i);

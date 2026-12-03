@@ -220,14 +220,17 @@ fn t_mm_sg(t: &T) -> Result<String, String> {
     for th in 0..32 {
         if lv[th * 64 + 63] != 32 { return Err(format!("thread {th}: capacity {} instead of 32", lv[th * 64 + 63])); }
         let rt = |i: usize| (lv[th * 64 + i] >> 16, lv[th * 64 + i] & 0xffff);
-        for q in 0..8 {
-            let (r0, t0) = rt(4 * q);
-            if lv[th * 64 + 4 * q] < 0 || r0 % 4 != 0 || t0 >= 16 { return Err(format!("thread {th} quad {q}: bad element ({r0}, {t0})")); }
-            for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return Err(format!("thread {th} quad {q}: rows are not consecutive")); } }
-            if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return Err(format!("thread {th} quad {q}: no row r + 32 partner")); }
+        // runs of `w` consecutive rows of one token (4: Apple M5 and the scalar loop; 2: Apple M1-M4 and NVIDIA tensor
+        // cores), and each row of the lower 32 has its partner row + 32 in the same thread, `part` elements further on
+        let (w, part) = (t.gpu.accumulator_width, 4 * t.gpu.accumulator_width);
+        for i in (0..32).step_by(w) {
+            let (r0, t0) = rt(i);
+            if lv[th * 64 + i] < 0 || r0 % w as i32 != 0 || t0 >= 16 { return Err(format!("thread {th} element {i}: bad element ({r0}, {t0})")); }
+            for e in 1..w { if rt(i + e) != (r0 + e as i32, t0) { return Err(format!("thread {th} element {i}: rows are not consecutive")); } }
+            if i % (2 * part) < part && (r0 >= 32 || rt(i + part) != (r0 + 32, t0)) { return Err(format!("thread {th} element {i}: no row r + 32 partner")); }
         }
     }
-    Ok("strided + inline tensors, slice, partial tokens, accumulator layout".into())
+    Ok(format!("strided + inline tensors, slice, partial tokens, accumulator layout (runs of {})", t.gpu.accumulator_width))
 }
 
 fn t_mm_tg(t: &T) -> Result<String, String> {
@@ -247,6 +250,32 @@ fn t_mm_tg(t: &T) -> Result<String, String> {
         }
     }
     Ok("Q.K^T (multiply) into threadgroup memory, P.V (accumulate)".into())
+}
+
+fn t_mm_tg8(t: &T) -> Result<String, String> {
+    let nq = 27usize;
+    let q: Vec<f32> = (0..32 * 128).map(|i| ((i * 7) % 3) as f32 - 1.0).collect();
+    let k: Vec<f32> = (0..64 * 128).map(|i| ((i * 5 + 1) % 3) as f32 - 1.0).collect();
+    let v: Vec<f32> = (0..64 * 128).map(|i| ((i * 3) % 5) as f32 - 2.0).collect();
+    let rb: Vec<f32> = (0..(32 + 96) * 16).map(|i| ((i * 11) % 7) as f32 - 3.0).collect();     // R[32][16], then B[96][16]
+    let h = |x: &[f32]| -> Vec<u16> { x.iter().map(|&y| f16_bits(y)).collect() };
+    let (qb, kb, vb, rbb) = (t.u16s(&h(&q)), t.u16s(&h(&k)), t.u16s(&h(&v)), t.f32s(&rb));
+    let (o, og) = (t.zeros(32 * 128 * 4), t.zeros(32 * 96 * 4));
+    t.run("st_mm_tg8", &[(&qb, 0), (&kb, 1), (&vb, 2), (&o, 3), (&rbb, 4), (&og, 6)], Some(&StArgs { n: nq as u32, ..Default::default() }), (1, 1, 1), 256);
+    let (out, g): (Vec<f32>, Vec<f32>) = (t.rd(&o, 32 * 128), t.rd(&og, 32 * 96));
+    for qi in 0..32 {
+        let live = qi < nq;
+        let p: Vec<f32> = (0..64).map(|ki| if live { (0..128).map(|d| q[qi * 128 + d] * k[ki * 128 + d]).sum::<f32>() * 0.125 } else { 0.0 }).collect();
+        for d in 0..128 {
+            let want: f32 = 2.0 * (0..64).map(|ki| p[ki] * v[ki * 128 + d]).sum::<f32>();
+            if !close(out[qi * 128 + d], want) { return Err(format!("O[query {qi}][dim {d}]: got {}, want {want}", out[qi * 128 + d])); }
+        }
+        for c in 0..96 {
+            let want: f32 = if live { (0..16).map(|x| rb[qi * 16 + x] * rb[(32 + c) * 16 + x]).sum() } else { 0.0 };
+            if g[qi * 96 + c] != want { return Err(format!("G[query {qi}][column {c}]: got {}, want {want}", g[qi * 96 + c])); }
+        }
+    }
+    Ok(format!("8 simdgroups, {nq} of 32 queries: Q.K^T, R.B^T, P.V twice"))
 }
 
 fn t_indirect(t: &T) -> Result<String, String> {
@@ -335,6 +364,7 @@ pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     let mut tests: Vec<(&'static str, fn(&T) -> Result<String, String>)> = vec![
         ("thread coordinates", t_ids), ("grid larger than 65535", t_bigy), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
         ("fp16", t_half), ("simdgroup matrices", t_sgm), ("tensor matmul (simdgroup)", t_mm_sg), ("tensor matmul (threadgroup)", t_mm_tg),
+        ("tensor matmul (attention)", t_mm_tg8),
         ("indirect dispatch", t_indirect),
     ];
     #[cfg(not(target_os = "macos"))]

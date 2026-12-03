@@ -261,7 +261,8 @@ impl Launch {
 
 pub struct Gpu {
     pub(crate) sh: Arc<Shared>,
-    /// rows per thread in a run of a tensor accumulator (the kernels get it as INK_ACC_WIDTH): 4, as on Apple M5
+    /// rows per thread in a run of a tensor accumulator (the kernels get it as INK_ACC_WIDTH): 4, as on Apple M5;
+    /// 2 on NVIDIA tensor cores, as on Apple M1-M4
     pub accumulator_width: usize,
     /// the Metal 4 code paths of the kernels (tensor operations) are available: always, the runtime layer implements them
     pub metal4: bool,
@@ -305,10 +306,21 @@ impl Gpu {
 
     pub fn new(src: &str, kernels: &[&str]) -> Gpu {
         let sh = Self::open();
-        let lib = Self::load(&sh, &format!("{}{src}", crate::klibs::BACKEND_PREFIX));
-        let g = Gpu { sh, accumulator_width: 4, metal4: true, lib, psos: Default::default() };
+        let prefix = Self::prefix(&sh);
+        let lib = Self::load(&sh, &format!("{prefix}{src}"));
+        // (the prefix says how many consecutive rows a thread holds in a tensor accumulator: 4, or 2 on tensor cores)
+        let g = Gpu { sh, accumulator_width: if prefix.contains("INK_ACC_WIDTH 2") { 2 } else { 4 }, metal4: true, lib, psos: Default::default() };
         for k in kernels { g.pso(k); }
         g
+    }
+
+    /// what the device puts in front of every kernel library
+    fn prefix(sh: &Arc<Shared>) -> &'static str {
+        match &sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(_) => crate::klibs::BACKEND_PREFIX,
+            Drv::Cuda(d) => d.prefix(),
+        }
     }
 
     fn load(sh: &Arc<Shared>, src: &str) -> u64 {
@@ -330,7 +342,7 @@ impl Gpu {
 
     /// Compile an auxiliary library on this device and return its kernels.
     pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
-        let lib = Self::load(&self.sh, &format!("{}{src}", crate::klibs::BACKEND_PREFIX));
+        let lib = Self::load(&self.sh, &format!("{}{src}", Self::prefix(&self.sh)));
         kernels.iter().map(|&k| (k.to_string(), self.resolve(lib, k))).collect()
     }
 
