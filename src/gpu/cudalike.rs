@@ -780,12 +780,22 @@ impl CudaDrv {
         *self.dbg_note.borrow_mut() = note;
     }
 
+    /// What a kernel gets as its parameter. A kernel compiled on its own takes the bind block by value: the host copy
+    /// of the block in the staging ring (the driver copies it into the launch). A library compiled as one unit takes
+    /// the device address of the block.
+    fn bind_param(&self, bind: &mut u64) -> *mut c_void {
+        if !self.lazy { return bind as *mut u64 as *mut c_void; }
+        let (ring, size, _) = self.ring.get();
+        debug_assert!(*bind >= ring && *bind < ring + size as u64, "bind block outside the staging ring");
+        unsafe { self.ring_host.get().0.add((*bind - ring) as usize) as *mut c_void }
+    }
+
     fn launch_raw(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
         if self.debug { self.debug_check(f, bind, grid, tg); }
         if self.prof {
             // the stream is idle here (the launch before this one was waited for)
             let mut arg: u64 = bind;
-            let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
+            let mut params: [*mut c_void; 1] = [self.bind_param(&mut arg)];
             let t0 = std::time::Instant::now();
             let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
             check(self.vendor, "kernel launch", rc);
@@ -800,7 +810,7 @@ impl CudaDrv {
             return;
         }
         let mut arg: u64 = bind;
-        let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
+        let mut params: [*mut c_void; 1] = [self.bind_param(&mut arg)];
         let t0 = self.host_now();
         let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
         self.host_add(0, t0);
@@ -873,25 +883,42 @@ impl CudaDrv {
         let mut st = self.stats.get();
         st.staged_bytes += need as u64;
         let mut bind = base + blob_bytes as u64;
+        // the last window of grid words an indirect dispatch of this command buffer read: (device address, 64 words)
+        let mut ind_win: Option<(u64, [u32; 64])> = None;
         for l in launches {
             let v = l.view();
             let grid = match v.grid {
                 Some(g) => g,
                 None => {
                     // indirect: an earlier kernel wrote the grid size. Wait for it (and repair faults first).
-                    drop(log);
-                    self.stats.set(st);
-                    self.drain(fault);
-                    st = self.stats.get();
-                    log = self.log.borrow_mut();
-                    let mut g = [0u8; 12];
-                    self.d2h(v.ind, &mut g);
-                    let w = |i: usize| u32::from_le_bytes([g[i * 4], g[i * 4 + 1], g[i * 4 + 2], g[i * 4 + 3]]);
-                    let g = (w(0), w(1), w(2));
+                    // `held`: the caller says that the kernel that wrote this grid ran before the indirect dispatch
+                    // before this one (Enc::dispatch_indirect_held), and that dispatch read a window of 256 bytes
+                    // that covers this grid: no wait and no read
+                    let cached = if v.ind_held { ind_win.and_then(|(a, b)| (v.ind >= a && v.ind + 12 <= a + 256).then(|| { let o = (v.ind - a) as usize; [b[o / 4], b[o / 4 + 1], b[o / 4 + 2]] })) } else { None };
+                    let g = match cached {
+                        Some(g) => (g[0], g[1], g[2]),
+                        None => {
+                            drop(log);
+                            self.stats.set(st);
+                            self.drain(fault);
+                            st = self.stats.get();
+                            log = self.log.borrow_mut();
+                            let mut g = [0u8; 256];
+                            let have = (v.ind_end.saturating_sub(v.ind) as usize).clamp(12, 256) & !3;
+                            self.d2h(v.ind, &mut g[..have]);
+                            let mut win = [0u32; 64];
+                            for (i, c) in g[..have].chunks_exact(4).enumerate() { win[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]); }
+                            ind_win = (have == 256).then_some((v.ind, win));
+                            (win[0], win[1], win[2])
+                        }
+                    };
                     assert!(g.1 <= MAX && g.2 <= MAX, "kernel `{}`: indirect grid {:?} is larger than one launch can be", v.name, g);
                     // the bind block was staged before the grid was known
                     let dims = [0u32, 0, g.1, g.2];
-                    self.h2d(bind + (NBUF * 8) as u64, unsafe { std::slice::from_raw_parts(dims.as_ptr() as *const u8, 16) });
+                    // (a kernel compiled on its own gets the host copy of the block; the device copy is for debug mode)
+                    if !self.lazy || self.debug { self.h2d(bind + (NBUF * 8) as u64, unsafe { std::slice::from_raw_parts(dims.as_ptr() as *const u8, 16) }); }
+                    // (and in the host copy, which is what a kernel that takes the block by value gets)
+                    unsafe { std::ptr::copy_nonoverlapping(dims.as_ptr() as *const u8, self.ring_host.get().0.add((bind - self.ring.get().0) as usize + NBUF * 8), 16); }
                     g
                 }
             };
@@ -925,6 +952,7 @@ impl CudaDrv {
             st.syncs += 1;
             self.stats.set(st);
             let Some(handler) = fault.as_mut() else { break };
+            if self.xall.get() { break; }       // every expert is resident: no kernel reports a fault
             // ctx[0] = fault flag, ctx[1] = record count, ctx[2] = number + 1 of the last launch that started with the
             // flag clear (the one that faulted), ctx[4..] = records
             let mut head = [0u8; 12];

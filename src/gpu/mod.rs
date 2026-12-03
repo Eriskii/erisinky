@@ -214,6 +214,9 @@ impl Shared {
 #[derive(Clone)]
 #[allow(dead_code)]
 enum Grid { Fixed(u32, u32, u32), Indirect(u64, *const u32) }
+/// (see `Enc::dispatch_indirect_held`)
+#[derive(Clone, Copy, Default)]
+struct IndInfo { held: bool, end: u64 }
 
 pub(crate) struct Launch {
     f: Pso,
@@ -224,6 +227,7 @@ pub(crate) struct Launch {
     tg: u32,
     /// threadgroups of the kernel per device block (1: not packed)
     pack: u32,
+    ind: IndInfo,
 }
 
 #[derive(Default)]
@@ -300,6 +304,8 @@ pub fn cmd_completed(_cb: &CmdBuf) -> bool { true }
 
 #[allow(dead_code)]
 pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32,
+                                   /// indirect dispatch: the grid may come from the window the indirect dispatch before it read; end of the buffer the grid is in
+                                   pub ind_held: bool, pub ind_end: u64,
                                    /// threadgroups of the kernel per device block (1: not packed)
                                    pub pack: u32 }
 impl Launch {
@@ -307,7 +313,7 @@ impl Launch {
         let packed = if self.pack > 1 { self.f.func_packed() } else { None };
         let f = packed.or_else(|| self.f.func()).unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", self.f.name));
         let (grid, ind) = match self.grid { Grid::Fixed(x, y, z) => (Some((x, y, z)), 0), Grid::Indirect(a, _) => (None, a) };
-        LaunchView { f, name: &self.f.name, bind: &self.bind, rel: self.rel, grid, ind, tg: self.tg, pack: if packed.is_some() { self.pack } else { 1 } }
+        LaunchView { f, name: &self.f.name, bind: &self.bind, rel: self.rel, grid, ind, tg: self.tg, ind_held: self.ind.held, ind_end: self.ind.end, pack: if packed.is_some() { self.pack } else { 1 } }
     }
 }
 
@@ -575,13 +581,14 @@ impl Enc {
     }
     #[inline] pub fn bytes<T>(&self, v: &T, idx: usize) { self.push_bytes(v as *const T as *const u8, std::mem::size_of::<T>(), idx); }
     #[inline] pub fn bytes_slice<T>(&self, v: &[T], idx: usize) { self.push_bytes(v.as_ptr() as *const u8, std::mem::size_of_val(v), idx); }
-    fn push(&self, grid: Grid, tg: usize) {
+    fn push(&self, grid: Grid, tg: usize) { self.push_ind(grid, tg, IndInfo::default()) }
+    fn push_ind(&self, grid: Grid, tg: usize, ind: IndInfo) {
         let mut s = self.st.borrow_mut();
         let f = s.pso.clone().expect("dispatch without a pipeline state");
         assert!(tg >= 1 && tg <= 1024, "threadgroup size {tg}");
         let pack = if f.pack_t == tg as u32 && !s.nopack && matches!(grid, Grid::Fixed(..)) { PACK_THREADS / f.pack_t } else { 1 };
         s.nopack = false;
-        self.cb.st.lock().unwrap().launches.push(Launch { f, bind: s.bind, rel: s.rel, grid, tg: tg as u32, pack });
+        self.cb.st.lock().unwrap().launches.push(Launch { f, bind: s.bind, rel: s.rel, grid, tg: tg as u32, pack, ind });
     }
     #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
@@ -590,7 +597,15 @@ impl Enc {
     /// grid size read from 3 uint32 at `off` bytes into `b` when the dispatch runs (an earlier kernel wrote them)
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         let host = if b.host.is_null() { std::ptr::null() } else { unsafe { b.host.add(off) as *const u32 } };
-        self.push(Grid::Indirect(b.dev + off as u64, host), tg);
+        self.push_ind(Grid::Indirect(b.dev + off as u64, host), tg, IndInfo { held: false, end: b.dev + b.len as u64 });
+    }
+    /// An indirect dispatch whose grid was written by the kernel that wrote the grid of the indirect dispatch before
+    /// it in this command buffer, and not since (one kernel writes the grids of several dispatches that follow it).
+    /// A driver that has to stop and read a grid back (CUDA / ROCm) then reads both at the first dispatch, and this
+    /// one costs no wait. The grids must lie within 256 bytes of the first one.
+    #[inline] pub fn dispatch_indirect_held(&self, b: &Buf, off: usize, tg: usize) {
+        let host = if b.host.is_null() { std::ptr::null() } else { unsafe { b.host.add(off) as *const u32 } };
+        self.push_ind(Grid::Indirect(b.dev + off as u64, host), tg, IndInfo { held: true, end: b.dev + b.len as u64 });
     }
     /// The next dispatch uses threadgroup memory or barriers of a kernel that is otherwise packed (see PACKED).
     #[inline] pub fn unpacked(&self) { self.st.borrow_mut().nopack = true; }

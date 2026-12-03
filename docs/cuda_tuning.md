@@ -128,19 +128,20 @@ Card for every number in this section: RTX 4090 (24 GB, secure cloud), 80-core X
 
 | What | Before this round | Now |
 |---|---:|---:|
-| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 114 tokens/s |
-| The same with the stock model | 76 tokens/s | 103 tokens/s |
-| One verify step at K=7 / K=3 | 42.0 / 33.1 ms | 27.8 / 19.8 ms |
+| Fast mode (`--slow --turbo ws3p`, K=auto), Rust AVL prompt, effort low, 350 tokens | 88 tokens/s | 128 tokens/s |
+| The same with the stock model | 76 tokens/s | 117 tokens/s |
+| One verify step at K=7 / K=3 | 42.0 / 33.1 ms | 25.1 / 17.0 ms |
 | Exact decode, short context | 92 tokens/s | 111 tokens/s |
 | Exact decode after a prompt of 2,394 tokens | 94 tokens/s | 121 tokens/s |
-| Prefill of 2,394 tokens | 3,300 tokens/s | 3,890 tokens/s |
+| Prefill of 2,394 tokens | 3,300 tokens/s | 3,940 tokens/s |
+| Prefill of 23 tokens | 62 ms | 53 ms |
 | Exact decode, stock model, short context | 75 tokens/s | 88 tokens/s |
 | First run with a model on a device (kernels are compiled) | about 300 s | 5.6 s (decode), 18 s (decode + prefill) |
 | `bench-256k`, one stream at 262,144 tokens | 39.5 tokens/s | 98.0 tokens/s |
 | `inkling-ikv read --sparse`, cartridges mounted, decode at 62,828 tokens | 34.5 tokens/s | 91.9 tokens/s (before item 6 below) |
 | ... at 119,854 tokens | 31.3 tokens/s | 90.3 tokens/s (before item 6) |
 | ... at 257,586 tokens | 25.7 tokens/s | 97.7 tokens/s |
-| `check-spec`, sparse greedy (speculative decoding in the sparse engine) | not measured | 145.5 tokens/s (plain 54.9, E[L] 4.70) |
+| `check-spec`, sparse greedy (speculative decoding in the sparse engine) | not measured | 158.9 tokens/s (plain 59.1, E[L] 4.70) |
 | Mount of 257,555 tokens in 133 cartridges (`read --sparse`) | 58.7 s | 25.4 s (19.8 s with `INK_IKV_THREADS=16`) |
 
 Checks after the changes: logit hash of the Q2_K model (`c05cd0e659d28a5a`) and of the stock model (`32ccfc93b79efdaa`)
@@ -221,6 +222,16 @@ notes of that round) that the drafter accepts fewer tokens with the compressed m
    3,890 tokens/s; stock model 75 -> 88 tokens/s. Same logit hashes. `INK_XALL=0` keeps the checks; a pool that
    does not hold every expert (stock model on a 16 GB card) always has them. This came from the comparison with
    `inky-lambda` below.
+7. **Fewer stops for indirect dispatches** (`src/gpu/cudalike.rs`, `Enc::dispatch_indirect_held`). A dispatch whose
+   grid a kernel writes makes the driver wait for the queue and read the grid back. The verify step has two per
+   layer (expert gate/up and down) and a prefill chunk has four; one kernel writes all grids of a layer. The driver
+   now reads 256 bytes at the first of them and takes the grids of the following ones from that; with every expert
+   resident it does not read the fault flag at each stop; a kernel that gets its bind block by value needs no copy
+   of the grid to the device. Per stop that was one wait, two reads and one write. A verify step at K=7: 27.3 ->
+   25.1 ms; fast mode 117 -> 128 tokens/s; prefill of 23 tokens 58 -> 53 ms.
+8. **The bind block by value** (`INK_ENTRY` in the runtime header): a kernel compiled on its own takes the block as
+   its parameter, so the buffer addresses are kernel parameters and not words each thread reads from device memory.
+   Fast mode 114.7 -> 117 tokens/s; exact decode unchanged.
 
 ### What did not work
 
@@ -250,8 +261,8 @@ Exact decode at a short context (9.6 ms per token in the profile, 9.0 ms without
 
 A verify step at K=7 (31.9 ms in the profile, with the drafter): `k_moe_u_gu_p_q2k` 7.1 ms, `k_moe_u_dn_p_q2k`
 4.5 ms, `k_gemm_tc16_bk64_4l` 3.6 ms, `k_attn_verify_dense_4` 2.2 ms, output head 2.0 ms, drafter kernels 4.3 ms,
-`k_mix_verify` 1.9 ms. The two expert kernels are dispatched with a grid that the router writes: the driver
-waits for the queue and reads 12 bytes back 96 times per verify step.
+`k_mix_verify` 1.9 ms. (After item 7: 29.3 ms in the profile; the two expert kernels 7.0 and 4.2 ms, the multiply 3.9 ms,
+the output head 2.1 ms. One stop per layer is left: the grid of the expert kernels comes from the router.)
 
 Decode at 258k tokens with cartridges mounted (13.7 ms per token in the profile): the same order as at a short
 context (`k_mv` 23%, `k_moe_gu_q2k` 17%, `k_mix` 11%, `k_moe_down_hcs` 9%), then sparse attention 8%, tiered
@@ -281,7 +292,7 @@ uploaded, not converted: 160 ms for 25,234 tokens.
    above), then the faster dot-product form of `bench-dot`. For a pool that does not hold every expert: plain loads
    instead of volatile ones in the residency check, or one check per threadgroup.
 3. The mount: copy a cartridge's pages into the pool without the round trip through fp16.
-4. The two waits per layer of the verify step.
+4. The one wait per layer that is left in the verify step (the driver has to know the grid of the expert kernels).
 
 ## How to measure
 

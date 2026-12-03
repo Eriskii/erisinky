@@ -183,6 +183,8 @@ impl Enc {
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         unsafe { self.e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(b, off, MTLSize { width: tg, height: 1, depth: 1 }); }
     }
+    /// (the CUDA / ROCm driver reads the grids of consecutive indirect dispatches in one go; plain indirect dispatch on Metal)
+    #[inline] pub fn dispatch_indirect_held(&self, b: &Buf, off: usize, tg: usize) { self.dispatch_indirect(b, off, tg) }
     /// (the CUDA / ROCm driver packs the threadgroups of some kernels into larger blocks; nothing to do on Metal)
     #[inline] pub fn unpacked(&self) {}
     #[inline] pub fn barrier(&self) { self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }

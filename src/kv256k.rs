@@ -4831,7 +4831,7 @@ impl<'a> Kv256kPool<'a> {
                 };
                 e.pso(&self.eng.gpu.pso(dn_k));
                 e.bytes(&d, 5);
-                e.dispatch_indirect(&self.act, (da.ind as usize + 12) * 4, 64);
+                e.dispatch_indirect_held(&self.act, (da.ind as usize + 12) * 4, 64);
                 e.barrier();
                 if use_q4_dn {
                     e.buf(&self.eng.w, 0, 0);

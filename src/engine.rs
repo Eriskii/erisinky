@@ -4050,7 +4050,9 @@ impl Engine {
                             out_off: b.acth, ldo: ff as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        // (the route kernel wrote the grids of every class, gate/up and down: one read for all of them)
+                        if c == 0 { e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg); }
+                        else { e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg); }
                     }
                     e.barrier();
                 }
@@ -4063,7 +4065,7 @@ impl Engine {
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
-                    e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
+                    e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
                 }
                 e.barrier();
             }
@@ -4674,7 +4676,7 @@ impl Engine {
             };
             e.pso(&self.gpu.pso(dn_k));
             e.bytes(&d, 5);
-            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
+            e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);       // the router wrote this grid with the gate/up one
             e.barrier();
             if use_q4_dn {
                 e.buf(&self.w, 0, 0);

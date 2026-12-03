@@ -71,7 +71,10 @@ struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long
   // that nothing instantiates, and the unit ends with INK_ENTRY of the one kernel it is for. The compiler then parses
   // the library (a fraction of a second) and generates code for one kernel, instead of for all of them.
   #define INK_KERNEL(name) template <int INK_U> __device__ __forceinline__ void ink_k_ ## name
-  #define INK_ENTRY(name) extern "C" __global__ void name(const ink_bind_t * __b) { ink_k_ ## name<0>(__b); }
+  // The entry gets the bind block by value: its fields are then kernel parameters (the compiler takes the struct
+  // apart), not words that every thread reads from device memory, and the buffer addresses are known to be
+  // device addresses. The driver passes the host copy of the block (gpu/cudalike.rs, launch_raw).
+  #define INK_ENTRY(name) extern "C" __global__ void name(const ink_bind_t __B) { ink_k_ ## name<0>(&__B); }
   #define INK_REGISTER(name)
   #define INK_NS ink
 #else
