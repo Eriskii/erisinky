@@ -453,7 +453,7 @@ checks; that difference was the first thing to test.
 `nsplit=16`; item 3 here), tensor cores for the prefill multiply, quantized blocks read in words before the
 arithmetic.
 
-**In it and not here** (candidates, none of them tried):
+**In it and not here** (when this was written; items 1, 2 and 4 and its loader were done in round 3, in other forms):
 
 1. A token's launches replayed as a CUDA graph: 113.2 -> 119.6 tokens/s in its own table (6%).
 2. `k_sample_filter`: a kernel leaves the sampler's candidates (softcapped score within 18 x temperature of the
@@ -485,6 +485,170 @@ Metal, CUDA and ROCm with the logit hashes of the Metal engine (it checks agains
    From the comparison above: a candidate filter on the GPU for sampling (0.6 ms per token), and a CUDA graph for
    the launches of a token.
 4. **The mount**: copy a cartridge's pages into the pool without the round trip through fp16.
+
+## Optimization round 3: a 12 GB card, and what another port had (2026-12-03)
+
+Card for every number in this section: RTX 4070 Ti (12 GB, 60 processors, 504 GB/s of memory bandwidth, community
+cloud), 64-core host. Model: `Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (8.3 GB), unless a row names the stock
+model. The round did two things: everything `antstanley/inky-lambda` does that this port lacked (see the comparison in
+round 2), except several streams per GPU, its Lambda / HTTP server and contexts above 262,144 tokens; and the first
+measurements on a card of the size the Q2_K model is made for.
+
+### Result
+
+| What | Start of this round | Now |
+|---|---:|---:|
+| Exact decode, short context, greedy | 120.6 tokens/s | 127.9 tokens/s |
+| Exact decode with sampling (temperature 1.0) | 117.5 tokens/s | 126.1 tokens/s |
+| Exact decode after a prompt of 2,394 tokens | 104.6 tokens/s | 110.2 tokens/s |
+| Exact decode, 1,024 tokens generated (greedy / sampled) | not measured | 121.2 / 120.4 tokens/s |
+| Dense engine at 33,274 tokens (`-c 49152`) | 70.3 tokens/s | 71.8 tokens/s |
+| `read --sparse`, one cartridge of 29,399 tokens: mount / time to first token | 1,150 / 1,465 ms | 172 / 496 ms |
+| ... 43 cartridges, 62,797 tokens | 1,900 / 2,185 ms | 311 / 641 ms |
+| ... 133 cartridges, 257,555 tokens | 6,400 / 7,650 ms | 876 / 1,268 ms |
+| Decode with 62,828 tokens mounted (pool of 65,536) | 96 tokens/s | 97 tokens/s |
+| Decode with 119,854 tokens mounted (pool of 131,072) | 49.5 tokens/s | 93.9 tokens/s |
+| Decode with 257,586 tokens mounted (pool of 262,144) | 49.7 tokens/s | 87.5 tokens/s |
+| Expert preload at load (6.8 GiB) | 1,135 ms | 990 ms |
+| Prefill, 2,394 tokens | 2,450 tokens/s | the same |
+| Fast mode (`--turbo ws3p`, K=auto) | 100 tokens/s | 101 tokens/s |
+
+Checks: the logit hashes of decode (`c05cd0e659d28a5a`) and prefill (`f61627736e05dfdb`) and of the stock model with
+its pool of 57% of the experts (`32ccfc93b79efdaa`) are unchanged. The text of a greedy run and of sampled runs
+(seeds 7 and 8, 200 tokens) is the same with the old path (host sampler, waits for the whole queue, no graphs) and the
+new one. After a mount, the pool's packed K/V, its scales, its four sliding-window buffers and its conv state hash
+the same with the CPU decoder and with the kernels (1, 43 and 133 cartridges), and the answers are the same.
+`check-spec` passes on dense and sparse; `inkling-ikv check` passes.
+
+### What a 12 GB card holds
+
+The Q2_K model takes 7.76 GiB (1.09 dense, 6.67 for all 3,072 experts). A fresh 12 GB card has 11.3 GiB free; the
+engine uses 10.8.
+
+| Use | What fits | Decode |
+|---|---|---:|
+| Short context | everything | 128 tokens/s |
+| Dense engine, `-c 49152` | a prompt of 33k tokens (1.27 GiB of fp16 K/V) | 72 tokens/s |
+| Cartridges in the pool, `-c 65536` | 63k tokens mounted | 97 tokens/s |
+| Cartridges in the pool, `-c 131072` | 120k tokens mounted | 94 tokens/s |
+| Cartridges in the pool, `-c 262144` | 258k tokens mounted, 11.0 of 12.3 GiB in use | 87.5 tokens/s |
+| Stock `Q4_K_M` model (16.3 GiB) | 57% of its experts | 26 to 31 tokens/s |
+
+**The limit is all or nothing.** While every expert is on the device, the kernels are compiled without residency
+checks, steps overlap in the queue and are sent as graphs. With one expert missing none of that holds, and the kernels
+that need it fault: a pool of 196,608 tokens with 96% of the experts gave 56 tokens/s, the same as with 75%. The line
+the engine prints at load shows which case a run is in (`... expert pool 6.67 GiB (3072 of 3072 experts, 100%)`).
+Before this round a pool above 65,536 tokens was in the slow case on this card (item 6).
+
+For this card the pool is the better place for a long context than the dense engine: at 30k tokens it decodes at 98
+against 72 tokens/s and holds the K/V in a quarter of the memory.
+
+### What was measured first
+
+- **The two steps "in flight" never overlapped.** `Session::generate` keeps two decode steps in the queue so that the
+  host is not between them. On this backend `waitUntilCompleted` waited for the whole stream, and so did every
+  `Gpu::read` (the token id). `INK_GPU_HOST=1`: 255 waits for the queue per 256 tokens; the GPU stood still while
+  the host encoded the next step (0.25 ms per token on this host, 0.5 ms on the RTX 4090 host of round 2).
+- **A kernel in a graph costs less than a kernel launched by itself.** With every step sent as a CUDA graph the
+  token takes 0.29 ms less (533 kernels: 0.54 us each). The host has time to spare in both cases (it waits 97% of
+  the time), so the difference is on the device.
+- **A graph must survive a change of grids.** The first form recorded a graph per list of (kernel, grid, buffers):
+  the attention grids change every 32 tokens, so 256 tokens recorded 16 graphs at 9 ms each and most of the gain was
+  gone. The form that stayed keys a graph by its list of kernels and gives changed nodes new parameters
+  (`cuGraphExecKernelNodeSetParams`): 2 graphs per run, 3 node updates per token.
+- **A mount was host work.** One cartridge of 29,399 tokens: 1,229 ms, of which 72 ms in kernels. The CPU decoded
+  0.90 GiB of fp16 (0.61 s with 16 threads) and copied it to the device. Of the 72 ms, 60 were
+  `k_swa_load_from_engine`, and that was not the kernel: the sliding-window ring had been written through a host
+  pointer, and the kernel's first reads moved its pages back to the device (1.2 ms once that was fixed).
+- **Where the experts went.** `Engine::load` set aside room for dense fp16 K/V at the engine's context, which for a
+  pool session was 65,536 to 131,072 tokens (2 to 4 GiB): the scratch space of the old mount. The pool itself was
+  not in the account. Measured pool memory: its pages, scales and summaries plus 256 MiB.
+- **The profile overstates small kernels.** `INK_GPU_PROF=1` waits after every launch, which adds about 5 us to
+  each: the profile of a token sums to 10.45 ms, a token takes 7.82 ms. Subtracting 5 us per launch gives the table
+  under "Where the time goes now".
+
+### What changed
+
+1. **Waits per command buffer** (`src/gpu/cudalike.rs`: marks; `src/gpu/mod.rs`). An event is recorded behind the
+   launches of each command buffer; `waitUntilCompleted` waits for that event when no kernel can report a fault
+   (every expert resident). `Gpu::read_done` / `Engine::token_at_done` read a finished result without waiting for
+   what was queued later. 120.6 -> 123.4 tokens/s. `INK_NO_MARKS=1`: as before.
+2. **CUDA graphs** (`submit_graph`; the idea is from inky-lambda). The second time a list of kernels is seen it is
+   recorded: one copy of the setBytes data from a fixed host region to a fixed device region, then the kernels,
+   their bind blocks by value. Later command buffers with the same kernels copy their setBytes data into the host
+   region, update the nodes whose grid or bind block differs, and send the graph with one call. A graph is in use
+   until its last launch is known complete, so two steps in the queue use two graphs. Only for command buffers
+   without indirect dispatches, and only with every expert resident. 123.4 -> 127.9 tokens/s. `INK_GRAPH=0`: off.
+3. **The sampler on the device** (`k_smp_thr`, `k_smp_collect`, `k_smp_draw` in `src/kernels.metal`; CUDA / ROCm).
+   Sampling read 0.8 MB of logits per token and put the host between two steps. The kernels do what
+   `src/sampler.rs` does and write the token where the next step reads it, so a sampled run is pipelined like a
+   greedy one. The list of the K largest logits is exact: the K-th largest of 256 candidates (the 8 largest of each
+   of 32 parts of the vocabulary) is a lower bound of the K-th largest logit, and every logit at or above it is
+   collected. inky-lambda filters candidates on the device and samples on the host. 117.5 -> 126.1 tokens/s.
+   `INK_GPU_SAMPLE=0`: the host sampler. Not enabled on Metal (not tried there).
+4. **Cartridge pages go straight into the pool** (`k_ikv4_to_wht_compress`, `Kv256kPool::append_ikv4_kv`;
+   `inkling-ikv`: `append_ikv4_pages`). The kernel takes the WHT-KV4 records of the file (132 bytes per K/V pair),
+   undoes the cartridge's rotation, adds its K mean, rounds to fp16 as the CPU decoder does, and packs with the
+   pool's own rotation and scale. The pool's format differs from the cartridge's (other signs, a uniform quantizer
+   against Lloyd-Max levels), so this is a conversion on the device and not a copy; it gives the pool the bits the
+   old path gave it. The level x scale products are a table (a product in the kernel would be fused into the first
+   addition of the transform). The engine's K/V buffer is no longer the scratch space of a mount.
+   `INK_IKV_GPU_DECODE=0`: the CPU decoder.
+5. **The sliding-window tail on the device, and no host pointers in a mount** (`k_ikv4_swa_to_fp16`; `inkling-ikv`:
+   `mount_swa_slice_gpu`, `mount_cs_into_engine`). The tail of 1,024 tokens took the CPU 166 ms; the kernel takes 16.
+6. **The memory account of a session with a pool** (`DENSE_RESERVE_CTX`, `EXTRA_RESERVE_BYTES` in `src/engine.rs`;
+   `inkling-ikv`: `set_sparse_reserve`). The session tells the engine the dense context it really uses (16,384
+   tokens) and the bytes of its pool. If the experts then still do not all fit, but would with a prefill batch of
+   256 tokens and dense K/V for 4,096, the engine takes those. A cartridge that is not mounted from its pages is
+   stitched in slices of the dense context that was set aside.
+7. **Weights through page-locked buffers** (`CudaDrv::h2d_many`; after inky-lambda's loader). Threads copy ranges
+   of the mapped file into one of two page-locked buffers of 64 MiB while the stream copies the other to the
+   device. 1,135 -> 990 ms for 6.8 GiB; 4 threads are as fast as 16 on this host (7 GiB/s to the device).
+
+### What did not work
+
+- **Ending the process without destructors.** A run of one token ends 1.2 s after its last line. That time is the
+  driver freeing 8 GiB when the process goes; skipping the destructors and the exit handlers changes nothing.
+- **Loads before sums in `dot_bf16`** (the router and controller matrices of `k_mv`). With the loads of 9 steps
+  issued first those launches are 1 to 2 us faster, and the launches of the large matrices in the same kernel 9 us
+  slower (more registers per thread): 127.9 -> 119.8 tokens/s. With 5 steps: no change in the total.
+- **`k_mv` without the Q2_K and Q3_K paths** (a kernel with fewer branches): no change.
+- **`k_attn_combine` merged into `k_attn`** (`INK_FUSE_COMB=1`, 48 launches fewer per token): 127.9 -> 126.8.
+
+### Where the time goes now
+
+Exact decode at a short context, per token (profile less 5 us per launch; the token takes 7.82 ms):
+
+| Kernel | Per token | What it is |
+|---|---:|---|
+| `k_mv`, q / k / v / gate / rel of a layer visit (48 launches) | 1.4 ms | 11 MB each: 22 us at the card's bandwidth, 30 measured |
+| `k_mv`, output head (1) | 0.84 ms | 380 MB: 0.75 ms at the card's bandwidth |
+| `k_mv`, attention output matrix (48) | 0.65 ms | 4 MB each |
+| `k_mv`, router and controllers (96) | 0.77 ms | 0.6 MB each: latency, not bandwidth |
+| `k_moe_gu_q2k` (48) | 1.65 ms | 8 experts each |
+| `k_moe_down_q2k` (48) | 0.95 ms | |
+| `k_mix` (97) | 0.67 ms | |
+| `k_attn`, `k_attn_combine`, `k_ctrl_apply` | 0.8 ms | |
+
+A token reads 2.42 GB of weights: 4.8 ms at 504 GB/s. This card is within a factor of 1.6 of its memory, the RTX 4090
+(1,000 GB/s) within 2.2. On cards of this class the bytes per token are the lever, and the Q2_K model's are now
+0.85 GB of experts, 1.15 GB of dense matrices (Q4_K, v in Q6_K) and 0.38 GB of output head (Q6_K).
+
+Decode with cartridges mounted costs 2.2 ms per token more than a short context at 29k tokens and 2.9 ms more at 258k:
+tiered sliding-window attention and its combine kernel (1.2 ms against 0.45 for the dense form), sparse attention
+of the 8 full-attention visits (0.9 to 1.2 ms), page scoring (0.3 ms at 29k, 1.2 ms at 258k).
+
+Around a mount, two small prefills now cost more than the mount: the system prompt of 14 tokens 176 ms (99 ms in
+kernels, 85 ms in the host with 8 host pointers into shared buffers), the question of 17 tokens 132 ms (578 waits).
+
+### Next, in order
+
+1. The build of this round on a card with 16 to 24 GB: decode at 258k tokens there (108 tokens/s on the RTX 4090
+   before this round), the graph gain on a card with twice the bandwidth.
+2. The two small prefills around a mount (above).
+3. Decode with a pool: the tiered sliding-window attention.
+4. Bytes per token on 12 GB cards: a question for the model (dense matrices and output head below Q4_K / Q6_K).
+5. Fast mode: at 101 tokens/s against 128 for exact decode it is not worth using on this card either.
 
 ## How to measure
 
