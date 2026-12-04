@@ -71,7 +71,7 @@ impl<'a> Session<'a> {
     /// Greedy decoding is fully pipelined on the GPU: the argmax of step p is the embedding input of step p+1, so the CPU
     /// never sits between steps. Exactly two steps are kept in flight, so the in-flight step always processes the token
     /// just emitted: when generation stops, the context (KV + conv state) is exactly "everything emitted so far".
-    /// Sampling reads the logits back each step.
+    /// Sampling on the host reads the logits back each step.
     pub fn generate(&mut self, first: u32, max: usize, sampler: &mut Sampler, mut on_token: impl FnMut(u32) -> bool) -> usize {
         let t0 = Instant::now();
         let eng = self.eng;
@@ -80,7 +80,11 @@ impl<'a> Session<'a> {
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
-        if sampler.greedy() {
+        // Sampling with the sampler on the device (a GPU with memory of its own) is pipelined like greedy decoding:
+        // the kernels of step p draw the token that step p + 1 embeds.
+        let dev_sampler = !sampler.greedy() && !stop && eng.gpu_sampler_ok(sampler.top_k);
+        if dev_sampler { eng.gpu_sampler_begin(sampler.temp, sampler.top_p, sampler.top_k, sampler.state()); }
+        if sampler.greedy() || dev_sampler {
             if stop { self.pending = Some(tok); }
             else {
                 eng.set_tokens(self.n_past, &[tok]);
@@ -101,7 +105,7 @@ impl<'a> Session<'a> {
                     let (pos, cb) = inflight.pop_front().unwrap();
                     cb.waitUntilCompleted();
                     self.n_past = pos + 1;
-                    tok = eng.token_at(pos + 1);
+                    tok = eng.token_at_done(pos + 1);
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
                     if stop {
@@ -114,6 +118,7 @@ impl<'a> Session<'a> {
                     }
                 }
             }
+            if dev_sampler { sampler.set_state(eng.gpu_sampler_end()); }
         } else {
             while !stop {
                 eng.set_tokens(self.n_past, &[tok]);

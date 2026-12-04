@@ -2,15 +2,28 @@
 name = "inkling"
 version = "0.2.1"
 edition = "2021"
-description = "Hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
+description = "Hand-fused Metal / CUDA / ROCm inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
 license = "GPL-3.0-or-later"
 
+build = "build.rs"
+
+[features]
+# CPU emulator backend for tests on machines without a GPU (needs a C++17 compiler at build time).
+# Not for macOS: the Metal backend is always used there.
+emu = ["dep:cc"]
+
 [dependencies]
+libc = "0.2"
+
+# Apple Silicon: Metal 4
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 block2 = "0.6"
-libc = "0.2"
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [profile.release]
 opt-level = 3

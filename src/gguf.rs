@@ -76,6 +76,9 @@ pub struct Gguf {
     pub file_len: usize,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
+    /// Set by a GPU backend that does not map the file as one buffer (CUDA / ROCm weight image, `gpu/xpool.rs`):
+    /// maps the file offset of a tensor to the offset the kernels use for it.
+    pub remap: Option<std::sync::Arc<dyn Fn(u64) -> u64 + Send + Sync>>,
 }
 
 unsafe impl Send for Gguf {}
@@ -165,7 +168,7 @@ impl Gguf {
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);
             tensors.insert(t.name.clone(), t);
         }
-        Ok(Gguf { file, map, map_len, file_len, kv, tensors })
+        Ok(Gguf { file, map, map_len, file_len, kv, tensors, remap: None })
     }
 
     pub fn u(&self, k: &str) -> u64 {
@@ -191,6 +194,8 @@ impl Gguf {
         self.tensors.get(name).unwrap_or_else(|| panic!("missing tensor {name}"))
     }
     pub fn opt(&self, name: &str) -> Option<&Tensor> { self.tensors.get(name) }
+    /// offset the kernels use for the tensor data at file offset `foff` (the file offset itself on Apple Silicon)
+    pub fn dev_off(&self, foff: u64) -> u64 { match &self.remap { Some(f) => f(foff), None => foff } }
     pub fn bytes(&self, t: &Tensor) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.map.add(t.file_off as usize), t.nbytes as usize) }
     }
