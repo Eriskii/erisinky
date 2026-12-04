@@ -3229,7 +3229,7 @@ impl<'a> Kv256kPool<'a> {
         for _ in 0..N_SLOT {
             for dim in [NKV * HD, NKV * HD, E, E] {
                 let row = 3 * dim * 2;
-                Self::copy_buffer_region(&self.cs_pool_hcs, offset + source_cs as usize * row,
+                Self::copy_buffer_region(self.eng, &self.cs_pool_hcs, offset + source_cs as usize * row,
                     offset + fork_cs as usize * row, row);
                 offset += self.cfg.max_active_batch * row;
             }
@@ -3237,14 +3237,14 @@ impl<'a> Kv256kPool<'a> {
         let scale_row = 2 * NKV * KV_BLK * 2;
         let inner_row = 2 * NKV * KV_BLK * HD * if self.cfg.swa_inner_fp16 { 2 } else { 1 };
         for (&src, &dst) in source.swa_pages.iter().zip(&fork.swa_pages) {
-            Self::copy_page_rows(&self.swa_inner, N_SWA, self.swa_inner_cap, inner_row, src, dst);
+            Self::copy_page_rows(self.eng, &self.swa_inner, N_SWA, self.swa_inner_cap, inner_row, src, dst);
             if !self.cfg.swa_inner_fp16 {
-                Self::copy_page_rows(&self.swa_inner_sc, N_SWA, self.swa_inner_cap, scale_row, src, dst);
+                Self::copy_page_rows(self.eng, &self.swa_inner_sc, N_SWA, self.swa_inner_cap, scale_row, src, dst);
             }
         }
         for (&src, &dst) in source.swa_outer_pages.iter().zip(&fork.swa_outer_pages) {
-            Self::copy_page_rows(&self.swa_outer_comp, N_SWA, self.swa_outer_cap, 2 * NKV * KV_BLK * 32, src, dst);
-            Self::copy_page_rows(&self.swa_outer_sc, N_SWA, self.swa_outer_cap, scale_row, src, dst);
+            Self::copy_page_rows(self.eng, &self.swa_outer_comp, N_SWA, self.swa_outer_cap, 2 * NKV * KV_BLK * 32, src, dst);
+            Self::copy_page_rows(self.eng, &self.swa_outer_sc, N_SWA, self.swa_outer_cap, scale_row, src, dst);
         }
 
         let page_toks = self.cfg.page_toks;
@@ -3259,24 +3259,27 @@ impl<'a> Kv256kPool<'a> {
         let dst = self.lru.alloc_for_logical(lid, false, true, &mut self.cold, &self.kv_comp, &self.kv_scales);
         self.lru.unpin(src);
         let dst = dst?;
-        Self::copy_page_rows(&self.kv_comp, N_FULL, self.lru.hot_cap,
+        Self::copy_page_rows(self.eng, &self.kv_comp, N_FULL, self.lru.hot_cap,
             NKV * page_toks * kv_pair_payload_bytes(self.cfg.kv_bits), src, dst);
-        Self::copy_page_rows(&self.kv_scales, N_FULL, self.lru.hot_cap, 2 * NKV * page_toks * 2, src, dst);
+        Self::copy_page_rows(self.eng, &self.kv_scales, N_FULL, self.lru.hot_cap, 2 * NKV * page_toks * 2, src, dst);
         Ok(Some(lid))
     }
 
-    fn copy_page_rows(buf: &Buf, layers: usize, capacity: usize, row: usize, src: u32, dst: u32) {
+    fn copy_page_rows(eng: &Engine, buf: &Buf, layers: usize, capacity: usize, row: usize, src: u32, dst: u32) {
         for layer in 0..layers {
             let base = layer * capacity;
-            Self::copy_buffer_region(buf, (base + src as usize) * row, (base + dst as usize) * row, row);
+            Self::copy_buffer_region(eng, buf, (base + src as usize) * row, (base + dst as usize) * row, row);
         }
     }
 
-    fn copy_buffer_region(buf: &Buf, src: usize, dst: usize, len: usize) {
+    fn copy_buffer_region(eng: &Engine, buf: &Buf, src: usize, dst: usize, len: usize) {
         assert!(src + len <= buf.length() && dst + len <= buf.length());
-        // The pool owns these shared buffers and has no in-flight GPU work.
-        let bytes = buf.contents().as_ptr() as *mut u8;
-        unsafe { std::ptr::copy(bytes.add(src), bytes.add(dst), len); }
+        if src == dst || len == 0 { return; }
+        // two slots or pages of one buffer never overlap
+        assert!(src + len <= dst || dst + len <= src);
+        // The pool owns these shared buffers and has no in-flight GPU work. `Gpu::copy` is a host copy where the
+        // GPU shares memory with the CPU and a copy on the device otherwise (no pages move to the host).
+        eng.gpu.copy(buf, src, buf, dst, len);
     }
 
     /// Release all pool resources held by `sess` (CS slot, SWA pages, summary pages, and
