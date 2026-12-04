@@ -701,9 +701,7 @@ Run on the RTX 4090: the one pass of "Cards with 16 and 24 GB".
 
 Not run:
 
-- **Metal.** Nothing of this round ran on an Apple GPU. The new kernels are compiled for CUDA / ROCm only, the
-  sampler on the device and the memory account are switched on only for a GPU with memory of its own, and the
-  macOS build was type-checked; the Metal paths should be as they were.
+- **Metal** was not run in this round. It was run afterwards: see "Regression on Metal" below.
 - **ROCm / HIP.** Marks and graphs are off there (waits are for the whole stream, as before). The new kernels
   (sampler, cartridge pages, sliding-window tail) would be used; they compile in the emulator, they did not run
   on an AMD card.
@@ -731,7 +729,51 @@ Not run:
 3. Decode with a pool: the tiered sliding-window attention (1.2 ms per token against 0.45 for the dense form).
 4. Bytes per token on 12 GB cards: a question for the model (dense matrices and output head below Q4_K / Q6_K).
 5. Fast mode: at 101 tokens/s against 128 for exact decode it is not worth using on this card either.
-6. The items of "Not run" that matter to a user: the harness, a real 16 GB card, Metal.
+6. The items of "Not run" that matter to a user: the harness, a real 16 GB card.
+
+## Regression on Metal (2026-12-03)
+
+The port and the three optimization rounds are not meant to change what the Metal backend computes, or how fast.
+This is the check of that, on a MacBook Pro with an Apple M4 Max (128 GB, macOS 26.6).
+
+- **Baseline:** `feat/m1-m4-and-compressed-models` (`b103582`): upstream `main` (`41f3bd6`) with the support for
+  M1 to M4. The port stack sits on top of it.
+- **Under test:** `feat/session-forks`: `opt/cuda-kernels` (`fc823f4`) with the session forks of upstream's pull
+  request 9 and `check-fork`.
+- Both built with `cargo build --release` and run one after the other with the same model files.
+
+| Check | Baseline | This stack |
+|---|---|---|
+| Logit hash, decode, stock `Q4_K_M` (`check-tokens --ref ref/haiku`) | `546384f34e0a1858`, 39/39 | the same |
+| Logit hash, prefill of 40 tokens, stock (`INK_PF=40`) | `ddfecce66e84d269`, 21/21 | the same |
+| Logit hash, decode, Q2_K (`--ref ref/haiku.ff1024-healed-q2k`) | `1a8f6ce5a0e33cc8`, 39/39 | the same |
+| Logit hash, prefill of 40 tokens, Q2_K | `844b2b244b99f339`, 21/21 | the same |
+| `check-spec` (speculative decoding, dense and sparse), both models | passes | passes |
+| `bench-256k`, parts 1 to 4 (codec cosines, page scoring and needle recall, 48-layer KL and argmax, radix and LRU) | | the same text with the timings masked |
+| `inkling-ikv check -n 32 -c 8192` (upstream `inkling-ikv` `4756286` on the baseline, the merged `cuda-port` on this stack, the same input files) | | no line differs with the timings masked |
+| `check-fork`, both models | (does not exist) | passes |
+
+The baseline has no `check-tokens`; the function was added to a scratch copy of it for the hashes.
+
+Speed, stock model, the two builds run alternately (the machine was in use: the same binary varies by 20% from one
+minute to the next, so only pairs are compared):
+
+| | Baseline | This stack |
+|---|---:|---:|
+| Dense prefill of 2,394 tokens, four pairs | 675 to 730 tokens/s | 664 to 712 |
+| Dense decode, two pairs | 55.0 and 58.9 tokens/s | 55.2 and 59.6 |
+| Sparse pool at 262,144 tokens, one stream, time per step, ten pairs | median 32.0 ms | median 32.2 ms |
+
+No difference beyond the noise of the machine.
+
+What the Metal compiler sees differently from the baseline (found by removing the `#ifdef INK_RT_H` blocks from the
+kernel sources of both and comparing): `INK_XW` in place of the expert address expression (it expands to the same
+expression), nine `#pragma unroll` on accumulator loops of `prefill.metal`, and the split forms of the three
+long-context kernels, whose number of parts is an argument (1 on Metal) and no longer a constant. None of them
+shows in the timings above.
+
+Not run on Metal: an M1, M2, M3 or M5; the batched engine beyond `bench-256k`; the multi-stream and persona
+servers.
 
 ## How to measure
 

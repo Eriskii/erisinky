@@ -131,6 +131,19 @@ before it runs a command.
 The harness uses the same pool and the same mount code as `read --sparse`, which is what the numbers above come
 from. **A harness session itself has not been run on an NVIDIA card yet.**
 
+**Your own harness.** If you already use Claude Code, OpenCode or anything written for Ollama or for the OpenAI
+API, keep it and start the server instead:
+
+```sh
+$IKV serve --slow --dir /path/to/repo -c 131072 --pool-bits 4 --kv-bits 4 -m $M      # http://127.0.0.1:8080
+```
+
+It answers in three formats on one port: OpenAI chat completions (`/v1`), Anthropic Messages (`/v1/messages`) and
+Ollama (`/api/chat`). It packs the files of the directory into cartridges in the background and mounts one when
+its text shows up in a request, and it keeps the conversation in the context between requests, so a turn reads
+only what is new. The README of `inkling-ikv` has the settings for each harness and what the server prints.
+**The server has been run on Apple GPUs only; it has not been run on an NVIDIA card yet.**
+
 ## 6. Things to know
 
 - **Leave memory to other programs** with `--vram GB` (or `INK_VRAM=GB`): the engine then plans with that much and
