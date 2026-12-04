@@ -754,14 +754,14 @@ impl DiskExpertLoader {
             let dn_stg_off = gu_total.div_ceil(4096) * 4096;
             let stg_bytes = dn_stg_off + dn_total;
             assert!(
-                l.gu.off + gu_total <= eng.g.file_len as u64 && l.dn.off + dn_total <= eng.g.file_len as u64,
+                l.gu.foff + gu_total <= eng.g.file_len as u64 && l.dn.foff + dn_total <= eng.g.file_len as u64,
                 "layer {ip} expert tensor exceeds GGUF file length"
             );
             specs[ip] = LayerDiskSpec {
-                gu_file_off: l.gu.off,
+                gu_file_off: l.gu.foff,
                 gu_expert_bytes: l.gu.expert_bytes,
                 gu_total_bytes: gu_total,
-                dn_file_off: l.dn.off,
+                dn_file_off: l.dn.foff,
                 dn_expert_bytes: l.dn.expert_bytes,
                 dn_total_bytes: dn_total,
                 dn_stg_off,

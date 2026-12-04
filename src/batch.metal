@@ -141,7 +141,7 @@ kernel void k_moe_dir_gu(device const uchar * W [[buffer(0)]], device float * A 
     device const uint * tl = (device const uint *) (A + a.tiles_off) + tgq.x * 4;
     const uint e = tl[0], as0 = tl[1];
     const uint row = tgq.y * 4 + sg;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * wp[2] = { W + ebase + (ulong) row * a.row_bytes, W + ebase + (ulong) (FF + row) * a.row_bytes };
     device const half * X = (device const half *) (A + a.xh_off);
     const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
@@ -245,7 +245,7 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
     device const uint * tl = (device const uint *) (A + a.tiles_off) + tgq.x * 4;
     const uint e = tl[0], as0 = tl[1];
     const uint row0 = (tgq.y * 4 + sg) * 2;
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
     const int nb = a.K / 32;
     float sumf[2][NT];
