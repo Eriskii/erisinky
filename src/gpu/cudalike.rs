@@ -94,6 +94,8 @@ type FnRtcCompile = unsafe extern "C" fn(*mut c_void, c_int, *const *const c_cha
 type FnRtcSize = unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int;
 type FnRtcGet = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
 type FnRtcDestroy = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+type FnHipMemAdvise = unsafe extern "C" fn(u64, usize, c_int, c_int) -> c_int;
+type FnHipMemPrefetch = unsafe extern "C" fn(u64, usize, c_int, *mut c_void) -> c_int;
 
 struct Api {
     mem_info: FnMemInfo,
@@ -104,6 +106,8 @@ struct Api {
     free: FnFree,
     memset8: Option<FnMemset8>,
     hip_memset: Option<FnHipMemset>,
+    hip_mem_advise: Option<FnHipMemAdvise>,
+    hip_mem_prefetch: Option<FnHipMemPrefetch>,
     /// copy in the order of the stream (a plain host-to-device copy is not ordered with a non-blocking stream)
     h2d_async: FnH2DAsync,
     host_alloc: FnHostAlloc,
@@ -131,6 +135,7 @@ struct LogEntry { f: u64, bind: u64, grid: (u32, u32, u32), tg: u32 }
 pub struct CudaDrv {
     pub vendor: Vendor,
     api: Api,
+    ordinal: c_int,
     name: String,
     stream: *mut c_void,
     /// compiled libraries: id -> module handle
@@ -305,6 +310,8 @@ impl CudaDrv {
             free: sym!(cu, FnFree, "cuMemFree_v2"),
             memset8: Some(sym!(cu, FnMemset8, "cuMemsetD8_v2")),
             hip_memset: None,
+            hip_mem_advise: None,
+            hip_mem_prefetch: None,
             h2d_async: sym!(cu, FnH2DAsync, "cuMemcpyHtoDAsync_v2"),
             host_alloc: sym!(cu, FnHostAlloc, "cuMemHostAlloc"),
             host_free: sym!(cu, FnHostFree, "cuMemFreeHost"),
@@ -352,7 +359,7 @@ impl CudaDrv {
             let f: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> c_int = unsafe { std::mem::transmute(p) };
             unsafe { f(&mut cc.0, &mut cc.1, dev); }
         }
-        let mut d = Self::finish(v, api, name, stream, vec![cu, rtc])?;
+        let mut d = Self::finish(v, api, ordinal, name, stream, vec![cu, rtc])?;
         d.cc = (cc.0 as u32, cc.1 as u32);
         Ok(d)
     }
@@ -382,6 +389,8 @@ impl CudaDrv {
             free: sym!(hip, FnFree, "hipFree"),
             memset8: None,
             hip_memset: Some(sym!(hip, FnHipMemset, "hipMemset")),
+            hip_mem_advise: hip.sym("hipMemAdvise").ok().map(|f| unsafe { std::mem::transmute(f) }),
+            hip_mem_prefetch: hip.sym("hipMemPrefetchAsync").ok().map(|f| unsafe { std::mem::transmute(f) }),
             h2d_async: sym!(hip, FnH2DAsync, "hipMemcpyHtoDAsync"),
             host_alloc: sym!(hip, FnHostAlloc, "hipHostMalloc"),
             host_free: sym!(hip, FnHostFree, "hipHostFree"),
@@ -389,7 +398,10 @@ impl CudaDrv {
             d2h: sym!(hip, FnD2H, "hipMemcpyDtoH"),
             d2d: sym!(hip, FnD2D, "hipMemcpyDtoD"),
             stream_sync: sym!(hip, FnStreamSync, "hipStreamSynchronize"),
-            events: None,       // (not tried on HIP: every wait is for the whole stream)
+            events: match (hip.sym("hipEventCreateWithFlags"), hip.sym("hipEventRecord"), hip.sym("hipEventSynchronize")) {
+                (Ok(c), Ok(r), Ok(w)) if std::env::var("INK_NO_MARKS").is_err() => unsafe { Some((std::mem::transmute(c), std::mem::transmute(r), std::mem::transmute(w))) },
+                _ => None,
+            },
             graph: None,
             launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
             rtc_create: sym!(r, FnRtcCreate, "hiprtcCreateProgram"),
@@ -415,13 +427,13 @@ impl CudaDrv {
         check(v, "hipStreamCreateWithFlags", unsafe { stream_create(&mut stream, 1) });
         let mut libs = vec![hip];
         if let Some(r) = rtc { libs.push(r); }
-        Self::finish(v, api, name, stream, libs)
+        Self::finish(v, api, ordinal, name, stream, libs)
     }
 
-    fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
+    fn finish(vendor: Vendor, api: Api, ordinal: c_int, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
-            vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
-            lazy: vendor == Vendor::Cuda && std::env::var("INK_KERNEL_WHOLE").is_err(), lazy_libs: Default::default(), lazy_fns: Default::default(),
+            vendor, api, ordinal, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
+            lazy: std::env::var("INK_KERNEL_WHOLE").is_err(), lazy_libs: Default::default(), lazy_fns: Default::default(),
             lazy_stat: Default::default(), probe_fn: Cell::new(None), xall: Cell::new(false),
             prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             prof_split: std::env::var("INK_GPU_PROF").is_ok_and(|v| v == "2"),
@@ -489,6 +501,17 @@ impl CudaDrv {
                 // managed (unified) memory: one address for the CPU and the GPU; pages move to the side that uses them
                 let rc = unsafe { (self.api.alloc_managed)(&mut p, len, 1) };
                 if rc != 0 { panic!("cannot allocate {} MiB of CPU+GPU shared memory (error {rc}){}", len >> 20, hint(self.vendor, rc)); }
+                if self.vendor == Vendor::Hip {
+                    if let Some(adv) = self.api.hip_mem_advise {
+                        unsafe {
+                            adv(p, len, 3, self.ordinal);   // hipMemAdviseSetPreferredLocation
+                            adv(p, len, 100, self.ordinal); // hipMemAdviseSetCoarseGrain
+                        }
+                    }
+                    if let Some(pf) = self.api.hip_mem_prefetch {
+                        unsafe { pf(p, len, self.ordinal, self.stream); }
+                    }
+                }
                 self.zero(p, len);
                 if self.debug { self.allocs.borrow_mut().insert(p, (len, true)); }
                 (p, p as *mut u8)
@@ -766,7 +789,7 @@ impl CudaDrv {
         let mut st = self.lazy_stat.get();
         if code.is_empty() {
             if !compile { return None; }
-            if st[0] == 0 { eprintln!("[inkling] compiling CUDA kernels as they are first used (about a second each, once per device) ..."); }
+            if st[0] == 0 { eprintln!("[inkling] compiling {} kernels as they are first used (about a second each, once per device) ...", if self.vendor == Vendor::Cuda { "CUDA" } else { "HIP" }); }
             let pk = if pk_t > 0 { format!("#define INK_PK_T {pk_t}u\n") } else { String::new() };
             match self.try_compile(&format!("{pk}{head}INK_ENTRY({name})\nINK_RT_END\n")) {
                 Ok(c) => code = c,
@@ -789,7 +812,7 @@ impl CudaDrv {
             }
         } else { st[1] += 1; }
         self.lazy_stat.set(st);
-        if code.last() != Some(&0) { code.push(0); }      // PTX is a C string
+        if self.vendor == Vendor::Cuda && code.last() != Some(&0) { code.push(0); }      // PTX is a C string
         let mut m: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) };
         if rc != 0 {
@@ -886,7 +909,7 @@ impl CudaDrv {
     fn lazy_probe(&self) -> Option<*mut c_void> {
         if let Some(f) = self.probe_fn.get() { return Some(f as *mut c_void); }
         let mut code = self.try_compile("extern \"C\" __global__ void ink_probe(const unsigned char * p, unsigned long long n, unsigned int * out) { out[0] = (unsigned int) p[0] + (unsigned int) p[n - 1]; }\n").ok()?;
-        if code.last() != Some(&0) { code.push(0); }
+        if self.vendor == Vendor::Cuda && code.last() != Some(&0) { code.push(0); }
         let (mut m, mut pf): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
         if unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) } != 0 { return None; }
         if unsafe { (self.api.mod_get_fn)(&mut pf, m, c"ink_probe".as_ptr()) } != 0 || pf.is_null() { return None; }
