@@ -220,10 +220,10 @@ compiles the kernels of a model geometry in 154 s.
 
 ### Real GPU: AMD Radeon RX 6750 XT (12 GB), ROCm
 
-Run by a contributor (dave-9000ish) on their own card and reported in two pull requests on the fork
-(`jakemannix/erisinky` 8 and 10): an RX 6750 XT (`gfx1031`, RDNA2, 12 GB, in an external enclosure) with the
+Run by a contributor (dave-9000ish) on their own card, who also wrote the changes that made it fast: an
+RX 6750 XT (`gfx1031`, RDNA2, 12 GB, in an external enclosure) with the
 user-space ROCm 7.13 packages (`libamdhip64.so.7`, `libhiprtc.so.7`). Their changes are in `src/gpu/cudalike.rs`,
-`src/gpu/mod.rs` and `src/gpu/rt/ink_rt.h`. The numbers are from the head of the second pull request (before the
+`src/gpu/mod.rs` and `src/gpu/rt/ink_rt.h`. The numbers are from their branch with both parts of that work (before the
 session forks were merged). The llama.cpp column is their run of llama.cpp's ROCm backend on the same card.
 
 | Test | This engine | llama.cpp on the card |
@@ -238,7 +238,7 @@ session forks were merged). The llama.cpp column is their run of llama.cpp's ROC
 | `read --sparse`, 3 cartridges (26,538 tokens), pool of 131,072 | mount 84 ms, first token after 537 ms, decode 57 tokens/s | |
 | The same with a pool of 262,144 | every expert on the card; mount 82 ms, decode 57 tokens/s | |
 | Pool after a mount on the GPU against the CPU decoder (`INK_IKV_POOL_HASH=1`) | the same seven hashes | |
-| Fast mode (measured before the second pull request) | 7 tokens/s: use `--slow` | |
+| Fast mode (measured before the second part of that work) | 7 tokens/s: use `--slow` | |
 
 What it took on this card:
 

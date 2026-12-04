@@ -161,7 +161,7 @@ OpenCode were run against it on an Apple GPU only.**
 - **If something looks wrong**, these switches turn the newer paths off one at a time: `INK_GRAPH=0` (CUDA graphs),
   `INK_NO_MARKS=1` (overlapping steps), `INK_GPU_SAMPLE=0` (sampler on the card), `INK_IKV_GPU_DECODE=0` (cartridge
   mount on the card). `INK_GPU_HOST=1` prints where the host's time goes; `INK_GPU_DEBUG=1` names a kernel that fails.
-- **What has been tested and what has not** is listed in `changes_from_upstream.md` ("Tested where"), with the
+- **What has been tested and what has not** is listed in `multi_backend_changes.md` ("Tested where"), with the
   detail in `cuda_tuning.md`. In short: an RTX 4070 Ti and an RTX 4090 with the commands on this page, an RTX 5080
   (16 GB) for the regression and the server; not the interactive harness.
 

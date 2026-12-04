@@ -736,10 +736,10 @@ Not run:
 The port and the three optimization rounds are not meant to change what the Metal backend computes, or how fast.
 This is the check of that, on a MacBook Pro with an Apple M4 Max (128 GB, macOS 26.6).
 
-- **Baseline:** `feat/m1-m4-and-compressed-models` (`b103582`): upstream `main` (`41f3bd6`) with the support for
-  M1 to M4. The port stack sits on top of it.
-- **Under test:** `feat/session-forks`: `opt/cuda-kernels` (`fc823f4`) with the session forks of upstream's pull
-  request 9 and `check-fork`.
+- **Baseline:** `main` (`41f3bd6`) with the support for M1 to M4 (`b103582`, the head of pull request 8). The
+  port sits on top of it.
+- **Under test:** the port with the three optimization rounds, the session forks of pull request 9 and
+  `check-fork` (`c5fce16`).
 - Both built with `cargo build --release` and run one after the other with the same model files.
 
 | Check | Baseline | This stack |
@@ -750,7 +750,7 @@ This is the check of that, on a MacBook Pro with an Apple M4 Max (128 GB, macOS 
 | Logit hash, prefill of 40 tokens, Q2_K | `844b2b244b99f339`, 21/21 | the same |
 | `check-spec` (speculative decoding, dense and sparse), both models | passes | passes |
 | `bench-256k`, parts 1 to 4 (codec cosines, page scoring and needle recall, 48-layer KL and argmax, radix and LRU) | | the same text with the timings masked |
-| `inkling-ikv check -n 32 -c 8192` (upstream `inkling-ikv` `4756286` on the baseline, the merged `cuda-port` on this stack, the same input files) | | no line differs with the timings masked |
+| `inkling-ikv check -n 32 -c 8192` (`inkling-ikv` at its `main`, `4756286`, on the baseline; its matching change set on this stack; the same input files) | | no line differs with the timings masked |
 | `check-fork`, both models | (does not exist) | passes |
 
 The baseline has no `check-tokens`; the function was added to a scratch copy of it for the hashes.
@@ -780,9 +780,9 @@ two requests through the server) in a few minutes.
 
 ## Regression on CUDA after the merges (2026-12-03, RTX 5080)
 
-After upstream's `inkling-ikv` 0.2.1, the session forks and the ROCm pull request (8) were merged, the build of
-the afternoon (engine `7632413`, `inkling-ikv` `4388ce0`: the state the round-3 numbers come from) and the merged
-build (engine `054d084`, `inkling-ikv` `7339cb3`) ran the same commands on one pod: an RTX 5080 (16 GB, driver
+After `inkling-ikv` 0.2.1, the session forks and the first part of the AMD work were merged, the build of the
+afternoon (`7632413`: the state the round-3 numbers come from) and the merged build (`054d084`), each with the
+cartridge tool of its day, ran the same commands on one pod: an RTX 5080 (16 GB, driver
 580.178), Q2_K model. No RTX 4070 Ti was to be had that hour.
 
 | | Afternoon build | Merged build |
@@ -820,10 +820,10 @@ New in the merged build, first run on CUDA:
   needs before the model is loaded, as `read --sparse` does.
 
 Not run that night: a card with 12 GB of its own; the stock model; Claude Code or OpenCode against the server on
-CUDA (they ran against it on an Apple GPU); ROCm with the merged build (the author of pull request 8 ran its
-head on an RX 6750 XT).
+CUDA (they ran against it on an Apple GPU); ROCm with the merged build (the author of the AMD work ran their own
+branch on an RX 6750 XT).
 
-Merged after this run and not run on an NVIDIA card: the second ROCm pull request (10). It adds a path for AMD
+Merged after this run and not run on an NVIDIA card: the second part of the AMD work. It adds a path for AMD
 cards without concurrent managed access and a matrix multiply for AMD; on NVIDIA it changes two things in the
 host code (every launch, read and write asks whether host copies of buffers exist, and set-up buffers are copied
 to the card explicitly), and the kernels NVIDIA compiles stay the ones measured here. Its AMD numbers (decode 78
