@@ -25,7 +25,7 @@
 // goy / goz are the offsets of this launch, gy / gz the size of the whole dispatch); the number of the launch in the
 // host log; and the context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2] = number + 1 of the
 // last launch that started with the flag clear, ctx[4..] = the records.
-struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; };
+struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; unsigned int pk_t, pk_gx; };
 
 #if defined(INK_EMU)
   #include <cmath>
@@ -66,6 +66,17 @@ struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long
   #ifndef INK_NS
   #define INK_NS ink_emu_lib
   #endif
+#elif defined(INK_ONE)
+  // One kernel per translation unit (gpu/cudalike.rs, the default on CUDA): every kernel of the library is a template
+  // that nothing instantiates, and the unit ends with INK_ENTRY of the one kernel it is for. The compiler then parses
+  // the library (a fraction of a second) and generates code for one kernel, instead of for all of them.
+  #define INK_KERNEL(name) template <int INK_U> __device__ __forceinline__ void ink_k_ ## name
+  // The entry gets the bind block by value: its fields are then kernel parameters (the compiler takes the struct
+  // apart), not words that every thread reads from device memory, and the buffer addresses are known to be
+  // device addresses. The driver passes the host copy of the block (gpu/cudalike.rs, launch_raw).
+  #define INK_ENTRY(name) extern "C" __global__ void name(const ink_bind_t __B) { ink_k_ ## name<0>(&__B); }
+  #define INK_REGISTER(name)
+  #define INK_NS ink
 #else
   #define INK_KERNEL(name) extern "C" __global__ void name
   #define INK_REGISTER(name)
@@ -81,12 +92,41 @@ namespace INK_NS {
 
 // A kernel that starts while the fault word is set returns at once (see gpu/cudalike.rs: the
 // host repairs the fault and replays the launches from the first one that saw it).
+// A device block can hold several threadgroups of a kernel: starting a block costs time on NVIDIA and AMD GPUs, and a
+// kernel made of many small threadgroups pays that often (docs/cuda_tuning.md). The driver packs the threadgroups of
+// kernels that have no threadgroup memory and no barriers (gpu/mod.rs, PACKED). Such a kernel is compiled a second
+// time with INK_PK_T = the threads of one of its threadgroups (a power of two): a block then has a multiple of
+// INK_PK_T threads, and the bind block has the number of threadgroups in x (pk_gx; the last block may have fewer).
+// Everything is a constant shift or mask; a unit without INK_PK_T has the plain coordinates.
+#ifdef INK_PK_T
+  #define INK_TID() (threadIdx.x & (INK_PK_T - 1u))
+  #define INK_TGX(b) (blockIdx.x * (blockDim.x / INK_PK_T) + threadIdx.x / INK_PK_T)
+  #define INK_GX(b) ((b)->pk_gx)
+  #define INK_TGN() ((unsigned int) INK_PK_T)
+  #define INK_PK_ENTER(b) if (INK_TGX(b) >= (b)->pk_gx) return;
+#else
+  #define INK_TID() (threadIdx.x)
+  #define INK_TGX(b) (blockIdx.x)
+  #define INK_GX(b) (gridDim.x)
+  #define INK_TGN() (blockDim.x)
+  #define INK_PK_ENTER(b)
+#endif
 #if defined(INK_EMU)
 // (the emulator samples the flag once per block, as the threads of a block start together on a GPU)
 #define INK_ENTER(b) do { if (ink_emu_cur->skip) return; if (threadIdx.x == 0 && (b)->ctx) (b)->ctx[2] = (unsigned int) (b)->seq + 1u; } while (0)
 #else
+#if defined(INK_XALL)
+// (no faults in this run: nothing to check and nothing to record at the start of a kernel)
+#define INK_ENTER(b) do { INK_PK_ENTER(b) } while (0)
+#else
+// (The note of the launch number is written only where it is not there yet. Every threadgroup wrote it before, and
+//  thousands of writes of one word from all processors of the GPU took longer than the work of a small kernel: an
+//  empty kernel with 2,048 threadgroups took 20 us on an RTX 4090, 13 us in this form and 3 us without the check.)
 #define INK_ENTER(b) do { if ((b)->ctx) { if (*(const volatile unsigned int *) (b)->ctx) return; \
-                                         if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } } while (0)
+                                         if (threadIdx.x == 0 && *(const volatile unsigned int *) ((b)->ctx + 2) != (unsigned int) (b)->seq + 1u) \
+                                             *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } \
+                         INK_PK_ENTER(b) } while (0)
+#endif
 #endif
 
 typedef unsigned char uchar;
@@ -487,8 +527,45 @@ INK_FN bool ink_xguard(const uchar * W, ulong tbase, const float * sel, uint n) 
     }
     return ok;
 }
+#if defined(INK_XALL)
+// Every expert is on the device for the whole run (the pool holds all of them; the driver sets INK_XALL after the
+// preload): there are no faults, so a thread does not check the residency of the experts of its token (16 table
+// reads per thread in the MoE kernels) and does not mark the expert it reads as used.
+INK_FN ulong ink_xw_all(const uchar * W, ulong tbase, uint e, ulong ebytes) {
+    if (!(tbase & INK_XTAG)) return tbase + (ulong) e * ebytes;
+    const uint * tab = (const uint *) (W + 4096);
+    return (ulong) tab[((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u + e] << 8;
+}
+#define INK_XW(W, tbase, e, ebytes) ink_xw_all((const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
+#define INK_XGUARD(W, tbase, sel, n)
+#else
 #define INK_XW(W, tbase, e, ebytes) ink_xw((const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
 #define INK_XGUARD(W, tbase, sel, n) do { if (!ink_xguard((const uchar *) (W), (tbase), (sel), (uint) (n))) return; } while (0)
+#endif
+
+// ------------------------------------------------------------------------------------------
+// Wide loads. A vector here has the alignment of its element (the kernels cast pointers of any alignment to vector
+// pointers), so `*(const float4 *) p` is four loads. Where a kernel knows that an address is 16-byte aligned it can
+// ask for one load of 16 bytes (NVIDIA: `ld.global.v4`); elsewhere these are the four loads.
+// ------------------------------------------------------------------------------------------
+INK_FN float4 ink_ld4f(const float * p) {
+#if defined(INK_CUDA)
+    float4 r;
+    asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+    return r;
+#else
+    return float4(p[0], p[1], p[2], p[3]);
+#endif
+}
+INK_FN uint4 ink_ld4u(const uint * p) {
+#if defined(INK_CUDA)
+    uint4 r;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+#else
+    return uint4(p[0], p[1], p[2], p[3]);
+#endif
+}
 
 // ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the
@@ -552,6 +629,13 @@ template <class T> INK_FN void simdgroup_store(const ink_sgm<float> & m, T * p, 
 // layout the engine verifies at load (Engine::layout_ok): N = 64 with capacity 32 keeps rows r and
 // r + 32 of one token in the same thread (elements i and i + 16).
 // ------------------------------------------------------------------------------------------
+// tensor cores: NVIDIA only, set by the driver for sm_80 and newer (`INK_TC=0` in the environment switches it off)
+#if defined(INK_CUDA) && defined(INK_TC) && INK_TC
+#define INK_TC_ON 1
+#else
+#define INK_TC_ON 0
+#endif
+
 template <class I, int R> struct dextents {
     I e[R];
     INK_FN dextents(I a, I b) { e[0] = a; e[1] = b; }
@@ -589,7 +673,24 @@ template <class V, int M, int N, int P> struct ink_coop {
     INK_FN array<int, 2> get_multidimensional_index(int i) const {
         const uint p = me();
         array<int, 2> r;
+#if INK_TC_ON
+        // tensor cores, prefill attention (8 warps; see ink_mm_tc_qk and ink_mm_tc_pv): warp w has the queries
+        // 16 (w / 4) .. + 15; its accumulators are blocks of 8 columns, and in each block a thread (g, t) holds the
+        // queries g and g + 8 with the columns 2t and 2t + 1
+        if (P == 256 && M == 32 && (N == 64 || N == 128)) {
+            const int w = (int) (p >> 5), g = (int) ((p >> 2) & 7u), t = (int) (p & 3u), per = N / 32;      // blocks per warp: 2 or 4
+            r.v[1] = 16 * (w >> 2) + g + 8 * ((i >> 1) & 1);
+            r.v[0] = 8 * (per * (w & 3) + (i >> 2)) + 2 * t + (i & 1);
+            return r;
+        }
+        // tensor cores, the small-batch products of the verify step and of the drafter (see ink_mm_tc_r16xt8): a thread
+        // (g, t) holds the rows g and g + 8 for the tokens 2t and 2t + 1
+        if (P == 32 && M == 8 && N == 16) { r.v[0] = (int) (p >> 2) + 8 * (i >> 1); r.v[1] = 2 * (int) (p & 3u) + (i & 1); return r; }
+        // tensor cores: the layout of the m16n8k16 accumulators (see ink_mm_tc_16x64x32)
+        if (N == 64 && CAP == 32) { r.v[1] = (int) (p >> 2) + 8 * (i >> 4); r.v[0] = 8 * ((i & 15) >> 1) + 2 * (int) (p & 3u) + (i & 1); }
+#else
         if (N == 64 && CAP == 32) { r.v[1] = (int) (p / 2u); r.v[0] = (i / 16) * 32 + (int) (p % 2u) * 16 + (i % 16); }
+#endif
         else { const uint g = p * (uint) CAP + (uint) i; r.v[1] = (int) (g / (uint) N); r.v[0] = (int) (g % (uint) N); }
         return r;
     }
@@ -598,6 +699,7 @@ template <class V, int M, int N, int P> struct ink_coop {
     INK_FN const V & operator[](int i) const { return v[i]; }
     /// write this thread's elements that lie inside the destination
     template <class T, class E, class Kd> INK_FN void store(const tensor<T, E, Kd> & d) const {
+        #pragma unroll
         for (int i = 0; i < CAP; i++) {
             if (!is_valid_element(i)) continue;
             const array<int, 2> ix = get_multidimensional_index(i);
@@ -605,6 +707,7 @@ template <class V, int M, int N, int P> struct ink_coop {
         }
     }
     template <class T, class E, class Kd> INK_FN void load(const tensor<T, E, Kd> & d) {
+        #pragma unroll
         for (int i = 0; i < CAP; i++) {
             if (!is_valid_element(i)) continue;
             const array<int, 2> ix = get_multidimensional_index(i);
@@ -613,11 +716,185 @@ template <class V, int M, int N, int P> struct ink_coop {
     }
 };
 
+// ---- the hot shape of the fp16 GEMMs (prefill.metal, SGOP): 16 tokens x 64 rows x 32 k per simdgroup, accumulate.
+// Thread p holds token p / 2 and the rows nb .. nb + 15 and 32 + nb .. 32 + nb + 15 (nb = 16 * (p & 1)); element i
+// is row (i / 16) * 32 + nb + i % 16. The arithmetic per element is that of the generic loop in matmul2d::run (a sum
+// of 32 products that starts at zero and runs in k order, then one add to the accumulator), so the results are the
+// same bits. What differs is the order of the work: the 32 inputs of the token are converted once and stay in
+// registers, the row addresses are constants of the loop, and INK_MM_R rows advance together, so that the sum of
+// one row does not wait for the sum of another.
+//   INK_MM_VARIANT 0: the generic loop for every shape.  1 (default): this function for the hot shape.
+//   INK_MM_R: rows that advance together (1, 2, 4, 8 or 16).
+#ifndef INK_MM_VARIANT
+#define INK_MM_VARIANT 1
+#endif
+#ifndef INK_MM_R
+#define INK_MM_R 4
+#endif
+template <class TA, class TB, class V>
+INK_FN void ink_mm_sg_16x64x32(const TA * xp, int lk, const TB * wp, V * acc, uint p) {
+    float x[32];        // (inputs past the end of a short last k-step are zeros and are not read)
+    #pragma unroll
+    for (int k = 0; k < 32; k++) x[k] = k < lk ? (float) xp[k] : 0.0f;
+    const TB * w0 = wp + (p & 1u) * (16u * 32u);
+    #pragma unroll
+    for (int hf = 0; hf < 2; hf++) {
+        const TB * wb = w0 + hf * (32 * 32);
+        V * a = acc + hf * 16;
+        #pragma unroll
+        for (int g = 0; g < 16; g += INK_MM_R) {
+            float s[INK_MM_R];
+            #pragma unroll
+            for (int j = 0; j < INK_MM_R; j++) s[j] = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 32; k++)
+#if INK_MM_VARIANT == 2      // (measurement: a fused multiply-add written out, to see what the compiler does with the line below)
+                for (int j = 0; j < INK_MM_R; j++) s[j] = fmaf(x[k], (float) wb[(g + j) * 32 + k], s[j]);
+#else
+                for (int j = 0; j < INK_MM_R; j++) s[j] += x[k] * (float) wb[(g + j) * 32 + k];
+#endif
+            for (int j = 0; j < INK_MM_R; j++) a[g + j] = V((float) a[g + j] + s[j]);
+        }
+    }
+}
+
+#if INK_TC_ON
+// ---- the same shape on NVIDIA tensor cores (sm_80 and newer; the driver sets INK_TC and INK_ACC_WIDTH 2).
+// One PTX instruction, mma.sync.aligned.m16n8k16 with f16 inputs and f32 accumulators, multiplies a 16 x 16 block of A
+// with a 16 x 8 block of B for the whole warp. Here A is the token block (16 tokens x 16 k) and B the weight block
+// (16 k x 8 rows), so a k-step of 32 with 64 rows is 2 x 8 instructions.
+// The registers of a thread are fixed by the PTX ISA ("Matrix fragments for mma.m16n8k16 with floating point type").
+// With g = lane / 4 and t = lane % 4:
+//   A, four registers of two halves:  (token g, k 2t..2t+1), (token g+8, k 2t..2t+1), (token g, k 2t+8..), (token g+8, k 2t+8..)
+//   B, two registers of two halves:   (k 2t..2t+1, row g), (k 2t+8..2t+9, row g)
+//   C / D, four floats:               (token g, row 2t), (token g, row 2t+1), (token g+8, row 2t), (token g+8, row 2t+1)
+// So a thread accumulates, for the tokens g and g + 8, the rows 2t and 2t + 1 of each block of 8 rows: pairs of
+// consecutive rows, and row r together with row r + 32. That is the "pair" layout the kernels have for Apple M1-M4
+// (INK_ACC_WIDTH 2). Element i of the thread: token g + 8 * (i / 16), row 8 * ((i % 16) / 2) + 2t + i % 2.
+// The ISA leaves the order of the accumulation and the rounding open (with f32 accumulators: at least single
+// precision), so the low bits differ from the scalar loop.
+INK_FN uint ink_ld2h(const ushort * p) { return *(const uint *) p; }
+// (written out without loops: with constant indices the compiler keeps the 32 accumulators in registers over
+//  the whole k loop of the kernel; with a loop around the instruction they went to stack memory)
+#define INK_MMA(nb, kb) { \
+    const uint b0 = ink_ld2h(wg + (nb) * 256 + (kb)), b1 = ink_ld2h(wg + (nb) * 256 + (kb) + 8); \
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" \
+                 : "=f"(acc[2 * (nb)]), "=f"(acc[2 * (nb) + 1]), "=f"(acc[16 + 2 * (nb)]), "=f"(acc[17 + 2 * (nb)]) \
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), \
+                   "f"(acc[2 * (nb)]), "f"(acc[2 * (nb) + 1]), "f"(acc[16 + 2 * (nb)]), "f"(acc[17 + 2 * (nb)])); }
+#define INK_MMA_OP(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1) \
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" \
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3) \
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+
+// ---- prefill attention on tensor cores (k_attn_h: 32 queries, chunks of 64 keys, 8 warps).
+// Scores S[32 q][64 keys] = Q[32][128] . K[64][128]^T. Warp w: queries 16 (w / 4) + .., keys 16 (w % 4) + .. (two blocks
+// of 8). A is a block of Q (16 queries x 16 dims), B a block of K^T (16 dims x 8 keys): both are pairs of consecutive
+// dims in memory. q, k: halves, 4-byte aligned, even row strides; nq queries exist; all 64 keys are read.
+#define INK_QK_STEP(kb) { \
+    const uint a0 = h0 ? ink_ld2h(x0 + (kb)) : 0u, a1 = h1 ? ink_ld2h(x1 + (kb)) : 0u; \
+    const uint a2 = h0 ? ink_ld2h(x0 + (kb) + 8) : 0u, a3 = h1 ? ink_ld2h(x1 + (kb) + 8) : 0u; \
+    { const uint b0 = ink_ld2h(k0 + (kb)), b1 = ink_ld2h(k0 + (kb) + 8); INK_MMA_OP(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1) } \
+    { const uint b0 = ink_ld2h(k1 + (kb)), b1 = ink_ld2h(k1 + (kb) + 8); INK_MMA_OP(acc[4], acc[5], acc[6], acc[7], a0, a1, a2, a3, b0, b1) } }
+template <int CAP>
+INK_FN void ink_mm_tc_qk(const ushort * q, long long qs1, int nq, const ushort * k, long long ks1, float (& acc)[CAP], uint p) {
+    const int w = (int) (p >> 5), g = (int) ((p >> 2) & 7u), t2 = 2 * (int) (p & 3u), q0 = 16 * (w >> 2) + g;
+    const bool h0 = q0 < nq, h1 = q0 + 8 < nq;
+    const ushort * x0 = q + (long long) q0 * qs1 + t2;
+    const ushort * x1 = q + (long long) (q0 + 8) * qs1 + t2;
+    const ushort * k0 = k + (long long) (16 * (w & 3) + g) * ks1 + t2;
+    const ushort * k1 = k0 + 8 * ks1;
+    acc[0] = 0.0f; acc[1] = 0.0f; acc[2] = 0.0f; acc[3] = 0.0f; acc[4] = 0.0f; acc[5] = 0.0f; acc[6] = 0.0f; acc[7] = 0.0f;
+    INK_QK_STEP(0) INK_QK_STEP(16) INK_QK_STEP(32) INK_QK_STEP(48) INK_QK_STEP(64) INK_QK_STEP(80) INK_QK_STEP(96) INK_QK_STEP(112)
+}
+// Values O[32 q][128 dims] += P[32][64 keys] . V[64 keys][128]. Warp w: queries 16 (w / 4) + .., dims 32 (w % 4) + ..
+// (four blocks of 8). A is a block of P (16 queries x 16 keys, pairs of consecutive keys in the threadgroup tile).
+// B is a block of V (16 keys x 8 dims): a register holds two consecutive KEYS of one dim, which are HD apart in
+// memory, so it is put together from two loads. pr: 32 x 64 halves (16-byte aligned); v: halves, row stride vs1.
+#define INK_PV_B(b, kb) { \
+    const ushort * vc = v + (8 * (4 * (w & 3) + (b)) + g) + ((kb) + t2) * vs1; \
+    const uint b0 = (uint) vc[0] | ((uint) vc[vs1] << 16), b1 = (uint) vc[8 * vs1] | ((uint) vc[9 * vs1] << 16); \
+    INK_MMA_OP(acc[4 * (b)], acc[4 * (b) + 1], acc[4 * (b) + 2], acc[4 * (b) + 3], a0, a1, a2, a3, b0, b1) }
+#define INK_PV_STEP(kb) { \
+    const uint a0 = ink_ld2h(p0 + (kb)), a1 = ink_ld2h(p1 + (kb)), a2 = ink_ld2h(p0 + (kb) + 8), a3 = ink_ld2h(p1 + (kb) + 8); \
+    INK_PV_B(0, kb) INK_PV_B(1, kb) INK_PV_B(2, kb) INK_PV_B(3, kb) }
+template <int CAP>
+INK_FN void ink_mm_tc_pv(const ushort * pr, const ushort * v, long long vs1, float (& acc)[CAP], uint p) {
+    const int w = (int) (p >> 5), g = (int) ((p >> 2) & 7u), t2 = 2 * (int) (p & 3u), q0 = 16 * (w >> 2) + g;
+    const ushort * p0 = pr + q0 * 64 + t2;
+    const ushort * p1 = p0 + 8 * 64;
+    INK_PV_STEP(0) INK_PV_STEP(16) INK_PV_STEP(32) INK_PV_STEP(48)
+}
+
+// ---- the small-batch products of the speculative verify step and of the drafter (verify.metal k_gemm_tc16_* and
+// k_moe_tc16_*, dspark.metal k_ds_base_logits_q6k_tc): up to 8 tokens x 16 rows per simdgroup, k-steps of 32, 64 or 128.
+// Here A is the weight tile (16 rows x 16 k) and B the token block (16 k x 8 tokens), so the result block is
+// 16 rows x 8 tokens: a thread (g, t) holds the rows g and g + 8 for the tokens 2t and 2t + 1 (element i: row
+// g + 8 * (i / 2), token 2t + i % 2), and its B registers belong to token g.
+// x: the token rows (halves, row stride xs1); a register is put together from two 16-bit loads, so 2-byte alignment is
+// enough. nt tokens exist. w: the tile, 16 rows x K halves in threadgroup memory (16-byte aligned). The k-step is
+// complete: the kernels step through K in multiples of the tile width.
+#define INK_V8_STEP(kb) { \
+    const uint a0 = ink_ld2h(w0 + (kb)), a1 = ink_ld2h(w1 + (kb)), a2 = ink_ld2h(w0 + (kb) + 8), a3 = ink_ld2h(w1 + (kb) + 8); \
+    const uint b0 = h ? ((uint) xg[(kb)] | ((uint) xg[(kb) + 1] << 16)) : 0u; \
+    const uint b1 = h ? ((uint) xg[(kb) + 8] | ((uint) xg[(kb) + 9] << 16)) : 0u; \
+    INK_MMA_OP(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1) }
+template <int K, int CAP>
+INK_FN void ink_mm_tc_r16xt8(const ushort * x, long long xs1, int nt, const ushort * w, float (& acc)[CAP], uint p) {
+    const int g = (int) (p >> 2), t2 = 2 * (int) (p & 3u);
+    const bool h = g < nt;                         // a token that does not exist is zeros and is not read
+    const ushort * xg = x + (long long) g * xs1 + t2;
+    const ushort * w0 = w + g * K + t2;
+    const ushort * w1 = w0 + 8 * K;
+    INK_V8_STEP(0) INK_V8_STEP(16)
+    if constexpr (K >= 64) { INK_V8_STEP(32) INK_V8_STEP(48) }
+    if constexpr (K >= 128) { INK_V8_STEP(64) INK_V8_STEP(80) INK_V8_STEP(96) INK_V8_STEP(112) }
+}
+
+// two consecutive halves of a token row; a k-step that is shorter than 32 gets zeros past its end
+#define INK_LDX(ptr, k) ((k) + 1 < lk ? ink_ld2h((ptr) + (k)) : ((k) < lk ? (uint) (ptr)[k] : 0u))
+#define INK_MMA_K(kb) { \
+    const uint a0 = h0 ? INK_LDX(x0, (kb) + t2) : 0u, a1 = h1 ? INK_LDX(x1, (kb) + t2) : 0u; \
+    const uint a2 = h0 ? INK_LDX(x0, (kb) + t2 + 8) : 0u, a3 = h1 ? INK_LDX(x1, (kb) + t2 + 8) : 0u; \
+    INK_MMA(0, kb) INK_MMA(1, kb) INK_MMA(2, kb) INK_MMA(3, kb) INK_MMA(4, kb) INK_MMA(5, kb) INK_MMA(6, kb) INK_MMA(7, kb) }
+// x: the token rows (halves, row stride xs1, 4-byte aligned, xs1 even); nt tokens and lk inputs exist.
+// w: the weight tile, 64 rows x 32 halves, 4-byte aligned.
+template <int CAP>
+INK_FN void ink_mm_tc_16x64x32(const ushort * x, long long xs1, int nt, int lk, const ushort * w, float (& acc)[CAP], uint p) {
+    const int g = (int) (p >> 2), t2 = 2 * (int) (p & 3u);
+    const bool h0 = g < nt, h1 = g + 8 < nt;       // tokens that do not exist are zeros and are not read
+    const ushort * x0 = x + (long long) g * xs1;
+    const ushort * x1 = x + (long long) (g + 8) * xs1;
+    const ushort * wg = w + g * 32 + t2;
+    INK_MMA_K(0)
+    INK_MMA_K(16)
+}
+#endif
+
+// ---- the relative-bias product of prefill attention (k_attn_h): G[32 q][96] = R[32][16] . B[96][16]^T with fp32
+// operands. Thread p holds the 12 columns (p % 8) * 12 .. of query p / 8 (the layout of the generic loop, and its
+// arithmetic); the row of R stays in registers.
+template <class TA, class TB, class V, int CAP>
+INK_FN void ink_mm_g_32x96x16(const TA * rrow, bool have, const TB * b, long long bs1, V (& acc)[CAP], uint p) {
+    float r[16];
+    #pragma unroll
+    for (int k = 0; k < 16; k++) r[k] = have ? (float) rrow[k] : 0.0f;
+    const TB * b0 = b + (long long) ((p & 7u) * 12u) * bs1;
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 16; k++) s += r[k] * (float) b0[i * bs1 + k];
+        acc[i] = V(have ? s : 0.0f);
+    }
+}
+
 namespace mpp { namespace tensor_ops {
 struct matmul2d_descriptor { enum mode { multiply = 0, multiply_accumulate = 1 }; };
 template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> struct matmul2d {
     template <class L, class R, class V> INK_FN ink_coop<V, M, N, EX::threads> get_destination_cooperative_tensor() const {
         ink_coop<V, M, N, EX::threads> c;
+        #pragma unroll
         for (int i = 0; i < (int) ink_coop<V, M, N, EX::threads>::CAP; i++) c.v[i] = V(0);
         return c;
     }
@@ -627,6 +904,49 @@ template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> st
         // timing experiment only (wrong results): INK_KERNEL_FLAGS=-DINK_MATMUL_NOP shows what a kernel costs
         // without its multiply (weight staging, barriers, epilogue)
         return;
+#endif
+        // The hot shape (prefill.metal, SGOP) has its own code, chosen at compile time. There is no fallback at run time:
+        // a loop with a variable index into the accumulators anywhere in the kernel makes the compiler keep all of them
+        // in stack memory, and that costs more than the multiply. Requirements, which the kernels meet: the left tensor
+        // has contiguous rows of halves (stride 1 in k, even row stride, 4-byte aligned), the right tensor is an inline
+        // tile of 64 rows x 32 (threadgroup memory, 16-byte aligned by the translator).
+#if INK_MM_VARIANT
+        if constexpr (M == 32 && N == 96 && K == 16 && !TL && TR && MODE == 0 && (int) EX::threads == 256) {
+            const uint p = c.me();
+            const int m = (int) (p >> 3);
+            ink_mm_g_32x96x16(l.p + (long long) m * l.s1, m < l.n1, r.p, r.s1, c.v, p);
+            return;
+        }
+#endif
+#if INK_TC_ON
+        // prefill attention, fp16 K/V (with the 8-bit K/V cache the operands are not halves: the generic loop)
+        if constexpr (M == 32 && N == 64 && K == 128 && !TL && TR && MODE == 0 && (int) EX::threads == 256
+                      && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+            ink_mm_tc_qk((const ushort *) (const void *) l.p, l.s1, l.n1, (const ushort *) (const void *) r.p, r.s1, c.v, c.me());
+            return;
+        }
+        if constexpr (M == 32 && N == 128 && K == 64 && !TL && !TR && MODE == 1 && (int) EX::threads == 256
+                      && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+            ink_mm_tc_pv((const ushort *) (const void *) l.p, (const ushort *) (const void *) r.p, r.s1, c.v, c.me());
+            return;
+        }
+        if constexpr (M == 16 && N == 64 && K == 32 && !TL && TR && MODE == 1 && (int) EX::threads == 32
+                      && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+            ink_mm_tc_16x64x32((const ushort *) (const void *) l.p, l.s1, l.n1, l.n0, (const ushort *) (const void *) r.p, c.v, c.me());
+            return;
+        }
+        // verify step and drafter: up to 8 tokens x 16 rows, fp16 operands (a tile of 16 rows x K with row stride K)
+        if constexpr (M == 8 && N == 16 && (K == 32 || K == 64 || K == 128) && !TL && TR && MODE == 1 && (int) EX::threads == 32
+                      && sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+            ink_mm_tc_r16xt8<K>((const ushort *) (const void *) l.p, l.s1, l.n1, (const ushort *) (const void *) r.p, c.v, c.me());
+            return;
+        }
+#elif INK_MM_VARIANT
+        if constexpr (M == 16 && N == 64 && K == 32 && !TL && TR && MODE == 1 && (int) EX::threads == 32) {
+            const uint p = c.me();
+            if ((int) (p >> 1) < l.n1) ink_mm_sg_16x64x32(l.p + (long long) (p >> 1) * l.s1, l.n0, r.p, c.v, p);
+            return;
+        }
 #endif
         // extents that exist: tokens / rows past the end of a tensor are not read
         const int lm = TL ? l.n0 : l.n1, lk = TL ? l.n1 : l.n0;
