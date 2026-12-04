@@ -142,7 +142,9 @@ It answers in three formats on one port: OpenAI chat completions (`/v1`), Anthro
 Ollama (`/api/chat`). It packs the files of the directory into cartridges in the background and mounts one when
 its text shows up in a request, and it keeps the conversation in the context between requests, so a turn reads
 only what is new. The README of `inkling-ikv` has the settings for each harness and what the server prints.
-**The server has been run on Apple GPUs only; it has not been run on an NVIDIA card yet.**
+On an RTX 5080 a turn that finds its conversation kept starts its answer after 0.2 s, and a file of 8,000 tokens
+that has a cartridge is mounted in 0.35 s. **The server was run on an RTX 5080 with a test client; Claude Code and
+OpenCode were run against it on an Apple GPU only.**
 
 ## 6. Things to know
 

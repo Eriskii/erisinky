@@ -775,6 +775,54 @@ shows in the timings above.
 Not run on Metal: an M1, M2, M3 or M5; the batched engine beyond `bench-256k`; the multi-stream and persona
 servers.
 
+`tools/metal_smoke.sh` runs the short form of this (hashes, `check-spec`, `check-fork`, the cartridge check and
+two requests through the server) in a few minutes.
+
+## Regression on CUDA after the merges (2026-12-03, RTX 5080)
+
+After upstream's `inkling-ikv` 0.2.1, the session forks and the ROCm pull request (8) were merged, the build of
+the afternoon (engine `7632413`, `inkling-ikv` `4388ce0`: the state the round-3 numbers come from) and the merged
+build (engine `054d084`, `inkling-ikv` `7339cb3`) ran the same commands on one pod: an RTX 5080 (16 GB, driver
+580.178), Q2_K model. No RTX 4070 Ti was to be had that hour.
+
+| | Afternoon build | Merged build |
+|---|---|---|
+| `gpu-selftest` | all pass | all pass |
+| Logit hash, decode (`check-tokens`) | `c05cd0e659d28a5a`, 39/39 | the same |
+| Logit hash, prefill of 40 tokens | `bb798b307d055011`, 20/21 | the same |
+| Prefill of 2,394 tokens | 3,080 tokens/s | 3,075 |
+| Decode after that prompt | 128.4 tokens/s | 128.4 |
+| Decode, short context, greedy / sampled | 150.2 / 147.6 tokens/s | 149.9 / 147.6 |
+| `check-spec`, kernels compiled: dense, sparse exact, sparse speculative | 108.4, 125.6, 115.5 tokens/s; passes | 108.3, 125.4, 115.5; passes |
+| `inkling-ikv check -n 32 -c 8192` | | the same values (three more codec rows are printed) |
+| 43 cartridges of the same files (62,797 tokens, `pack-list --kv-bits 4`) | | byte-identical files |
+| `read --sparse` of them: hashes of packed K/V, scales, sliding window, conv state | | the same for the old build, the new build, the new build with the CPU decoder, and the new cartridges |
+| Mount of the 43 cartridges / decode at 62,826 tokens | 109.2 tokens/s | 167 to 186 ms / 109.2 tokens/s |
+
+(The prefill hash of this card is not the one of the RTX 4070 Ti and the RTX 4090, and one of 21 tokens differs
+from the reference: the open item of the RTX 5080 in `cuda_rocm_port.md`. Both builds give it.)
+
+New in the merged build, first run on CUDA:
+
+- **`check-fork` passes** (a fork takes 19 ms at 2,400 tokens; 1 to 4 ms on an Apple GPU).
+- **The server** (`inkling-ikv serve`, exact mode, pool of 65,536 tokens) with a test client: a prompt of 2,452
+  tokens is read in 1.05 s; the next turn finds 2,451 of its tokens kept and reads 68 in 0.18 s; the answers
+  come at 122 tokens/s. Tool calls (plain and streaming), stop sequences and the Anthropic and Ollama formats
+  answer as on an Apple GPU.
+- **With cartridges** (pool of 131,072): a first turn with a file in it mounts 7,993 tokens and reads 41 in
+  0.35 s; the second turn keeps 8,033, mounts 7,202 and reads 28 in 0.34 s; a third takes 0.15 s. Answers at
+  113 to 117 tokens/s. Idle packing of a file of 8,000 tokens takes 5.7 s.
+- **Fast mode** in the server works (91 to 100 tokens/s; its first request compiles kernels).
+- **The dense engine** keeps its one conversation too, at 0.27 to 0.57 s per request: its checkpoint is copied
+  through host pointers into managed memory. Not optimized.
+- **A 12 GB budget** (`INK_VRAM=11.6`): every expert stays on the device with pools of 65,536, 131,072 and
+  262,144 tokens (9.4, 9.9 and 11.1 GiB in use), 122 tokens/s. The server now tells the engine what its pool
+  needs before the model is loaded, as `read --sparse` does.
+
+Not run that night: a card with 12 GB of its own; the stock model; Claude Code or OpenCode against the server on
+CUDA (they ran against it on an Apple GPU); ROCm with the merged build (the author of pull request 8 ran its
+head on an RX 6750 XT).
+
 ## How to measure
 
 ```sh
