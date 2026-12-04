@@ -8,3 +8,5 @@
 /ref/*.log
 /tools/ref_logits
 .DS_Store
+/tools/mock_cuda/out/
+__pycache__/

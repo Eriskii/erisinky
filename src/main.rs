@@ -11,7 +11,7 @@ use std::io::{BufRead, Write};
 
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "inkling - a hand-fused Metal / CUDA / ROCm inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 
@@ -31,10 +31,17 @@ commands:
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
+  check-fork        verify that a forked sparse session (a checkpoint) continues bit-identically to its source
   bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
+  check-verify-tokens  the speculative verify path against single-token decode on a token file (-n N; INK_VT=1..8 batch)
+  gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
+  bench-mm          time the fp16 GEMM loop of prefill on its own (no model file needed)
+  bench-launch      time kernel launches of several sizes on their own (no model file needed)
+  bench-dot         time the Q2_K expert product of decode in several forms on synthetic weights (no model file needed)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -100,6 +107,8 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --vram GB         CUDA / ROCm: GPU memory the engine may use (default: what the device has free). The dense weights
+                    stay on the GPU; the MoE experts that do not fit are loaded on demand (12 GB and 16 GB cards)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -210,6 +219,7 @@ fn parse() -> (String, Opts) {
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--vram" => { let gb: f64 = v().parse().expect("--vram GB"); engine::VRAM_MIB.store((gb * 1024.0) as u64, std::sync::atomic::Ordering::Relaxed); }
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
@@ -443,7 +453,8 @@ fn apply_turbo_opts(
     if !o.turbo.is_empty() && o.turbo != "off" && o.turbo != "lossless" {
         parts.push(format!("turbo={}", o.turbo));
     }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if moe.budget > 0 { parts.push(format!("b{}(p{})", moe.budget, moe.pin_k)); }
     else if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
     if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
@@ -740,9 +751,11 @@ fn bench(o: &Opts) {
                 let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
                 // timed pass
                 if use_dn_q4 { eng.set_moe_down_q4(false); }
+                eng.gpu.prof_mark("");
                 let t_pf = std::time::Instant::now();
                 let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
                 let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+                eng.gpu.prof_mark("prefill with the drafter");
                 if use_dn_q4 { eng.set_moe_down_q4(true); }
                 let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
                 let mut sam = spec::DualSamDrafter::new(6, sam_k);
@@ -753,6 +766,7 @@ fn bench(o: &Opts) {
                     toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
                     |t| t != tk.eos,
                 );
+                eng.gpu.prof_mark("speculative decode");
                 let ns = st.steps.max(1) as f64;
                 println!(
                     "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
@@ -774,8 +788,16 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    let compiled0 = eng.gpu.kernels_compiled();
+    eng.gpu.prof_mark("");
     let first = sess.prefill(&toks);
+    eng.gpu.prof_mark("prefill");
     sess.generate(first, n, &mut sampler, |_| true);
+    eng.gpu.prof_mark("decode");
+    if eng.gpu.kernels_compiled() > compiled0 {
+        eprintln!("[inkling] note: {} kernels were compiled during the timed part (first use on this device): run again for times without the compiler",
+                  eng.gpu.kernels_compiled() - compiled0);
+    }
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
@@ -794,7 +816,228 @@ fn bench(o: &Opts) {
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
     if eng.tier_on() { format!("K/V cache {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB)", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n))) }
-    else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
+    else { format!("K/V cache {:.0} MiB{}", mib(eng.mem().0), eng.xpool_report()) }
+}
+
+/// Parity check that needs only a `.tokens` file (the repository ships `ref/haiku.tokens` and `ref/long.tokens`):
+/// the file holds a prompt followed by the tokens llama.cpp generated greedily. Feed the tokens and compare this
+/// engine's argmax at every generated position with llama.cpp's choice. `INK_PF=N` prefills the first N tokens as
+/// batches (tests the prefill kernels), the rest goes through single-token decode.
+/// Prints a hash over the bits of every logit: the same build must print the same hash on every run.
+/// `INK_REF_WRITE=path` makes a reference for another model (e.g. a compressed one): generate greedily after the
+/// prompt of the `.tokens` file instead of following it, and write prompt + generated tokens to `path`.
+fn check_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let ref_write = std::env::var("INK_REF_WRITE").ok();
+    let mut toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let tk = Tokenizer::load(&eng.g);
+    let n = toks.len().min(if o.n_set { o.n } else { usize::MAX });
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    // generation starts at the last "model" message marker of the prompt
+    let msg_model = tk.encode("<|message_model|>", true);
+    let start = toks.iter().rposition(|&t| msg_model.len() == 1 && t == msg_model[0]).unwrap_or(0);
+    let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(n);
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let t0 = std::time::Instant::now();
+    let (mut agree, mut total) = (0usize, 0usize);
+    let mut bits_hash = 0xcbf29ce484222325u64;
+    let mut out = Vec::new();
+    for pos in 0..n {
+        if pf > 0 && pos + 1 < pf { continue; }
+        if pf > 0 && pos + 1 == pf {
+            let mut p0 = 0;
+            while p0 < pf {
+                let t = (pf - p0).min(eng.chunk);
+                eng.prepare(pf, t);
+                let cbp = eng.gpu.cmd();
+                eng.encode_prefill(&cbp, p0, t, p0 + t == pf, false);
+                cbp.commit();
+                cbp.waitUntilCompleted();
+                p0 += t;
+            }
+        } else {
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let lg = eng.logits();
+        for x in lg { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        if pos < start || pos + 1 >= n { continue; }
+        let am = lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+        total += 1;
+        if ref_write.is_some() {
+            toks[pos + 1] = am;
+            eng.set_tokens(pos + 1, &toks[pos + 1..pos + 2]);
+        }
+        let ok = am == toks[pos + 1];
+        if ok { agree += 1; }
+        out.extend_from_slice(&tk.decode_bytes(am));
+        if !ok || !o.quiet {
+            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {}", toks[pos + 1], if ok { "OK" } else { "XX" });
+        }
+    }
+    println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
+    if let Some(p) = &ref_write {
+        let text: String = toks[..n].iter().map(|t| format!("{t}\n")).collect();
+        std::fs::write(p, text).unwrap_or_else(|e| panic!("{p}: {e}"));
+        println!("wrote {n} tokens to {p} ({total} generated)");
+    }
+    println!("argmax agreement with the reference {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
+    println!("logit bits hash {bits_hash:016x}");
+    let xr = eng.xpool_report();
+    if !xr.is_empty() { println!("{}", xr.trim_start_matches(" | ")); }
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        // emulator: shuffles where some lanes of the simdgroup did not take part are undefined on a real GPU
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != total { std::process::exit(1); }
+}
+
+/// Parity of the speculative verify path with single-token decode, from a `.tokens` file alone: decode the first
+/// `-n` tokens step by step, then run the same tokens through `verify_tokens_dense` in batches of `INK_VT` (1..8,
+/// default 1) with a commit after each batch, and compare the argmax of every position.
+fn check_verify_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let n = toks.len().min(if o.n_set { o.n } else { 16 });
+    let vt: usize = std::env::var("INK_VT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    let top1 = |lg: &[f32]| lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+    if let Ok(v) = std::env::var("INK_VDBG") {
+        // dev: layer 0 of token 0 only, decode vs verify (INK_VDBG=verify) or vs a 1-token prefill (INK_VDBG=prefill)
+        let st = |name: &str, x: &[f32]| {
+            let ma = x.iter().map(|v| v.abs() as f64).sum::<f64>() / x.len() as f64;
+            println!("  {name:10} n={:5} mean|x|={ma:10.5} first {:?}", x.len(), &x[..x.len().min(5)]);
+        };
+        eng.reset();
+        eng.set_tokens(0, &toks[..1]);
+        eng.stop.set(1);
+        let cb = eng.gpu.cmd(); eng.encode_step(&cb, 0, false, false); cb.commit(); cb.waitUntilCompleted();
+        eng.stop.set(usize::MAX);
+        let ar = eng.ar;
+        println!("decode, layer 0:");
+        for (nm, off, cnt) in [("x0", 0u32, engine::E), ("inp0", ar.inp[0], engine::E), ("q", ar.q, 3072), ("k", ar.k, 1024), ("v", ar.v, 1024), ("rel", ar.rel, 384),
+                               ("sink", ar.sink, 24), ("attn_g", ar.attn_g, 3072), ("fin", ar.fin, engine::E), ("rlog", ar.rlog, 128), ("sel", ar.sel, 16), ("act", ar.act, 8 * 1152)] {
+            st(nm, &eng.arena(off, cnt));
+        }
+        st("ffn_inp", &eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E));
+        st("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
+        eng.reset();
+        if v == "prefill" {
+            eng.prepare(1, 64);
+            eng.set_tokens(0, &toks[..1]);
+            eng.stop.set(1);
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, 1, false, false); cb.commit(); cb.waitUntilCompleted();
+            eng.stop.set(usize::MAX);
+        } else {
+            eng.skip_visit_mask.set(!1u64);
+            let _ = eng.verify_tokens_dense(0, &toks[..1], false);
+            eng.skip_visit_mask.set(0);
+        }
+        println!("{v}, layer 0:");
+        for (nm, x) in eng.dbg_batch() { st(nm, &x); }
+        return;
+    }
+    if let Ok(v) = std::env::var("INK_VSTEP") {
+        // dev: the experts that each path takes at given positions (INK_VSTEP=20,236), layer visit by layer visit, each
+        // path on its own history: decode step by step, verify in batches of INK_VT with a commit after each. Shows whether
+        // and from which visit on the two paths route a token differently. The gap is the difference of the 8th and 9th
+        // router logit of the verify path (the selection adds a bias per expert, so it is an indication only).
+        let ar = eng.ar;
+        let nv = eng.geom.n_slot;
+        // the slots of the layer visits in the order a token runs them: prelude, the passes of the loop, coda
+        let g = &eng.geom;
+        let mut order: Vec<usize> = (0..g.loop_start).collect();
+        for pass in 0..g.n_pass { for ip in g.loop_start..g.loop_end { order.push(g.slot_of(pass, ip)); } }
+        order.extend(g.loop_end..g.n_phys);
+        assert!(order.len() == nv);
+        let ids = |x: &[f32]| { let mut v: Vec<u32> = x[..8].iter().map(|&y| y as u32).collect(); v.sort(); v };
+        for p in v.split(',').map(|x| x.trim().parse::<usize>().expect("INK_VSTEP: positions")) {
+            assert!(p < n, "INK_VSTEP: a position must be below -n");
+            eng.reset();
+            eng.set_tokens(0, &toks[..n]);
+            for pos in 0..=p {
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, true, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+            let d = top1(eng.logits());
+            let sl = eng.arena(ar.sel_log, nv * 16);
+            eng.reset();
+            let mut pos = 0;
+            while pos < p {
+                let t = vt.min(p - pos);
+                let _ = eng.verify_tokens_dense(pos, &toks[pos..pos + t], false);
+                eng.commit_verify_dense(pos, t);
+                pos += t;
+            }
+            let (mut first, mut ndiff, mut last) = (None, 0usize, (0u32, 0f32));
+            let mut lines = Vec::new();
+            for k in 1..=nv {
+                let mut mask = !0u64;
+                for &sl in &order[..k] { mask &= !(1u64 << sl); }
+                eng.skip_visit_mask.set(mask);
+                let (tk, _) = eng.verify_tokens_dense(p, &toks[p..p + 1], false);
+                eng.skip_visit_mask.set(0);
+                let db = eng.dbg_batch();
+                let get = |name: &str| db.iter().find(|(n, _)| *n == name).map(|(_, x)| x.clone()).unwrap();
+                let (sel_v, mut rl) = (get("sel"), get("rlog"));
+                rl.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                let (ed, ev) = (ids(&sl[(k - 1) * 16..]), ids(&sel_v));
+                let same = ed == ev;
+                if !same { ndiff += 1; if first.is_none() { first = Some(k - 1); } }
+                let common = ed.iter().filter(|x| ev.contains(x)).count();
+                if !same { lines.push(format!("    visit {:2} (slot {:2}): {} of 8 experts in common | 8th - 9th router logit (verify) {:.5} | decode {:?} verify {:?}", k - 1, order[k - 1], common, rl[7] - rl[8], ed, ev)); }
+                if k == nv { last = (tk[0].ids[0], tk[0].vals[0]); }
+            }
+            println!("position {p}: decode argmax {} ({:.4}), verify argmax {} ({:.4}) | visits with other experts: {ndiff} of {nv}, the first: {}",
+                     d.0, d.1, last.0, last.1, first.map_or("none".to_string(), |f| f.to_string()));
+            for l in lines.iter().take(5) { println!("{l}"); }
+        }
+        return;
+    }
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let mut want = Vec::new();
+    for pos in 0..n {
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        want.push(top1(eng.logits()));
+    }
+    eng.reset();
+    let (mut agree, mut worst) = (0usize, 0f32);
+    let mut pos = 0;
+    while pos < n {
+        let t = vt.min(n - pos);
+        let (tk, _) = eng.verify_tokens_dense(pos, &toks[pos..pos + t], false);
+        eng.commit_verify_dense(pos, t);
+        for i in 0..t {
+            let (id, v) = (tk[i].ids[0] as usize, tk[i].vals[0]);
+            let ok = id == want[pos + i].0;
+            if ok { agree += 1; }
+            worst = worst.max((v - want[pos + i].1).abs());
+            if !ok || !o.quiet { println!("pos {:4} decode argmax {:6} ({:.4}) verify argmax {id:6} ({v:.4}) {}", pos + i, want[pos + i].0, want[pos + i].1, if ok { "OK" } else { "XX" }); }
+        }
+        pos += t;
+    }
+    println!("verify (batches of {vt}) vs decode: argmax agreement {agree}/{n}, largest top-1 logit difference {worst:.5}");
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != n { std::process::exit(1); }
 }
 
 fn check(o: &Opts) {
@@ -1041,12 +1284,33 @@ fn main() {
         println!("l17 vector: built-in (override in {}/think_effort_l17.f32)", models::canonical_models_dir().display());
         return;
     }
-    if cmd != "lazytest" {
+    // (commands that need no model file must not start the 16 GiB download)
+    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "bench-mm" | "bench-launch" | "bench-dot" | "dump-kernels") {
         o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
     }
     match cmd.as_str() {
         "check" => check(&o),
+        "check-tokens" => check_tokens(&o),
+        "check-verify-tokens" => check_verify_tokens(&o),
+        "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
+        "bench-mm" => { if !inkling::selftest::bench_mm() { std::process::exit(1); } }
+        "bench-launch" => { inkling::selftest::bench_launch(); }
+        "bench-dot" => { if !inkling::selftest::bench_dot() { std::process::exit(1); } }
+        #[cfg(not(target_os = "macos"))]
+        "dump-kernels" => {
+            // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR
+            let dir = if o.prompt.is_empty() { "kernels-out".to_string() } else { o.prompt.clone() };
+            std::fs::create_dir_all(&dir).expect("create the output directory");
+            for (name, msl) in inkling::klibs::emu_libs() {
+                for (v, ext) in [(metal::cudalike::Vendor::Cuda, "cuda.cu"), (metal::cudalike::Vendor::Hip, "hip.cpp")] {
+                    let src = metal::cudalike::CudaDrv::full_source(v, &msl).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let path = format!("{dir}/{name}.{ext}");
+                    std::fs::write(&path, &src).expect("write");
+                    println!("{path}: {} KiB, options {:?}", src.len() >> 10, metal::cudalike::CudaDrv::compile_options(v));
+                }
+            }
+        }
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
@@ -1346,6 +1610,7 @@ fn main() {
         "fast-read-probe" => run_fast_read_probe(&o),
         "check-verify" => run_check_verify(&o),
         "bench-verify" => run_bench_verify(&o),
+        "check-fork" => run_check_fork(&o),
         "check-spec" => {
             o.dspark_on = true;
             ensure_dspark_if_enabled(&mut o);
@@ -1516,7 +1781,8 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     }
     if eng.skip_pass0.get() { parts.push("2P-P0Bridge".into()); }
     else if eng.n_pass_override.get() != eng.geom.n_pass { parts.push(format!("{}P", eng.n_pass_override.get())); }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if eng.per_stage_moe.get().is_some() { parts.push("stage-mass".into()); }
     else {
         if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
@@ -2956,6 +3222,82 @@ fn run_bench_verify(o: &Opts) {
 /// Verifies 100% bit-exact greedy parity between non-speculative baseline and official DSpark
 /// (`dspark-intuit-mtp.safetensors`) on BOTH Dense FP16 AND Sparse 256K (`Kv256kPool`),
 /// plus validates lossless stochastic sampling (`temp=1.0, top_p=0.95, top_k=64`) and real `E[L]`.
+/// `check-fork`: a fork of a sparse session (`Kv256kPool::fork_session`) is a checkpoint. A session that continues
+/// from it must compute what the session it was taken from computed: the same logits, bit for bit. Three cases, each
+/// at a position inside a page and at a page boundary:
+///   1. the source generates; a fork taken before that generates the same;
+///   2. the same again after the source was released (the checkpoint outlives its sibling);
+///   3. more prompt tokens are appended to the checkpoint and it generates; a session that never forked and got the
+///      same calls gives the same.
+/// This is what a server needs to keep a conversation's prompt and discard the tokens it generated.
+fn run_check_fork(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(8192));
+    let tk = Tokenizer::load(&eng.g);
+    let n_gen = if o.n_set { o.n } else { 24 };
+    let body = if o.prompt.len() >= 4000 { o.prompt.clone() } else { std::fs::read_to_string("ref/long_prompt.txt").expect("ref/long_prompt.txt (or -f FILE with a long text)") };
+    let mut ptoks = tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>", true);
+    ptoks.extend(tk.encode(&body, false));
+    ptoks.extend(tk.encode("<|end_message|>", true));
+    let extra = tk.encode("<|message_model|><|content_text|>Noted.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now say the same in one sentence.<|end_message|>", true);
+    assert!(ptoks.len() >= 1200 && ptoks.len() + extra.len() + n_gen + 64 < 8192, "the prompt must have 1,200 to about 8,000 tokens (it has {})", ptoks.len());
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 3, max_ctx: 8192, page_toks: 64, kv_bits: 4, top_k_pages: 8,
+        use_centroids: true, use_wht2_sketch: true, use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(), max_mem_bytes: 4usize << 30, sum_pool_pages: 256, hot_full_pages: 160, chunk_cap: 256,
+    };
+    // (three slots: the source, the checkpoint and a fork of the checkpoint are alive at once in case 1)
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init sparse pool");
+    // greedy decode of n tokens from a session whose next input token is `first`: the tokens and a hash of all logits
+    fn gen(pool: &mut kv256k::Kv256kPool, sess: &mut kv256k::Kv256kSession, first: u32, n: usize) -> (Vec<u32>, u64) {
+        let (mut out, mut h, mut cur) = (Vec::new(), 0xcbf29ce484222325u64, first);
+        for _ in 0..n {
+            sess.next_tok = cur;
+            let lg = pool.step_single_logits(sess).expect("step");
+            for x in &lg { h = (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+            cur = lg.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+            out.push(cur);
+        }
+        (out, h)
+    }
+    let mut all_ok = true;
+    let n_edge = (ptoks.len() - 1) / 64 * 64 + 1;       // the prompt without its last token ends at a page boundary
+    for (name, n) in [("inside a page", ptoks.len()), ("at a page boundary", n_edge)] {
+        let p = &ptoks[..n];
+        let (bulk, last) = (&p[..n - 1], p[n - 1]);
+        let mut src = kv256k::Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut src, bulk, 256).expect("prefill");
+        let t0 = std::time::Instant::now();
+        let mut ckpt = pool.fork_session(&src, 1).expect("fork");
+        let fork_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let a = gen(&mut pool, &mut src, last, n_gen);                 // the source goes on
+        let mut f1 = pool.fork_session(&ckpt, 2).expect("fork 2");
+        let b = gen(&mut pool, &mut f1, last, n_gen);                  // case 1: a fork of the checkpoint
+        pool.reset_session(&mut f1);
+        pool.reset_session(&mut src);
+        let mut f2 = pool.fork_session(&ckpt, 3).expect("fork 3");
+        let c = gen(&mut pool, &mut f2, last, n_gen);                  // case 2: after the source is gone
+        pool.reset_session(&mut f2);
+        // case 3: the next turn on the checkpoint itself, against a session that never forked
+        pool.prefill_append_chunked(&mut ckpt, std::slice::from_ref(&last), 256).expect("append");
+        pool.prefill_append_chunked(&mut ckpt, &extra[..extra.len() - 1], 256).expect("append");
+        let d = gen(&mut pool, &mut ckpt, extra[extra.len() - 1], n_gen);
+        pool.reset_session(&mut ckpt);
+        let mut fresh = kv256k::Kv256kSession::new(4);
+        pool.prefill_append_chunked(&mut fresh, bulk, 256).expect("prefill");
+        pool.prefill_append_chunked(&mut fresh, std::slice::from_ref(&last), 256).expect("append");
+        pool.prefill_append_chunked(&mut fresh, &extra[..extra.len() - 1], 256).expect("append");
+        let e = gen(&mut pool, &mut fresh, extra[extra.len() - 1], n_gen);
+        pool.reset_session(&mut fresh);
+        let ok = a == b && a == c && d == e;
+        all_ok &= ok;
+        println!("  [{name}: {} prompt tokens, {n_gen} generated, fork {fork_ms:.1} ms] fork = source: {} | after the source is released: {} | next turn = a session that never forked: {} | logit hashes {:016x} {:016x}",
+                 n - 1, a == b, a == c, d == e, a.1, d.1);
+        if !ok { println!("    tokens: source {:?}\n            fork   {:?}\n            later  {:?}\n            turn   {:?}\n            fresh  {:?}", &a.0[..a.0.len().min(8)], &b.0[..b.0.len().min(8)], &c.0[..c.0.len().min(8)], &d.0[..d.0.len().min(8)], &e.0[..e.0.len().min(8)]); }
+    }
+    println!("{}", if all_ok { "=== CHECK-FORK PASSED: every continuation is bit-identical ===" } else { "=== CHECK-FORK FAILED ===" });
+    if !all_ok { std::process::exit(1); }
+}
+
 fn run_check_spec(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx.max(4096));
     let tk = Tokenizer::load(&eng.g);
