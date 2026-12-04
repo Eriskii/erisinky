@@ -15,7 +15,7 @@ use crate::engine::{
     TOPK,
 };
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -88,6 +88,11 @@ pub fn run_kv_probe(
     }
 
     let n = pt.len();
+    assert!(
+        eng.geom.is_stock_topology() && eng.geom.nexp <= NEXP,
+        "kv_probe requires stock 24L/3-pass topology with nexp <= {NEXP} (got {}L/{}p/{}E)",
+        eng.geom.n_phys, eng.geom.n_pass, eng.geom.nexp
+    );
     let r0 = n.saturating_sub(EXT);
     let full_slots = collect_full_slots(eng);
     let n_full = full_slots.len();
@@ -3967,13 +3972,14 @@ fn probe_zipf(
     let mut tok_mask_phys = vec![vec![0u128; n_toks]; N_PHYS]; // union across passes of phys layer
     let mut tok_mask_p0 = vec![vec![0u128; n_toks]; N_PHYS];   // single pass (pass 0)
 
+    let nexp = eng.geom.nexp;
     for (ti, route_48) in all_routes.iter().enumerate() {
         let is_dec = ti >= prompt_routes.len();
         for (exec, exps) in route_48.iter().enumerate() {
             let (phys, pass, _slot) = exec_to_phys_pass(exec);
             let mut m = 0u128;
             for &e in exps {
-                let ei = (e as usize).min(NEXP - 1);
+                let ei = (e as usize).min(nexp - 1);
                 hist_phys[phys][ei] += 1;
                 hist_pass[phys][pass][ei] += 1;
                 if is_dec {

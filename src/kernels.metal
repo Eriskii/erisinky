@@ -2,8 +2,10 @@
 // Buffers: 0 = W (mmapped GGUF, quantized weights), 1 = PB (small f32 params + bf16 matrices),
 //          2 = A (f32 activation arena), 3 = KV (K/V cache), 4 = CS (f32 conv state), 5 = args.
 #include <metal_stdlib>
+#if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 #define E      2304
@@ -12,9 +14,13 @@ using namespace metal;
 #define HD     128
 #define NREL   16
 #define EXT    1024
+#ifndef NEXP
 #define NEXP   128
+#endif
 #define TOPK   8
+#ifndef FF
 #define FF     1152
+#endif
 #define QK_CLIP 22.627416610717773f
 #define REL_CLIP 8.0f
 
@@ -57,9 +63,26 @@ typedef half4 kvw_t;
 #endif
 
 struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };
+struct block_q2_K { uchar scales[16]; uchar qs[64]; half d; half dmin; };
+struct block_q3_K { uchar hmask[32]; uchar qs[64]; uchar scales[12]; half d; };
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q5_0 { half d; uchar qh[4]; uchar qs[16]; };
+struct block_q4_0 { half d; uchar qs[16]; };
+
+// ---- expert weights of the MoE layers.
+// Apple Silicon: the whole GGUF file is one buffer, expert e of a tensor is at tensor base + e * expert_bytes.
+// The CUDA / ROCm backend keeps the experts in a pool with a memory budget and defines these macros itself
+// (src/gpu/rt/ink_rt.h, src/gpu/xpool.rs):
+//   INK_XW(W, tbase, e, ebytes)       offset of expert e from W. Use it for every expert address.
+//   INK_XGUARD(W, tbase, sel, n)      first statement of a kernel (or of the function that is its whole body) that has
+//                                     side effects (an in-place state update)
+//                                     and reads the n experts whose ids are the floats at sel: the kernel returns
+//                                     before it changes anything when one of them is not in the pool.
+#ifndef INK_XW
+#define INK_XW(W, tbase, e, ebytes) ((tbase) + (ulong) (e) * (ebytes))
+#define INK_XGUARD(W, tbase, sel, n)
+#endif
 
 inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -102,10 +125,189 @@ inline void scale_min_k4(int j, device const uchar * q, thread float & sc, threa
     else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
 
+inline float scale_k3(int sb, device const uchar * s) {
+    const uint lo4 = (sb < 8) ? (s[sb] & 0xFu) : (s[sb - 8] >> 4);
+    const uint hi2 = (s[8 + (sb & 3)] >> (2 * (sb >> 2))) & 3u;
+    return float(int(lo4 | (hi2 << 4)) - 32);
+}
+
+// Alignment-safe, 4-way block-parallel Q2_K dot product (84 bytes/256 weights -> 4-byte aligned).
+#ifdef INK_RT_H
+// NVIDIA / AMD: a simdgroup stops at the first instruction that needs the result of a read of device memory, and reads
+// that it has issued before that point are in flight together (about 60 ns for memory that no cache holds, measured
+// on an RTX 4090: `inkling bench-launch`). The form below issues every read of a block first: the 32 values of x and,
+// per row, the block as words (two words of 2-bit fields, the four words of scales, the word with d and dmin). The
+// arithmetic after that is the one of the other form, operation for operation: same bits.
+template <int NR>
+inline void dot_q2k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8];
+        uint q0w[NR], q1w[NR], s0w[NR], s1w[NR], s2w[NR], s3w[NR], ddw[NR];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) xv[b] = *(device const float4 *)(xb + b * 32);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            device const uint * bw = (device const uint *)(w[r] + (ulong)ib * 84ul);
+            q0w[r] = bw[4 + sl]; q1w[r] = bw[12 + sl];
+            s0w[r] = bw[0]; s1w[r] = bw[1]; s2w[r] = bw[2]; s3w[r] = bw[3];
+            ddw[r] = bw[20];
+        }
+        float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w);
+        const uint sh = 8u * (uint) hp;                      // scale byte 2 b + hp is byte (2 (b & 1) + hp) of word b / 2
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar4 q0 = as_type<uchar4>(q0w[r]);
+            const uchar4 q1 = as_type<uchar4>(q1w[r]);
+            const uint sA[4] = { s0w[r] >> sh, s0w[r] >> (16u + sh), s1w[r] >> sh, s1w[r] >> (16u + sh) };
+            const uint sB[4] = { s2w[r] >> sh, s2w[r] >> (16u + sh), s3w[r] >> sh, s3w[r] >> (16u + sh) };
+            float acc_d = 0.0f, acc_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uint sc0 = sA[b] & 0xFFu;
+                const uint sc1 = sB[b] & 0xFFu;
+                acc_d += float(sc0 & 0xFu) * dot(float4((q0 >> (2 * b)) & uchar4(3)), xv[b]);
+                acc_m += float(sc0 >> 4)   * sx[b];
+                acc_d += float(sc1 & 0xFu) * dot(float4((q1 >> (2 * b)) & uchar4(3)), xv[b + 4]);
+                acc_m += float(sc1 >> 4)   * sx[b + 4];
+            }
+            sumf[r] += ink_h2f((ushort) (ddw[r] & 0xFFFFu)) * acc_d - ink_h2f((ushort) (ddw[r] >> 16)) * acc_m;
+        }
+    }
+}
+#else
+template <int NR>
+inline void dot_q2k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8]; float sx[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) { xv[b] = *(device const float4 *)(xb + b * 32); sx[b] = (xv[b].x + xv[b].y) + (xv[b].z + xv[b].w); }
+        for (int r = 0; r < NR; r++) {
+            device const block_q2_K * bk = (device const block_q2_K *)(w[r] + (ulong)ib * 84ul);
+            const uchar4 q0 = as_type<uchar4>(*(device const uint *)(bk->qs + j0));
+            const uchar4 q1 = as_type<uchar4>(*(device const uint *)(bk->qs + 32 + j0));
+            float acc_d = 0.0f, acc_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uchar sc0 = bk->scales[2 * b + hp];
+                const uchar sc1 = bk->scales[2 * (b + 4) + hp];
+                acc_d += float(sc0 & 0xFu) * dot(float4((q0 >> (2 * b)) & uchar4(3)), xv[b]);
+                acc_m += float(sc0 >> 4)   * sx[b];
+                acc_d += float(sc1 & 0xFu) * dot(float4((q1 >> (2 * b)) & uchar4(3)), xv[b + 4]);
+                acc_m += float(sc1 >> 4)   * sx[b + 4];
+            }
+            sumf[r] += float(bk->d) * acc_d - float(bk->dmin) * acc_m;
+        }
+    }
+}
+#endif
+
+// Alignment-safe, 4-way block-parallel Q3_K dot product (110 bytes/256 weights -> 2-byte aligned).
+template <int NR>
+inline void dot_q3k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const int ix = lane >> 3, sl = lane & 7, j0 = sl * 4, hp = sl >> 2;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * xb = x + ib * 256 + j0;
+        float4 xv[8];
+        #pragma unroll
+        for (int b = 0; b < 8; b++) xv[b] = *(device const float4 *)(xb + b * 32);
+        for (int r = 0; r < NR; r++) {
+            device const block_q3_K * bk = (device const block_q3_K *)(w[r] + (ulong)ib * 110ul);
+            device const ushort * hm16 = (device const ushort *)(bk->hmask + j0);
+            device const ushort * q016 = (device const ushort *)(bk->qs + j0);
+            device const ushort * q116 = (device const ushort *)(bk->qs + 32 + j0);
+            device const ushort * sc16 = (device const ushort *)(bk->scales);
+            const uchar4 hm = as_type<uchar4>(uint(hm16[0]) | (uint(hm16[1]) << 16));
+            const uchar4 q0 = as_type<uchar4>(uint(q016[0]) | (uint(q016[1]) << 16));
+            const uchar4 q1 = as_type<uchar4>(uint(q116[0]) | (uint(q116[1]) << 16));
+            ushort sraw[6];
+            #pragma unroll
+            for (int k = 0; k < 6; k++) sraw[k] = sc16[k];
+            thread const uchar * sc8 = (thread const uchar *)sraw;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const int sb0 = 2 * b + hp;
+                const float dl0 = float(int((sc8[sb0] & 0xFu) | (((sc8[8 + (sb0 & 3)] >> (2 * (sb0 >> 2))) & 3u) << 4)) - 32);
+                const float4 w0 = float4(int4((q0 >> (2 * b)) & uchar4(3)) - int4((((hm >> b) & uchar4(1)) ^ uchar4(1)) << 2));
+                acc += dl0 * dot(w0, xv[b]);
+
+                const int sb1 = 2 * (b + 4) + hp;
+                const float dl1 = float(int((sc8[sb1 - 8] >> 4) | (((sc8[8 + (sb1 & 3)] >> (2 * (sb1 >> 2))) & 3u) << 4)) - 32);
+                const float4 w1 = float4(int4((q1 >> (2 * b)) & uchar4(3)) - int4((((hm >> (b + 4)) & uchar4(1)) ^ uchar4(1)) << 2));
+                acc += dl1 * dot(w1, xv[b + 4]);
+            }
+            sumf[r] += float(bk->d) * acc;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // quantized row dot products against x in threadgroup memory. NR rows, row pointers w[r].
 // all 32 lanes participate; returns per-lane partial sums in sumf[r] (caller simd_sums).
 
+#ifdef INK_RT_H
+// NVIDIA / AMD: every read of a block first (the 32 values of x, then per row the 2-byte words of the lane's weights, the
+// scale words, d and dmin), then the arithmetic of the other form, operation for operation (see dot_q2k).
+template <int NR>
+inline void dot_q4k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    for (int ib = ix; ib < nb; ib += 4) {
+        device const float * y4 = x + ib * 256 + 64 * iq + 8 * ir;
+        float yl[16], yh[16];
+        #pragma unroll
+        for (short i = 0; i < 8; ++i) { yl[i + 0] = y4[i + 0]; yl[i + 8] = y4[i + 32]; yh[i + 0] = y4[i + 128]; yh[i + 8] = y4[i + 160]; }
+        ushort q1v[NR][4], q2v[NR][4], s0v[NR], s2v[NR], s4v[NR], dv[NR], mv[NR];
+        #pragma unroll
+        for (short row = 0; row < NR; ++row) {
+            device const block_q4_K * b = (device const block_q4_K *) w[row] + ib;
+            device const ushort * sc = (device const ushort *) b->scales + iq;
+            device const ushort * q1 = (device const ushort *) b->qs + 16 * iq + 4 * ir;
+            device const ushort * q2 = q1 + 32;
+            #pragma unroll
+            for (short i = 0; i < 4; ++i) { q1v[row][i] = q1[i]; q2v[row][i] = q2[i]; }
+            s0v[row] = sc[0]; s2v[row] = sc[2]; s4v[row] = sc[4];
+            dv[row] = *(device const ushort *) &b->d; mv[row] = *(device const ushort *) &b->dmin;
+        }
+        float4 sumy = 0.0f;
+        #pragma unroll
+        for (short i = 0; i < 8; ++i) { sumy[0] += yl[i + 0]; sumy[1] += yl[i + 8]; sumy[2] += yh[i + 0]; sumy[3] += yh[i + 8]; }
+        #pragma unroll
+        for (short row = 0; row < NR; ++row) {
+            ushort sc16[4];
+            sc16[0] = s0v[row] & 0x3f3f;
+            sc16[1] = s2v[row] & 0x3f3f;
+            sc16[2] = ((s4v[row] >> 0) & 0x0f0f) | ((s0v[row] & 0xc0c0) >> 2);
+            sc16[3] = ((s4v[row] >> 4) & 0x0f0f) | ((s2v[row] & 0xc0c0) >> 2);
+            // (the bytes of sc16, low byte first, as the other form reads them through a pointer)
+            const uint c0 = sc16[0] & 0xFFu, c1 = sc16[0] >> 8, c2 = sc16[1] & 0xFFu, c3 = sc16[1] >> 8;
+            const uint c4 = sc16[2] & 0xFFu, c5 = sc16[2] >> 8, c6 = sc16[3] & 0xFFu, c7 = sc16[3] >> 8;
+            float4 acc1 = 0.0f, acc2 = 0.0f;
+            #pragma unroll
+            for (short i = 0; i < 4; ++i) {
+                acc1[0] += yl[2 * i + 0] * (q1v[row][i] & 0x000F);
+                acc1[1] += yl[2 * i + 1] * (q1v[row][i] & 0x0F00);
+                acc1[2] += yl[2 * i + 8] * (q1v[row][i] & 0x00F0);
+                acc1[3] += yl[2 * i + 9] * (q1v[row][i] & 0xF000);
+                acc2[0] += yh[2 * i + 0] * (q2v[row][i] & 0x000F);
+                acc2[1] += yh[2 * i + 1] * (q2v[row][i] & 0x0F00);
+                acc2[2] += yh[2 * i + 8] * (q2v[row][i] & 0x00F0);
+                acc2[3] += yh[2 * i + 9] * (q2v[row][i] & 0xF000);
+            }
+            sumf[row] += ink_h2f(dv[row]) * ((acc1[0] + 1.f / 256.f * acc1[1]) * (uchar) c0 +
+                                             (acc1[2] + 1.f / 256.f * acc1[3]) * (uchar) c1 * 1.f / 16.f +
+                                             (acc2[0] + 1.f / 256.f * acc2[1]) * (uchar) c4 +
+                                             (acc2[2] + 1.f / 256.f * acc2[3]) * (uchar) c5 * 1.f / 16.f) -
+                         ink_h2f(mv[row]) * (sumy[0] * (uchar) c2 + sumy[1] * (uchar) c3 + sumy[2] * (uchar) c6 + sumy[3] * (uchar) c7);
+        }
+    }
+}
+#else
 template <int NR>
 inline void dot_q4k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
     const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
@@ -149,6 +351,7 @@ inline void dot_q4k(device const uchar * const * w, int nb, device const float *
         }
     }
 }
+#endif
 
 template <int NR>
 inline void dot_q6k(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
@@ -205,6 +408,30 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
     device const block_q4_K * row = (device const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
+#ifdef INK_RT_H
+    // NVIDIA / AMD: the row is 9 blocks of memory that nothing has read lately, and a thread that reads them one after
+    // the other waits for each. Read the two words a thread needs of every block first (the waits then overlap); the
+    // scales are in the cache line of the first one. The arithmetic is unchanged.
+    uint hd[9]; uchar q8[9];
+    #pragma unroll
+    for (int k = 0; k < 9; k++) {
+        const int pair = tid / 64, l = tid % 64;
+        hd[k] = *(device const uint *) &row[k];
+        q8[k] = row[k].qs[pair * 32 + (l & 31)];
+    }
+    #pragma unroll
+    for (int k = 0; k < 9; k++) {
+        const int j = tid, pair = j / 64, l = j % 64;
+        device const block_q4_K & b = row[k];
+        const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+        const uchar q = q8[k];
+        const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+        float sc, m;
+        scale_min_k4(sub, b.scales, sc, m);
+        v[k] = float(as_type<half>((ushort) (hd[k] & 0xFFFFu))) * sc * qv - float(as_type<half>((ushort) (hd[k] >> 16))) * m;
+        ss += v[k] * v[k];
+    }
+#else
     for (int k = 0; k < 9; k++) {
         const int j = tid, pair = j / 64, l = j % 64;
         device const block_q4_K & b = row[k];
@@ -216,6 +443,7 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
         v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
         ss += v[k] * v[k];
     }
+#endif
     ss = tg_sum(ss, sh, sg, lane, 8);
     const float r = rsqrt(ss / E + a.eps);
     device const float * w = (device const float *) (PB + a.norm_off);
@@ -245,6 +473,9 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
     threadgroup float part[24][32];
     threadgroup float red[32];
     threadgroup float sh2[24][4];
+#ifdef INK_RT_H
+    threadgroup float wsh[4][6];
+#endif
     const uint nS = J.nS, nQ = J.nQ;
     float s[6][3];
     #pragma unroll
@@ -270,12 +501,47 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             float ss = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             #pragma unroll
             for (int k = 0; k < 3; k++) { ss += s[i][k] * s[i][k]; d0 += s[i][k] * qv[0][k]; d1 += s[i][k] * qv[1][k]; d2 += s[i][k] * qv[2][k]; d3 += s[i][k] * qv[3][k]; }
+#ifdef INK_RT_H
+            // NVIDIA / AMD: a sum over the simdgroup takes about 60 ns (RTX 4090), and this kernel had 34 of them per
+            // simdgroup. A stream or a query that the job does not have is all zeros, so its sums are +0 in every lane:
+            // the same value without the reduction.
+            if (i < nS) {
+                ss = simd_sum(ss); d0 = simd_sum(d0);
+                if (nQ > 1) d1 = simd_sum(d1);
+                if (nQ > 2) d2 = simd_sum(d2);
+                if (nQ > 3) d3 = simd_sum(d3);
+            }
+#else
             ss = simd_sum(ss); d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+#endif
             if (lane == 0) { part[sg][i * 5 + 0] = ss; part[sg][i * 5 + 1] = d0; part[sg][i * 5 + 2] = d1; part[sg][i * 5 + 3] = d2; part[sg][i * 5 + 4] = d3; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 30) { float t = 0; for (int g = 0; g < 24; g++) t += part[g][tid]; red[tid] = t; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef INK_RT_H
+        // NVIDIA / AMD: this threadgroup runs on one processor of the GPU, and the 24 softmax weights are the same for
+        // all 768 threads: four threads compute them (one per query), the others read them. Same arithmetic, same bits.
+        if (tid < 4) {
+            const uint q = tid;
+            float rr[6], sc[6], mx = -INFINITY;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) rr[i] = rsqrt(red[i * 5] / E + 1e-6f);
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY; mx = max(mx, sc[i]); }
+            float den = 0;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? exp(sc[i] - mx) : 0.0f; den += sc[i]; }
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) wsh[q][i] = sc[i] / den * rr[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            #pragma unroll
+            for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += wsh[q][i] * s[i][k]; o[q][k] = acc; }
+        }
+#else
         float rr[6];
         #pragma unroll
         for (uint i = 0; i < 6; i++) rr[i] = rsqrt(red[i * 5] / E + 1e-6f);
@@ -292,12 +558,17 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             #pragma unroll
             for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
         }
+#endif
     }
     const uint nOut = J.q_off < 0 ? 1 : nQ;
     // optional RMSNorm per output: one reduction round for all outputs
     float ssq[4];
     #pragma unroll
+#ifdef INK_RT_H
+    for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = q < nOut ? simd_sum(t) : 0.0f; }   // (only outputs q < nOut are read below)
+#else
     for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = simd_sum(t); }
+#endif
     if (lane == 0) for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
@@ -336,7 +607,11 @@ inline void topk_sg(device float * A, device const uchar * PB, uint logits_off, 
     device const float * lg = A + logits_off;
     device const float * bias = (device const float *) (PB + bias_off);
     float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    for (int i = 0; i < 4; i++) {
+        const int e = lane * 4 + i;
+        if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+        else { pr[i] = 0.0f; sel[i] = -INFINITY; }
+    }
     float wsum = 0, myw = 0; int myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
@@ -389,6 +664,8 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     float sumf[MV_NR] = {0, 0};
     device const float * x = A + S.in_off;
     if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 11) dot_q3k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 10) dot_q2k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     if (S.epi == 2) {
@@ -490,10 +767,29 @@ kernel void k_ctrl_apply(device const uchar * PB [[buffer(1)]], device float * A
     if (tid == 0) A[J.ss_off + tok * 128 + tg.x] = ss;
     if (J.norm_w >= 0 && last_tg(CTR + J.ctr, ntg.x, tid, &flag)) {
         float t = 0;
+#ifdef INK_RT_H
+        // NVIDIA / AMD: a read that the next instruction needs is a wait of 30 to 60 ns, and this loop had one per
+        // partial sum (72 of them). Reads issued together wait together: 24 at a time, then the sum in the same order.
+        for (uint i0 = 0; i0 < ntg.x; i0 += 24) {
+            float pv[24];
+            #pragma unroll
+            for (uint j = 0; j < 24; j++) pv[j] = A[J.ss_off + tok * 128 + min(i0 + j, ntg.x - 1)];
+            #pragma unroll
+            for (uint j = 0; j < 24; j++) if (i0 + j < ntg.x) t += pv[j];
+        }
+        const float r = rsqrt(t / E + 1e-6f);
+        device const float * w = (device const float *) (PB + J.norm_w);
+        float av[E / 256], wv[E / 256];
+        #pragma unroll
+        for (uint j = 0; j < E / 256; j++) { av[j] = A[J.res_out + toff + tid + j * 256]; wv[j] = w[tid + j * 256]; }
+        #pragma unroll
+        for (uint j = 0; j < E / 256; j++) A[J.res_out + toff + tid + j * 256] = av[j] * (r * wv[j]);
+#else
         for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + tok * 128 + i];
         const float r = rsqrt(t / E + 1e-6f);
         device const float * w = (device const float *) (PB + J.norm_w);
         for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+#endif
     }
 }
 
@@ -732,7 +1028,7 @@ struct MoeArgs {
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
-    uint convw_off, pad0, pad1, pad2;
+    uint convw_off, gu_type, pad1, pad2;
 };
 
 #define GU_NSG 4
@@ -742,7 +1038,11 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     device const float * lg = A + a.logits_off;
     device const float * bias = (device const float *) (PB + a.bias_off);
     float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    for (int i = 0; i < 4; i++) {
+        const int e = lane * 4 + i;
+        if (e < NEXP) { pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+        else { pr[i] = 0.0f; sel[i] = -INFINITY; }
+    }
     float wsum = 0, myw = 0; int myid = 0;
     for (int k = 0; k < TOPK; k++) {
         float bv = sel[0]; int bi = 0;
@@ -760,22 +1060,41 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     }
 }
 
-// grid: (FF / GU_NSG, TOPK); each simdgroup computes gate row i and up row i of one expert -> SiTU
-kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                     constant MoeArgs & a [[buffer(5)]],
-                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+// Specialized MoE gate_up kernels (avoids cross-dtype register bloat on Q4_K).
+template <int WTYPE>
+inline void moe_gu_impl(device const uchar * W, device float * A, constant MoeArgs & a, uint2 tgp, ushort sg, ushort lane) {
+    INK_XGUARD(W, (ulong(a.gu_hi) << 32 | a.gu_lo), A + a.sel_off, TOPK);
+    INK_XGUARD(W, (ulong(a.dn_hi) << 32 | a.dn_lo), A + a.sel_off, TOPK);
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
     const uint i = tgp.x * GU_NSG + sg;
-    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
+    const ulong base = INK_XW(W, (ulong(a.gu_hi) << 32 | a.gu_lo), e, a.gu_expert_bytes);
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (WTYPE == 10)      dot_q2k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else if (WTYPE == 11) dot_q3k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    else                  dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
         A[a.act_off + k * FF + i] = act;
     }
+}
+
+kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                     constant MoeArgs & a [[buffer(5)]],
+                     uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<12>(W, A, a, tgp, sg, lane);
+}
+kernel void k_moe_gu_q3k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                         constant MoeArgs & a [[buffer(5)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<11>(W, A, a, tgp, sg, lane);
+}
+kernel void k_moe_gu_q2k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                         constant MoeArgs & a [[buffer(5)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_gu_impl<10>(W, A, a, tgp, sg, lane);
 }
 
 // down projection for all TOPK experts at once + weighted sum + post-conv + residual. Q8_0 or Q5_0 rows (K = FF).
@@ -810,19 +1129,67 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
     }
 }
 
+template <int WTYPE>
+inline void moe_down_kquant(device const uchar * W, device const uchar * PB, device float * A, device float * CS,
+                            constant MoeArgs & a, uint tg, ushort sg, ushort lane) {
+    const uint row0 = (tg * DN_NSG + sg) * DN_NR;
+    const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    INK_XGUARD(W, base, A + a.sel_off, TOPK);        // this kernel shifts the conv state: all or nothing
+    float acc[DN_NR] = {0, 0};
+    for (int k = 0; k < TOPK; k++) {
+        const int e = (int) A[a.sel_off + k];
+        const float wk = A[a.sel_off + TOPK + k];
+        device const uchar * eb = W + INK_XW(W, base, e, a.dn_expert_bytes);
+        device const uchar * wp[DN_NR];
+        for (int rr = 0; rr < DN_NR; rr++) wp[rr] = eb + (ulong) (row0 + rr) * a.dn_row_bytes;
+        float sf[DN_NR] = {0, 0};
+        if (WTYPE == 10)      dot_q2k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        else if (WTYPE == 11) dot_q3k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        else                  dot_q4k<DN_NR>(wp, FF / 256, A + a.act_off + k * FF, lane, sf);
+        for (int rr = 0; rr < DN_NR; rr++) acc[rr] += wk * sf[rr];
+    }
+    for (int rr = 0; rr < DN_NR; rr++) {
+        const float y = simd_sum(acc[rr]);
+        if (lane == 0) {
+            const uint row = row0 + rr;
+            device float * h = CS + a.cs_off + row * 3;
+            device const float * w = (device const float *) (PB + a.convw_off) + row * 4;
+            const float h0 = h[0], h1 = h[1], h2 = h[2];
+            const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+            h[0] = h1; h[1] = h2; h[2] = y;
+            A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+        }
+    }
+}
+
+kernel void k_moe_down_q3k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                           device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_kquant<11>(W, PB, A, CS, a, tg, sg, lane);
+}
+kernel void k_moe_down_q2k(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                           device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    moe_down_kquant<10>(W, PB, A, CS, a, tg, sg, lane);
+}
+
 kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                        device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.dn_type == 12) { moe_down_kquant<12>(W, PB, A, CS, a, tg, sg, lane); return; }
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    INK_XGUARD(W, base, A + a.sel_off, TOPK);        // this kernel shifts the conv state: all or nothing
     float acc[DN_NR] = {0, 0};
-    for (int s = 0; s < 9; s++) {
-        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+    const int nb = FF / 32;
+    const int total = TOPK * nb;
+    for (int f = lane; f < total; f += 32) {
+        const int k = f / nb, b = f % nb;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_rows<DN_NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);
@@ -871,6 +1238,109 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) toks[a.out_index] = c;
 }
+
+#ifdef INK_RT_H
+// ---------------------------------------------------------------------------------------------
+// The sampler on the device (CUDA / ROCm). The token of a step is drawn by kernels and written where the next step
+// reads it, so the host does not sit between two steps (Session::generate keeps two steps in the queue, as for greedy
+// decoding). The procedure and the generator are those of src/sampler.rs: the top_k largest raw logits, softcap,
+// temperature, softmax, top-p cut, one draw of splitmix64.
+//   1. k_ver_topk_part (verify.metal): the 8 largest logits of each of 32 interleaved parts of the vocabulary: 256
+//      candidates.
+//   2. k_smp_thr:     the K-th largest candidate. It is a lower bound of the K-th largest logit: the threshold.
+//   3. k_smp_collect: every logit >= the threshold goes into a list (a counter in device memory gives the places).
+//      This list has the K largest logits whatever their places in the vocabulary are: a part that holds more than 8
+//      of them loses none (the candidates alone would).
+//   4. k_smp_draw:    sort the list (largest first; equal logits: lower token id first), cut to K, draw, write the token.
+// Arena places: cand_off 2048 floats (values at 0, ids at 1024), list_off 512 floats (values at 0, ids at 256),
+// st_off: [0] threshold, [1] counter, [2..4) the 64-bit state of the generator.
+struct SmpArgs { uint logits_off, n, cand_off, list_off, top_k, out_index, st_off, pad0; float temp, top_p, softcap, pad1; };
+
+kernel void k_smp_thr(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cv[256]; threadgroup uint ci[256];
+    const float v = A[a.cand_off + tid];
+    const uint id = ((device uint *) A)[a.cand_off + 1024u + tid];
+    cv[tid] = v; ci[tid] = id;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the place of this candidate among the 256 (0 = largest)
+    uint rank = 0u;
+    for (uint j = 0u; j < 256u; j++) { const float w = cv[j]; rank += (w > v || (w == v && ci[j] < id)) ? 1u : 0u; }
+    const uint K = min(max(a.top_k, 1u), 64u);
+    if (rank == K - 1u) A[a.st_off] = v;
+    if (tid == 0) ((device uint *) A)[a.st_off + 1u] = 0u;
+}
+
+// Grid: (G, 1, 1), 256 threads.
+kernel void k_smp_collect(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]],
+                          uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const float thr = A[a.st_off];
+    device atomic_uint * cnt = (device atomic_uint *) (A + a.st_off + 1u);
+    for (uint i = tg * 256u + tid; i < a.n; i += ntg * 256u) {
+        const float v = A[a.logits_off + i];
+        if (v >= thr) {
+            const uint p = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
+            if (p < 256u) { A[a.list_off + p] = v; ((device uint *) A)[a.list_off + 256u + p] = i; }
+        }
+    }
+}
+
+kernel void k_smp_draw(device float * A [[buffer(2)]], constant SmpArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
+                       ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cv[256]; threadgroup uint ci[256];
+    threadgroup float pr[64];
+    const uint n = min(((device uint *) A)[a.st_off + 1u], 256u);
+    const float v0 = A[a.list_off + tid];
+    const uint i0 = ((device uint *) A)[a.list_off + 256u + tid];
+    cv[tid] = tid < n ? v0 : -INFINITY; ci[tid] = tid < n ? i0 : 0x7fffffffu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 256u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            const uint ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = ((tid & k) == 0u);
+                const float va = cv[tid], vb = cv[ixj];
+                const uint ia = ci[tid], ib = ci[ixj];
+                const bool a_better = (va > vb) || (va == vb && ia < ib);
+                if (asc ? !a_better : a_better) { cv[tid] = vb; ci[tid] = ib; cv[ixj] = va; ci[ixj] = ia; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (tid != 0) return;
+    const uint K = min(min(max(a.top_k, 1u), 64u), n);
+    uint pick = ((device uint *) A)[a.cand_off + 1024u];        // (no logit reached the threshold: not a number in the logits)
+    if (K > 0u) {
+        const float c = a.softcap;
+        float m = 0.0f, sum = 0.0f;
+        for (uint i = 0u; i < K; i++) {
+            float x = cv[i];
+            if (c > 0.0f) x = c * tanh(x / c);
+            x = x / a.temp;
+            if (i == 0u) m = x;
+            const float e = exp(x - m);
+            pr[i] = e; sum += e;
+        }
+        float cum = 0.0f;
+        uint nc = K;
+        for (uint i = 0u; i < K; i++) {
+            const float q = pr[i] / sum;
+            pr[i] = q; cum += q;
+            if (cum >= a.top_p) { nc = i + 1u; break; }
+        }
+        device ulong * st = (device ulong *) (A + a.st_off + 2u);
+        const ulong s1 = *st + 0x9E3779B97F4A7C15ul;
+        *st = s1;
+        ulong z = s1;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+        z ^= z >> 31;
+        float r = float(z >> 40) / float(1u << 24) * cum;
+        pick = ci[nc - 1u];
+        for (uint i = 0u; i < nc; i++) { r -= pr[i]; if (r <= 0.0f) { pick = ci[i]; break; } }
+    }
+    toks[a.out_index] = (int) pick;
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // LoopCD (Loop-wise Contrastive Decoding, arXiv:2610.02185 & arXiv:2609.24196):

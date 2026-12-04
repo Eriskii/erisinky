@@ -23,6 +23,7 @@ pub const IPATCH_MAGIC: &[u8; 8] = b"INKWS001";
 // 1. Apple Accelerate (AMX Hardware BLAS / LAPACK) — Zero External Dependencies
 // =============================================================================
 
+#[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
     fn cblas_sgemm(
@@ -81,6 +82,10 @@ extern "C" {
         info: *mut i32,
     );
 }
+
+// other platforms: the same routines in plain Rust (src/linalg.rs)
+#[cfg(not(target_os = "macos"))]
+use crate::linalg::{cblas_sgemm, sgesdd_, sposv_, ssyevd_};
 
 const CBLAS_ROW_MAJOR: i32 = 101;
 const CBLAS_NO_TRANS: i32 = 111;

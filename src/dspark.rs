@@ -18,7 +18,7 @@ use crate::spec::{
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -477,8 +477,17 @@ impl DSpark {
 
     /// Extended loader allowing `fold_q8 = true` (keeps folded Markov projection at Q8_32 while backbone uses Q4_32).
     pub fn load_with_opts(eng: &Engine, path: &str, max_ctx: usize, use_q8: bool, fold_q8: bool) -> Result<Self, String> {
+        if !eng.hgemm {
+            return Err("DSpark speculative decoding requires Metal 4.0 (macOS 26+)".into());
+        }
+        if !eng.geom.is_stock_topology() {
+            return Err(format!(
+                "DSpark requires 24-layer 3-pass topology (taps at visits 5, 23, 41, 48), got {}L/{}p",
+                eng.geom.n_phys, eng.geom.n_pass
+            ));
+        }
         let t0 = Instant::now();
-        let psos = eng.gpu.compile_lib(include_str!("dspark.metal"), DSPARK_KERNELS);
+        let psos = eng.gpu.compile_lib(crate::klibs::dspark_src(), DSPARK_KERNELS);
         let use_q4 = use_q8;
         let use_fold_q4 = use_q4 && !fold_q8;
         let mut st = SafeTensorsFile::open(path)?;
@@ -1634,20 +1643,21 @@ impl DSpark {
     /// Read back drafted tokens (and exact filtered draft distributions when `temp > 0`) after GPU completion.
     pub fn read_draft_result(&self, n_spec: usize, temp: f32, top_p: f32, top_k: usize) -> DraftProposal {
         let n_spec = n_spec.clamp(1, DS_MAX_SPEC);
-        let mut toks = Vec::with_capacity(n_spec);
-        unsafe {
-            let p = self.draft_out_buf.contents().as_ptr() as *const u32;
-            for i in 0..n_spec { toks.push(*p.add(i)); }
-        }
+        // (copies through the driver on a GPU with memory of its own: see Engine::set_tokens)
+        let mut toks = vec![0u32; n_spec];
+        crate::metal::buf_read(&self.draft_out_buf, 0, unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr() as *mut u8, n_spec * 4) });
         if temp <= 0.0 {
             return DraftProposal { tokens: toks, dists: None };
         }
         let d_top_p = self.eff_draft_top_p(top_p);
         let eff_k = top_k.clamp(1, 64);
         let mut dists = Vec::with_capacity(n_spec);
+        let (mut tv, mut ti) = (vec![0.0f32; n_spec * 64], vec![0u32; n_spec * 64]);
+        crate::metal::buf_read(&self.topk_v, 0, unsafe { std::slice::from_raw_parts_mut(tv.as_mut_ptr() as *mut u8, tv.len() * 4) });
+        crate::metal::buf_read(&self.topk_i, 0, unsafe { std::slice::from_raw_parts_mut(ti.as_mut_ptr() as *mut u8, ti.len() * 4) });
         unsafe {
-            let pv = self.topk_v.contents().as_ptr() as *const f32;
-            let pi = self.topk_i.contents().as_ptr() as *const u32;
+            let pv = tv.as_ptr();
+            let pi = ti.as_ptr();
             for step in 0..n_spec {
                 let mut tk = TopKLogits::default();
                 tk.k = eff_k;

@@ -8,6 +8,8 @@ pub const T_F32: u32 = 0;
 pub const T_Q4_0: u32 = 2;
 pub const T_Q5_0: u32 = 6;
 pub const T_Q8_0: u32 = 8;
+pub const T_Q2_K: u32 = 10;
+pub const T_Q3_K: u32 = 11;
 pub const T_Q4_K: u32 = 12;
 pub const T_Q6_K: u32 = 14;
 pub const T_BF16: u32 = 30;
@@ -20,6 +22,8 @@ pub fn type_block(t: u32) -> (usize, usize) {
         2 => (18, 32),
         6 => (22, 32),
         8 => (34, 32),
+        10 => (84, 256),
+        11 => (110, 256),
         12 => (144, 256),
         13 => (176, 256),
         14 => (210, 256),
@@ -30,7 +34,7 @@ pub fn type_block(t: u32) -> (usize, usize) {
 pub fn type_name(t: u32) -> &'static str {
     match t {
         0 => "F32", 1 => "F16", 30 => "BF16", 2 => "Q4_0", 6 => "Q5_0", 8 => "Q8_0",
-        12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", _ => "?",
+        10 => "Q2_K", 11 => "Q3_K", 12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", _ => "?",
     }
 }
 
@@ -72,6 +76,9 @@ pub struct Gguf {
     pub file_len: usize,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
+    /// Set by a GPU backend that does not map the file as one buffer (CUDA / ROCm weight image, `gpu/xpool.rs`):
+    /// maps the file offset of a tensor to the offset the kernels use for it.
+    pub remap: Option<std::sync::Arc<dyn Fn(u64) -> u64 + Send + Sync>>,
 }
 
 unsafe impl Send for Gguf {}
@@ -161,7 +168,7 @@ impl Gguf {
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);
             tensors.insert(t.name.clone(), t);
         }
-        Ok(Gguf { file, map, map_len, file_len, kv, tensors })
+        Ok(Gguf { file, map, map_len, file_len, kv, tensors, remap: None })
     }
 
     pub fn u(&self, k: &str) -> u64 {
@@ -172,6 +179,14 @@ impl Gguf {
             v => panic!("kv {k} not an integer: {v:?}"),
         }
     }
+    pub fn b_opt(&self, k: &str) -> Option<bool> {
+        match self.kv.get(k) {
+            Some(Value::B(b)) => Some(*b),
+            Some(Value::U(u)) => Some(*u != 0),
+            Some(Value::I(i)) => Some(*i != 0),
+            _ => None,
+        }
+    }
     pub fn f(&self, k: &str) -> f64 {
         match self.kv.get(k) { Some(Value::F(f)) => *f, _ => self.u(k) as f64 }
     }
@@ -179,6 +194,8 @@ impl Gguf {
         self.tensors.get(name).unwrap_or_else(|| panic!("missing tensor {name}"))
     }
     pub fn opt(&self, name: &str) -> Option<&Tensor> { self.tensors.get(name) }
+    /// offset the kernels use for the tensor data at file offset `foff` (the file offset itself on Apple Silicon)
+    pub fn dev_off(&self, foff: u64) -> u64 { match &self.remap { Some(f) => f(foff), None => foff } }
     pub fn bytes(&self, t: &Tensor) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.map.add(t.file_off as usize), t.nbytes as usize) }
     }

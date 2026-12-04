@@ -17,7 +17,7 @@ use crate::ws_edit::{
     solve_procrustes, solve_ridge_ex, top_r_principal_dirs, AlphaEditDnProj, DsLoopCdCalib,
     PbPatch, ReplaceMeBridge, WsPatch,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;

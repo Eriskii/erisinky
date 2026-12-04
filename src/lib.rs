@@ -4,14 +4,24 @@ pub mod gguf;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
+pub mod linalg;
 pub mod loopcd;
 pub mod mechinterp;
+pub mod klibs;
+pub mod msl2c;
+/// GPU backend. macOS: Metal. Other platforms: the same API on CUDA, ROCm (HIP) or the CPU emulator.
+#[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(not(target_os = "macos"))]
+#[path = "gpu/mod.rs"]
+pub mod metal;
+pub mod platform;
 pub mod models;
 pub mod multistream;
 pub mod offload;
 pub mod persona;
 pub mod sampler;
+pub mod selftest;
 pub mod session;
 pub mod spec;
 pub mod dspark;

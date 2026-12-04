@@ -14,12 +14,12 @@ use crate::engine::*;
 use crate::gguf::{T_BF16, T_Q6_K};
 use crate::metal::*;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,25 +106,43 @@ struct RusageInfoV4 {
     ri_runnable_time: u64,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
 }
 
-/// Current macOS process physical memory footprint in bytes (via `proc_pid_rusage(RUSAGE_INFO_V4)`).
+/// Current process physical memory footprint in bytes (macOS: `proc_pid_rusage(RUSAGE_INFO_V4)`; Linux: resident set).
 pub fn proc_phys_footprint_bytes() -> u64 {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 { info.ri_phys_footprint } else { 0 }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = RusageInfoV4::default();
+        let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
+        if rc == 0 { info.ri_phys_footprint } else { 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = RusageInfoV4::default(); crate::platform::phys_footprint() }
 }
 
 /// Returns `(phys_footprint, lifetime_max_phys_footprint, disk_bytes_read, disk_bytes_written)`.
 pub fn proc_rusage_summary() -> (u64, u64, u64, u64) {
-    let mut info = RusageInfoV4::default();
-    let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
-    if rc == 0 {
-        (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
-    } else {
-        (0, 0, 0, 0)
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = RusageInfoV4::default();
+        let rc = unsafe { proc_pid_rusage(libc::getpid(), 4, &mut info as *mut RusageInfoV4 as *mut libc::c_void) };
+        if rc == 0 {
+            (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint, info.ri_diskio_bytesread, info.ri_diskio_byteswritten)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Linux: /proc/self/status (VmHWM) and /proc/self/io
+        let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let hwm = st.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+        let f = |k: &str| io.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        (crate::platform::phys_footprint(), hwm, f("read_bytes:"), f("write_bytes:"))
     }
 }
 
@@ -140,9 +158,9 @@ fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
         .truncate(true)
         .open(&path)
         .map_err(|e| format!("open nocache temp file {}: {e}", path.display()))?;
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    let ok = crate::platform::set_nocache(file.as_raw_fd());
     let _ = std::fs::remove_file(&path); // immediately unlinked: guaranteed cleanup on exit/crash
-    if rc < 0 {
+    if !ok {
         return Err(format!("fcntl(F_NOCACHE) failed on {}", path.display()));
     }
     Ok(file)
@@ -164,7 +182,7 @@ impl MemGuard {
     }
     pub fn try_alloc(&mut self, gpu: &Gpu, bytes: usize, tag: &str) -> Result<Buf, String> {
         let req = bytes.max(16);
-        let max_buf = gpu.dev.maxBufferLength() as usize;
+        let max_buf = gpu.max_buffer_len();
         if req > max_buf {
             return Err(format!(
                 "buffer `{tag}` ({:.2} GiB) exceeds Metal maxBufferLength ({:.2} GiB)",
@@ -300,6 +318,20 @@ struct Fp16ToWhtArgs {
     pid_list_off: u32, n_toks: u32, use_dc_mean: u32, pad1: u32,
 }
 
+#[repr(C)] #[derive(Clone, Copy)]
+struct Ikv4ToWhtArgs {
+    src_tok0: u32, slot_idx: u32, layer_slot: u32, pool_cap: u32,
+    page_toks: u32, kv_bits: u32, dst_pos0: u32, pid_list_off: u32,
+    n_toks: u32, use_dc_mean: u32, src_page_bytes: u32, pad0: u32,
+}
+
+#[repr(C)] #[derive(Clone, Copy)]
+struct Ikv4SwaArgs {
+    si: u32, t_start: u32, n: u32, ring0: u32,
+    cap: u32, kb: u32, vb: u32, dc_bytes: u32,
+    head_stride: u32, sign_off: u32, n_swa: u32, pad0: u32,
+}
+
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageSumArgs {
     pool_cap: u32, slot_idx: u32, page_toks: u32, kv_bits: u32,
@@ -314,6 +346,8 @@ struct QuestScoreArgs {
     qp_off: u32, sink_off: u32,
     seq_nfar_off: u32, sum_pt_off: u32, sum_pt_stride: u32, sum_base_off: u32,
     scores_off: u32, topk_off: u32, topk_cnt_off: u32, ret_mask_off: u32, head_mask_off: u32, pin_mask_off: u32,
+    /// `k_score_pages_wht2`: 0 = scores and selection in one launch; 1 = scores only on the grid (NKV, B, nsplit); 2 = selection only
+    stage: u32, nsplit: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -325,7 +359,9 @@ struct SparseWhtAttnArgs {
     qp_off: u32, rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32,
     seq_pos_off: u32, seq_nfar_off: u32, local_pt_off: u32, far_pt_off: u32, sum_pt_off: u32, sum_base_off: u32,
     topk_off: u32, topk_cnt_off: u32, ret_mask_off: u32, head_mask_off: u32,
-    sum_format: u32, pad1: u32,
+    /// nsplit > 1: the split form (grid (NKV, B, nsplit), parts at part_off, then `k_attn_combine_wht_b`)
+    sum_format: u32, nsplit: u32,
+    part_off: u32, pad2: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -367,9 +403,11 @@ struct TieredSwaAttnArgs {
     inner_fp16: u32, layer_slot: u32, max_batch: u32, pad0: u32,
     seq_pos_off: u32, seq_cs_off: u32, inner_pt_off: u32, outer_pt_off: u32,
     q_off: u32, k_off: u32, v_off: u32, r_off: u32,
-    sink_off: u32, gate_off: u32, out_off: u32, pad1: u32,
+    /// nsplit > 1: the split form (grid (NKV, B, nsplit), two parts per threadgroup and head at part_off, then
+    /// `k_attn_combine_swa_tiered_b`)
+    sink_off: u32, gate_off: u32, out_off: u32, nsplit: u32,
     kconv_t_w: u32, vconv_t_w: u32, qclip_w: u32, relclip_w: u32,
-    relbias_w: u32, pad2: u32, pad3: u32, pad4: u32,
+    relbias_w: u32, part_off: u32, pad3: u32, pad4: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -535,8 +573,10 @@ struct OptArena {
 }
 
 impl OptArena {
-    fn new(cap: usize, n_vocab: usize, n_vocab_pad: usize, need_chunk_y: bool) -> Self {
+    fn new(cap: usize, n_vocab: usize, n_vocab_pad: usize, need_chunk_y: bool, geom: crate::engine::ModelGeom) -> Self {
         let cap = cap.max(1);
+        let nexp = geom.nexp;
+        let ff = geom.ff;
         let mut o = 0u32;
         let take = |o: &mut u32, n: usize| -> u32 {
             let r = *o;
@@ -581,22 +621,22 @@ impl OptArena {
         let ffn_gh = take(&mut of, cap * 32);
         d.fh = take(&mut of, cap * E / 2);
         d.b1_finc = take(&mut of, E);
-        d.rlog = take(&mut of, cap * NEXP);
+        d.rlog = take(&mut of, cap * nexp);
         d.sel = take(&mut of, cap * 16);
-        d.b1_act = take(&mut of, TOPK * FF);
+        d.b1_act = take(&mut of, TOPK * ff);
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
         d.tl = [
-            take(&mut of, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
+            take(&mut of, (cap * TOPK / 128 + nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
+            take(&mut of, (nexp + 1) * 4),
         ];
         d.ind = take(&mut of, 64); // 2 * 6 * 4 = 48 uints
-        d.acth = take(&mut of, cap * TOPK * FF / 2);
+        d.acth = take(&mut of, cap * TOPK * ff / 2);
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead before moe_down writes yd
         d.ffn_y = if need_chunk_y { take(&mut of, cap * E) } else { 0 };
@@ -782,6 +822,7 @@ fn enc_mv_post(eng: &Engine, e: &Enc, skip: u32, cls: u32, segs: &[Seg], post: M
         a.seg[i].tg_start = tg;
         tg += s.nrows.div_ceil(8);
     }
+    if a.post != 0 { e.unpacked(); }       // the top-k epilogue uses threadgroup memory and barriers
     enc_go(eng, e, skip, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
 }
 
@@ -801,7 +842,9 @@ fn enc_moe_dispatch(
     eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer,
     ip: usize, slot: usize, t: usize, cfg: MoeRouteCfg, is_decode: bool,
 ) {
-    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
+    let nexp = eng.geom.nexp;
+    let ff = eng.geom.ff;
+    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, nexp as u32, E as u32, d.fh, d.rlog)], t);
     let moe_eff = if is_decode {
         eng.per_stage_moe.get().map_or(eng.verify_moe.get(), |arr| arr[stage_of_slot(slot)])
     } else {
@@ -816,7 +859,7 @@ fn enc_moe_dispatch(
     if cfg.use_6class {
         let ra = Route6Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 4) as u32, (E / 8) as u32],
             tiles_off: d.tl,
             c_dir_max: cfg.c_dir_max,
@@ -828,7 +871,7 @@ fn enc_moe_dispatch(
     } else {
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(ff / 32) as u32, (ff / 32) as u32, (ff / 4) as u32, (ff / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: [d.tl[0], d.tl[1], d.tl[2], d.tl[3]],
         };
@@ -865,8 +908,8 @@ fn enc_moe_dispatch(
         for (c, &(name, tg)) in gu_cls.iter().enumerate() {
             let g = MoeGemmHArgs {
                 w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
+                wtype: l.gu.ty, nrows: (2 * ff) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                out_off: d.acth, ldo: ff as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
             };
             e.pso(&eng.gpu.pso(name));
             e.bytes(&g, 5);
@@ -882,18 +925,18 @@ fn enc_moe_dispatch(
             #[repr(C)] #[derive(Clone, Copy)]
             struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
             let wa = Wht32ActArgs {
-                xh_off: d.acth, nrows: (t * TOPK) as u32, k: FF as u32,
+                xh_off: d.acth, nrows: (t * TOPK) as u32, k: ff as u32,
                 pad0: d.ind + (2 * ntc * 4) as u32,
             };
             e.pso(&eng.gpu.pso("k_wht32_act"));
             e.bytes(&wa, 5);
-            e.dispatch((FF / 32, t * TOPK, 1), 32);
+            e.dispatch((ff / 32, t * TOPK, 1), 32);
             e.barrier();
         }
         let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
             let st = dn_q4_ref.as_ref().unwrap();
             e.buf(&st.buf, 0, 0);
-            let rb = ((FF / 32) * 18) as u32;
+            let rb = ((ff / 32) * 18) as u32;
             (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
         } else {
             (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
@@ -901,7 +944,7 @@ fn enc_moe_dispatch(
         for (c, &(name, tg)) in dn_cls.iter().enumerate() {
             let dn = MoeGemmHArgs {
                 w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                wtype: w_ty, nrows: E as u32, k: ff as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
             };
             e.pso(&eng.gpu.pso(name));
@@ -1162,7 +1205,7 @@ impl MoEOptBench {
 /// Directly benchmark 6-class MoE router (`k_moe_route6` + `k_moe_dir_gu/dn_dyn4/8` + `k_moe_sg1/2/4/8`)
 /// + FP16 `CS_POOL` vs baseline 4-class MoE (`k_moe_route4` + FP32 `CS_POOL`) across `batches`.
 pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
+    assert!(eng.hgemm, "run_bench_moe_opt requires the validated fp16 tensor path (hgemm)");
     let max_mem = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     let ctx_pos = 63usize; // 2 pages/seq (keeps focus sharply on MoE + FP16 CS, tiny KV RAM!)
     let full_pt_stride = 4usize;
@@ -1172,7 +1215,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
     // ---- Step 1: Numerical parity check at B=64 (Layer 0 MoE + FP16 CS) ----
     {
         let b_chk = 64usize;
-        let da = OptArena::new(b_chk, eng.n_vocab, eng.output.rows as usize, false);
+        let da = OptArena::new(b_chk, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
         let mut mg = MemGuard::new(max_mem);
         let act = mg.try_alloc(&eng.gpu, da.end as usize * 4, "chk_act").expect("chk_act");
         let cs_f32 = mg.try_alloc(&eng.gpu, b_chk * CS_SEQ_ELEMS * 4, "chk_cs32").expect("chk_cs32");
@@ -1265,7 +1308,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
 
     for &b_len in batches {
         let b_len = b_len.max(1);
-        let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false);
+        let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
         let act_bytes = da.end as usize * 4;
         let cs32_bytes = b_len * CS_SEQ_ELEMS * 4;
         let cs16_bytes = b_len * CS_SEQ_ELEMS * 2;
@@ -1721,10 +1764,16 @@ impl HotRamLruCache {
                 }
             }
             let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned!".to_string())?;
-            if let Some(old_lid) = self.hot_to_logical[vp].take() {
+            if let Some(old_lid) = self.hot_to_logical[vp] {
                 if self.dirty[vp] || !self.logical_to_cold.contains_key(&old_lid) {
-                    let cslot = *self.logical_to_cold.entry(old_lid).or_insert_with(|| cold.alloc_slot());
-                    cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap)?;
+                    let cslot = cold.alloc_slot();
+                    if let Err(error) = cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap) {
+                        cold.free_slot(cslot);
+                        return Err(error);
+                    }
+                    if let Some(old_slot) = self.logical_to_cold.insert(old_lid, cslot) {
+                        cold.free_slot(old_slot);
+                    }
                 }
                 self.logical_to_hot.remove(&old_lid);
                 self.evictions += 1;
@@ -1747,30 +1796,44 @@ impl HotRamLruCache {
     ) -> Result<(usize, usize), String> {
         let mut jobs: Vec<(u64, u32)> = Vec::new();
         let (mut hit, mut miss) = (0usize, 0usize);
-        for &lid in logical_ids {
-            if self.lookup_hot(lid).is_some() {
-                hit += 1;
-                self.hits += 1;
-            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
-                let pid = self.alloc_for_logical(lid, false, false, cold, kv_comp, kv_scales)?;
-                jobs.push((cslot, pid));
-                miss += 1;
-                self.misses += 1;
+        let result = (|| {
+            for &lid in logical_ids {
+                if self.lookup_hot(lid).is_some() {
+                    hit += 1;
+                    self.hits += 1;
+                } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
+                    let pid = self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales)?;
+                    jobs.push((cslot, pid));
+                    miss += 1;
+                    self.misses += 1;
+                }
+            }
+            if !jobs.is_empty() {
+                cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
+            }
+            Ok((hit, miss))
+        })();
+        for (_, pid) in jobs {
+            if result.is_ok() {
+                self.unpin(pid);
+            } else {
+                self.discard_hot_page(self.hot_to_logical[pid as usize].unwrap());
             }
         }
-        if !jobs.is_empty() {
-            cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
-        }
-        Ok((hit, miss))
+        result
     }
 
-    pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
+    fn discard_hot_page(&mut self, logical_id: u64) {
         if let Some(pid) = self.logical_to_hot.remove(&logical_id) {
             self.hot_to_logical[pid as usize] = None;
             self.pin_count[pid as usize] = 0;
             self.dirty[pid as usize] = false;
             self.free_pids.push(pid);
         }
+    }
+
+    pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
+        self.discard_hot_page(logical_id);
         if let Some(cslot) = self.logical_to_cold.remove(&logical_id) {
             cold.free_slot(cslot);
         }
@@ -2315,6 +2378,7 @@ impl SparseMetaLayout {
 }
 
 pub struct Kv256kSession {
+    owner: Option<(Arc<()>, u32)>,
     pub id: usize,
     pub pos: usize,
     pub cs_slot: Option<u32>,
@@ -2339,6 +2403,7 @@ pub struct Kv256kSession {
 impl Kv256kSession {
     pub fn new(id: usize) -> Self {
         Self {
+            owner: None,
             id,
             pos: 0,
             cs_slot: None,
@@ -2406,7 +2471,8 @@ pub struct SparseVerifyBuf {
     pending_first_page: usize,
     pending_old_pages: usize,
     pending_pinned: Vec<u32>,
-    meta_cache_sess: usize,
+    pending_cs_slot: Option<u32>,
+    meta_cache_sess: Option<u32>,
     meta_cache_nfar: usize,
     meta_cache_evictions: u64,
     meta_cache_pinned_len: usize,
@@ -2429,6 +2495,18 @@ pub struct PreparedSparseVerify {
 
 pub use crate::engine::VerifyMoeOpt;
 
+/// Device buffers of `Kv256kPool::append_ikv4_kv`
+struct Ikv4Bufs { stage: Buf, aux: Buf }
+/// One call of `append_ikv4_kv`: the pages (address, bytes) of the cartridge, the bytes per page, the first token of
+/// the append counted from the first of these pages
+struct Ikv4Call { pages: *const u8, len: usize, page_bytes: usize, tok0: usize }
+/// `.ikv` pages hold 64 tokens
+const IKV4_PAGE_TOKS: usize = 64;
+/// bytes of cartridge pages on the device at a time
+const IKV4_STAGE_BYTES: usize = 64 << 20;
+/// floats of the codec tables before the table of values (signs of K, signs of V, K mean: N_FULL * NKV * HD each)
+const IKV4_AUX_HEAD: usize = 3 * N_FULL * NKV * HD;
+
 pub struct Kv256kPool<'a> {
     pub eng: &'a Engine,
     pub cfg: Kv256kConfig,
@@ -2436,6 +2514,9 @@ pub struct Kv256kPool<'a> {
     pub kv_comp: Buf,      // [N_FULL][hot_cap] packed K+V (KV4 / K3V2 / KV3 / KV2)
     pub kv_scales: Buf,    // [N_FULL][hot_cap][2][NKV][page_toks] half
     pub k_dc_mean: Buf,    // [N_FULL][NKV][HD] half (16 KiB static per-head DC key mean!)
+    /// `append_ikv4_kv`: device buffers (cartridge pages as they are in the file, codec tables), and the call in progress
+    ikv4: Option<Ikv4Bufs>,
+    ikv4_call: Option<Ikv4Call>,
     pub use_dc_mean: bool, // active only once calibrated (or enabled with non-zero k_dc_mean)
     chunk_swa_comp: Option<Buf>,   // 1-slot SWA scratch for streaming chunked prefill
     chunk_swa_scales: Option<Buf>,
@@ -2465,6 +2546,9 @@ pub struct Kv256kPool<'a> {
     pub toks: [Buf; 2],
     pub lru: HotRamLruCache,
     pub radix: RadixPageTable,
+    // Only pages with multiple session owners need an entry.
+    shared_pages: HashMap<u64, usize>,
+    session_owner: Arc<()>,
     pub cold: NvmeColdStore,
     pub swap: WaveSwapManager,
     pub moe_cfg: MoeRouteCfg,
@@ -2499,8 +2583,30 @@ impl<'a> Kv256kPool<'a> {
         inner_payload + inner_sc + outer_payload + outer_sc
     }
 
+    /// Threadgroups that the sparse attention and the page scoring of one head group are spread over. 1 on Apple GPUs.
+    /// A CUDA / ROCm device runs a threadgroup on one of its many processors, so the work of a head group goes to as
+    /// many threadgroups as give about 128 in all, at most 16 (`INK_SPARSE_SPLIT=N` sets the number, 1 switches the
+    /// split off). `parts`: parts a threadgroup writes per head; they must fit into the arena's `part` region.
+    fn split_n(&self, var: &str, b_len: usize, parts: usize) -> usize {
+        if !self.eng.gpu.spreads_threadgroups() { return 1; }
+        let b = b_len.max(1);
+        let n = std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128 / (NKV * b));
+        n.clamp(1, 16).min((self.da.max_split * self.da.cap / (b * parts)).max(1))
+    }
+    fn sparse_split(&self, b_len: usize) -> usize { self.split_n("INK_SPARSE_SPLIT", b_len, 1) }
+    /// The same for the tiered sliding-window attention (`INK_SWA_SPLIT=N`): two parts per head (inner and outer ring).
+    fn swa_split(&self, b_len: usize) -> usize { self.split_n("INK_SWA_SPLIT", b_len, 2) }
+
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        if !eng.hgemm {
+            return Err("Kv256kPool requires the validated fp16 tensor path (Metal 4.0)".into());
+        }
+        if !eng.geom.is_stock_topology() {
+            return Err(format!(
+                "Kv256kPool requires 24-layer 3-pass topology (48 slots / 8 full), got {}L/{}p ({} slots / {} full); use single-stream Engine for --loops or depth-pruned checkpoints",
+                eng.geom.n_phys, eng.geom.n_pass, eng.geom.n_slot, eng.geom.n_full
+            ));
+        }
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -2510,7 +2616,7 @@ impl<'a> Kv256kPool<'a> {
 
         // 1. Activation arena (decode batch or streaming prefill chunk; >= 8 for speculative verify)
         let arena_cap = cfg.max_active_batch.max(cfg.chunk_cap).max(8);
-        let da = OptArena::new(arena_cap, eng.n_vocab, eng.output.rows as usize, true);
+        let da = OptArena::new(arena_cap, eng.n_vocab, eng.output.rows as usize, true, eng.geom);
         let act = mem.try_alloc(&eng.gpu, da.end as usize * 4, "kv256k_act")?;
 
         // 2. FP16 CS_POOL (half!) + 16 KiB static per-head DC key mean buffer
@@ -2630,6 +2736,8 @@ impl<'a> Kv256kPool<'a> {
             kv_comp,
             kv_scales,
             k_dc_mean,
+            ikv4: None,
+            ikv4_call: None,
             use_dc_mean,
             chunk_swa_comp,
             chunk_swa_scales,
@@ -2659,6 +2767,8 @@ impl<'a> Kv256kPool<'a> {
             toks,
             lru: HotRamLruCache::new(hot_cap),
             radix: RadixPageTable::new(),
+            shared_pages: HashMap::new(),
+            session_owner: Arc::new(()),
             cold,
             swap,
             moe_cfg: MoeRouteCfg::opt_6class_dyn4(true),
@@ -2707,6 +2817,20 @@ impl<'a> Kv256kPool<'a> {
     pub fn alloc_cs(&mut self) -> Result<u32, String> {
         self.free_cs.pop().ok_or_else(|| "FP16 CS slot pool exhausted".to_string())
     }
+    fn alloc_session_cs(&mut self, sess: &mut Kv256kSession) -> Result<u32, String> {
+        let slot = self.alloc_cs()?;
+        sess.cs_slot = Some(slot);
+        sess.owner = Some((Arc::clone(&self.session_owner), slot));
+        Ok(slot)
+    }
+    fn check_session_owner(&self, sess: &Kv256kSession) -> Result<(), String> {
+        if let Some((pool, slot)) = &sess.owner {
+            if !Arc::ptr_eq(pool, &self.session_owner) || sess.cs_slot != Some(*slot) {
+                return Err("sparse session allocation does not belong to this pool".into());
+            }
+        }
+        Ok(())
+    }
     pub fn free_cs(&mut self, slot: u32) { self.free_cs.push(slot); }
 
     pub fn alloc_swa_page(&mut self) -> Result<u32, String> {
@@ -2748,6 +2872,13 @@ impl<'a> Kv256kPool<'a> {
     }
 
     /// Pin local window pages for `sess` and ensure the active write page & SWA ring pages exist.
+    fn pin_local_page(&mut self, lid: u64, dirty: bool) -> Result<u32, String> {
+        if self.lru.peek_hot(lid).is_none() {
+            self.lru.demand_fetch_batch(&[lid], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        }
+        self.lru.alloc_for_logical(lid, true, dirty, &mut self.cold, &self.kv_comp, &self.kv_scales)
+    }
+
     fn ensure_session_decode_pages(&mut self, sess: &mut Kv256kSession) -> Result<u32, String> {
         if self.cfg.use_tiered_swa {
             let in_idx = (sess.pos / KV_BLK) % SWA_INNER_BLKS;
@@ -2779,7 +2910,7 @@ impl<'a> Kv256kPool<'a> {
             sess.page_hashes.push(None);
         }
         let write_lid = sess.logical_pages[p_idx];
-        let write_pid = self.lru.alloc_for_logical(write_lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        let write_pid = self.pin_local_page(write_lid, true)?;
         Ok(write_pid)
     }
 
@@ -2822,16 +2953,18 @@ impl<'a> Kv256kPool<'a> {
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
     /// exact `kv_full`, `kv_swa`, and `cs` buffers on GPU (used for exact E2E 48-layer logit KL verification!).
     pub fn load_session_from_engine(&mut self, sess: &mut Kv256kSession, n_toks: usize, next_tok: u32) -> Result<(), String> {
+        self.check_session_owner(sess)?;
         assert!(n_toks >= 1 && n_toks < self.cfg.max_ctx);
+        if sess.logical_pages.iter().any(|lid| self.shared_pages.contains_key(lid)) {
+            return Err("reset the session before loading over shared KV pages".into());
+        }
         let pt = self.cfg.page_toks;
 
         // 1. Allocate & broadcast FP16 CS slot from Engine's fp32 CS (`prefix_len = n_toks`)
         let cs_slot = match sess.cs_slot {
             Some(c) => c,
             None => {
-                let c = self.alloc_cs()?;
-                sess.cs_slot = Some(c);
-                c
+                self.alloc_session_cs(sess)?
             }
         };
         unsafe { *(self.meta[1].contents().as_ptr() as *mut u32) = cs_slot; }
@@ -3022,43 +3155,272 @@ impl<'a> Kv256kPool<'a> {
         Ok(())
     }
 
+    /// Fork a completed tiered-SWA session from this pool with the supplied caller ID.
+    /// Wait for GPU work and finish any pending verification before forking.
+    /// The fork shares completed full-KV pages and owns its mutable state.
+    /// Each live fork consumes one of the pool's active session slots.
+    /// Call `reset_session` to release either session when it is no longer needed.
+    pub fn fork_session(&mut self, source: &Kv256kSession, id: usize) -> Result<Kv256kSession, String> {
+        if self.verify_buf.as_ref().is_some_and(|buf| buf.pending_cs_slot.is_some()) {
+            return Err("finish pending sparse verification before forking".into());
+        }
+        if source.owner.is_none() {
+            return Err("fork source is not owned by this pool".into());
+        }
+        self.check_session_owner(source)?;
+        let page_toks = self.cfg.page_toks;
+        let sealed = source.pos / page_toks;
+        let pages = source.pos.div_ceil(page_toks);
+        if !self.cfg.use_tiered_swa || source.swapped_out {
+            return Err("fork requires a resident tiered-SWA session".into());
+        }
+        let source_cs = source.cs_slot.ok_or("cannot fork an empty session")?;
+        if pages == 0 || source.logical_pages.len() != pages || source.sum_pages.len() != pages
+            || source.page_hashes.len() != pages
+            || source.sum_pages[..sealed].contains(&u32::MAX)
+            || (sealed < pages && (source.sum_pages[sealed] != u32::MAX || source.page_hashes[sealed].is_some()))
+        {
+            return Err("fork requires a completed sparse session".into());
+        }
+        let mut fork = Kv256kSession::new(id);
+        let tail = match self.copy_fork_state(source, source_cs, &mut fork) {
+            Ok(tail) => tail,
+            Err(error) => {
+                self.release_session(&mut fork);
+                return Err(error);
+            }
+        };
+        for i in 0..sealed {
+            let lid = source.logical_pages[i];
+            *self.shared_pages.entry(lid).or_insert(1) += 1;
+            fork.logical_pages.push(lid);
+            fork.sum_pages.push(source.sum_pages[i]);
+            let hash = source.page_hashes[i];
+            if let Some(hash) = hash {
+                self.radix.acquire_existing(hash);
+            }
+            fork.page_hashes.push(hash);
+        }
+        if let Some(lid) = tail {
+            fork.logical_pages.push(lid);
+            fork.sum_pages.push(u32::MAX);
+            fork.page_hashes.push(None);
+        }
+        fork.pos = source.pos;
+        fork.last_prefix_hash = source.last_prefix_hash;
+        fork.pinned_pages.clone_from(&source.pinned_pages);
+        fork.next_tok = source.next_tok;
+        fork.generated.clone_from(&source.generated);
+        Ok(fork)
+    }
+
+    fn copy_fork_state(
+        &mut self, source: &Kv256kSession, source_cs: u32, fork: &mut Kv256kSession,
+    ) -> Result<Option<u64>, String> {
+        let fork_cs = self.alloc_session_cs(fork)?;
+        for _ in &source.swa_pages {
+            fork.swa_pages.push(self.alloc_swa_page()?);
+        }
+        for _ in &source.swa_outer_pages {
+            fork.swa_outer_pages.push(self.alloc_swa_outer_page()?);
+        }
+
+        let mut offset = 0;
+        for _ in 0..N_SLOT {
+            for dim in [NKV * HD, NKV * HD, E, E] {
+                let row = 3 * dim * 2;
+                Self::copy_buffer_region(self.eng, &self.cs_pool_hcs, offset + source_cs as usize * row,
+                    offset + fork_cs as usize * row, row);
+                offset += self.cfg.max_active_batch * row;
+            }
+        }
+        let scale_row = 2 * NKV * KV_BLK * 2;
+        let inner_row = 2 * NKV * KV_BLK * HD * if self.cfg.swa_inner_fp16 { 2 } else { 1 };
+        for (&src, &dst) in source.swa_pages.iter().zip(&fork.swa_pages) {
+            Self::copy_page_rows(self.eng, &self.swa_inner, N_SWA, self.swa_inner_cap, inner_row, src, dst);
+            if !self.cfg.swa_inner_fp16 {
+                Self::copy_page_rows(self.eng, &self.swa_inner_sc, N_SWA, self.swa_inner_cap, scale_row, src, dst);
+            }
+        }
+        for (&src, &dst) in source.swa_outer_pages.iter().zip(&fork.swa_outer_pages) {
+            Self::copy_page_rows(self.eng, &self.swa_outer_comp, N_SWA, self.swa_outer_cap, 2 * NKV * KV_BLK * 32, src, dst);
+            Self::copy_page_rows(self.eng, &self.swa_outer_sc, N_SWA, self.swa_outer_cap, scale_row, src, dst);
+        }
+
+        let page_toks = self.cfg.page_toks;
+        if source.pos % page_toks == 0 {
+            return Ok(None);
+        }
+        let tail = source.logical_pages[source.pos / page_toks];
+        self.lru.demand_fetch_batch(&[tail], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        let src = self.lru.peek_hot(tail).ok_or("fork tail page is missing")?;
+        let lid = self.radix.alloc_logical_id();
+        self.lru.pin(src);
+        let dst = self.lru.alloc_for_logical(lid, false, true, &mut self.cold, &self.kv_comp, &self.kv_scales);
+        self.lru.unpin(src);
+        let dst = dst?;
+        Self::copy_page_rows(self.eng, &self.kv_comp, N_FULL, self.lru.hot_cap,
+            NKV * page_toks * kv_pair_payload_bytes(self.cfg.kv_bits), src, dst);
+        Self::copy_page_rows(self.eng, &self.kv_scales, N_FULL, self.lru.hot_cap, 2 * NKV * page_toks * 2, src, dst);
+        Ok(Some(lid))
+    }
+
+    fn copy_page_rows(eng: &Engine, buf: &Buf, layers: usize, capacity: usize, row: usize, src: u32, dst: u32) {
+        for layer in 0..layers {
+            let base = layer * capacity;
+            Self::copy_buffer_region(eng, buf, (base + src as usize) * row, (base + dst as usize) * row, row);
+        }
+    }
+
+    fn copy_buffer_region(eng: &Engine, buf: &Buf, src: usize, dst: usize, len: usize) {
+        assert!(src + len <= buf.length() && dst + len <= buf.length());
+        if src == dst || len == 0 { return; }
+        // two slots or pages of one buffer never overlap
+        assert!(src + len <= dst || dst + len <= src);
+        // The pool owns these shared buffers and has no in-flight GPU work. `Gpu::copy` is a host copy where the
+        // GPU shares memory with the CPU and a copy on the device otherwise (no pages move to the host).
+        eng.gpu.copy(buf, src, buf, dst, len);
+    }
+
     /// Release all pool resources held by `sess` (CS slot, SWA pages, summary pages, and
     /// hot/cold logical full pages) so the session can be reused cleanly (e.g. `/clear`).
+    ///
+    /// Panics if the session belongs to another pool.
+    #[track_caller]
     pub fn reset_session(&mut self, sess: &mut Kv256kSession) {
+        self.try_reset_session(sess).expect("reset sparse session");
+    }
+
+    /// Reset a session, returning an error if it belongs to another pool.
+    pub fn try_reset_session(&mut self, sess: &mut Kv256kSession) -> Result<(), String> {
+        self.check_session_owner(sess)?;
+        self.release_session(sess);
+        Ok(())
+    }
+
+    fn release_session(&mut self, sess: &mut Kv256kSession) {
         if let Some(cs) = sess.cs_slot.take() {
+            if let Some(vb) = self.verify_buf.as_mut() {
+                if vb.meta_cache_sess == Some(cs) {
+                    vb.meta_cache_sess = None;
+                }
+                if vb.pending_cs_slot == Some(cs) {
+                    vb.pending_cs_slot = None;
+                    let pins = std::mem::take(&mut vb.pending_pinned);
+                    self.unpin_pids(&pins);
+                }
+            }
             self.free_cs(cs);
         }
+        sess.owner = None;
         for p in sess.swa_pages.drain(..) {
             self.free_swa_page(p);
         }
         for p in sess.swa_outer_pages.drain(..) {
             self.free_swa_outer_page(p);
         }
-        for sp in sess.sum_pages.drain(..) {
-            if sp != u32::MAX {
+        for (index, lid) in sess.logical_pages.drain(..).enumerate() {
+            if let Some(h) = sess.page_hashes.get(index).copied().flatten() {
+                let _ = self.radix.release(h);
+            }
+            if let Some(count) = self.shared_pages.get_mut(&lid) {
+                *count -= 1;
+                if *count == 1 {
+                    self.shared_pages.remove(&lid);
+                }
+                continue;
+            }
+            self.lru.free_logical(lid, &mut self.cold);
+            if let Some(&sp) = sess.sum_pages.get(index).filter(|&&sp| sp != u32::MAX) {
                 self.free_sum_page(sp);
             }
         }
-        for h_opt in sess.page_hashes.drain(..) {
-            if let Some(h) = h_opt {
-                let _ = self.radix.release(h);
-            }
-        }
-        for lid in sess.logical_pages.drain(..) {
-            self.lru.free_logical(lid, &mut self.cold);
-        }
+        sess.sum_pages.clear();
+        sess.page_hashes.clear();
         sess.pinned_pages.clear();
         sess.pos = 0;
         sess.last_prefix_hash = 0;
         sess.swapped_out = false;
         sess.next_tok = 0;
         sess.generated.clear();
-        if let Some(vb) = self.verify_buf.as_mut() {
-            if vb.meta_cache_sess == sess.id {
-                vb.meta_cache_sess = usize::MAX;
-                vb.meta_cache_nfar = 0;
-            }
+    }
+
+    /// true if this backend has the kernel of `append_ikv4_kv` (CUDA / ROCm) and the pool stores a format it writes
+    pub fn ikv4_ok(&self) -> bool {
+        !self.eng.gpu.unified_memory() && self.eng.gpu.has_kernel("k_ikv4_to_wht_compress")
+    }
+    /// The codec tables of `append_ikv4_kv`, once per pool: the signs of K and of V per (full slot, KV group, element)
+    /// (N_FULL * NKV * HD each), and the value of code n of a vector with scale bits h at [h * 16 + n] (65536 * 16).
+    /// `swa_signs`: the signs of the sliding-window tail's codec, K then V (N_SWA * NKV * HD each), for
+    /// `ikv4_swa_to_engine`.
+    pub fn ikv4_set_tables(&mut self, signs_k: &[f32], signs_v: &[f32], values: &[f32], swa_signs: &[f32]) -> Result<(), String> {
+        let n = N_FULL * NKV * HD;
+        assert!(signs_k.len() == n && signs_v.len() == n && values.len() == 65536 * 16 && swa_signs.len() == 2 * N_SWA * NKV * HD);
+        let aux_bytes = (IKV4_AUX_HEAD + values.len() + swa_signs.len()) * 4;
+        self.mem.reserve_host(aux_bytes + IKV4_STAGE_BYTES, "kv256k_ikv4")?;
+        let gpu = &self.eng.gpu;
+        let aux = gpu.buffer_dev(aux_bytes);
+        let stage = gpu.buffer_dev(IKV4_STAGE_BYTES);
+        let b = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        gpu.write(&aux, 0, b(signs_k));
+        gpu.write(&aux, n * 4, b(signs_v));
+        gpu.write(&aux, IKV4_AUX_HEAD * 4, b(values));
+        gpu.write(&aux, (IKV4_AUX_HEAD + values.len()) * 4, b(swa_signs));
+        self.ikv4 = Some(Ikv4Bufs { stage, aux });
+        Ok(())
+    }
+    pub fn ikv4_has_tables(&self) -> bool { self.ikv4.is_some() }
+    /// The sliding-window tail of an `.ikv` cartridge of codec WHT-KV4 into the engine's fp16 sliding-window ring, on
+    /// the device (the CPU decoder took 166 ms for a tail of 1,024 tokens). `tail`: the tail section of the file (the
+    /// K means as fp16, `dc_bytes`, then per (slot, group) `head_stride` bytes of records of 132 bytes); records
+    /// [t_start, t_start + n) go to ring places ring0, ring0 + 1, .. (modulo the ring). false: not possible here
+    /// (8-bit K/V, the section is larger than the staging buffer, no tables): the caller decodes on the CPU.
+    pub fn ikv4_swa_to_engine(&self, tail: &[u8], dc_bytes: usize, head_stride: usize, t_start: usize, n: usize, ring0: usize) -> bool {
+        let Some(bufs) = self.ikv4.as_ref() else { return false };
+        let eng = self.eng;
+        if eng.kv8 || tail.len() > IKV4_STAGE_BYTES || n == 0 || !eng.gpu.has_kernel("k_ikv4_swa_to_fp16") { return false; }
+        assert!(dc_bytes == N_SWA * NKV * HD * 2 && dc_bytes + N_SWA * NKV * head_stride <= tail.len() && (t_start + n) * 132 <= head_stride);
+        eng.gpu.write(&bufs.stage, 0, tail);
+        let cap = eng.swa_cap.get();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&eng.gpu.pso("k_ikv4_swa_to_fp16"));
+        e.buf(&bufs.stage, 0, 3);
+        e.buf(&eng.kv_swa.borrow(), 0, 8);
+        e.buf(&bufs.aux, 0, 9);
+        for slot in 0..N_SLOT {
+            let (is_swa, si) = eng.slot_kind[slot];
+            if !is_swa { continue; }
+            let (kb, vb, _) = eng.kv_slot(slot);
+            let a = Ikv4SwaArgs {
+                si: si as u32, t_start: t_start as u32, n: n as u32, ring0: (ring0 % cap) as u32,
+                cap: cap as u32, kb, vb, dc_bytes: dc_bytes as u32,
+                head_stride: head_stride as u32, sign_off: (IKV4_AUX_HEAD + 65536 * 16) as u32, n_swa: N_SWA as u32, pad0: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((n, NKV, 1), 128);
         }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        true
+    }
+    /// `append_fp16_kv_from_engine` with the full-attention K/V taken from pages of an `.ikv` cartridge of codec
+    /// WHT-KV4 as they are in the file, not from the engine's fp16 buffer (the sliding-window keys and the conv
+    /// state still come from the engine). `pages`: whole pages of 64 tokens, `page_bytes` each; `tok0`: the first
+    /// token of the append, counted from the first of these pages; `k_mean`: the K mean of the cartridge
+    /// (N_FULL * NKV * HD). The pool pages get the same bits as with the CPU decoder and the fp16 buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_ikv4_kv(&mut self, sess: &mut Kv256kSession, pages: &[u8], page_bytes: usize, tok0: usize, k_mean: &[f32], n_toks: usize,
+                          swa_src_first_pos: usize, swa_nkeys: usize, load_cs: bool) -> Result<(), String> {
+        let bufs = self.ikv4.as_ref().ok_or("append_ikv4_kv: ikv4_set_tables was not called")?;
+        assert!(k_mean.len() == N_FULL * NKV * HD && page_bytes == N_FULL * NKV * IKV4_PAGE_TOKS * 132);
+        assert!((tok0 + n_toks).div_ceil(IKV4_PAGE_TOKS) * page_bytes <= pages.len());
+        self.eng.gpu.write(&bufs.aux, 2 * N_FULL * NKV * HD * 4, unsafe { std::slice::from_raw_parts(k_mean.as_ptr() as *const u8, k_mean.len() * 4) });
+        self.ikv4_call = Some(Ikv4Call { pages: pages.as_ptr(), len: pages.len(), page_bytes, tok0 });
+        let r = self.append_fp16_kv_from_engine(sess, 0, n_toks, swa_src_first_pos, swa_nkeys, load_cs);
+        self.ikv4_call = None;
+        r
     }
 
     /// Append `n_toks` newly unpacked or prefilled FP16 tokens from `self.eng` into `sess`
@@ -3078,6 +3440,7 @@ impl<'a> Kv256kPool<'a> {
         swa_nkeys: usize,
         load_cs: bool,
     ) -> Result<(), String> {
+        self.check_session_owner(sess)?;
         if n_toks == 0 {
             return Ok(());
         }
@@ -3096,9 +3459,7 @@ impl<'a> Kv256kPool<'a> {
             let cs_slot = match sess.cs_slot {
                 Some(c) => c,
                 None => {
-                    let c = self.alloc_cs()?;
-                    sess.cs_slot = Some(c);
-                    c
+                    self.alloc_session_cs(sess)?
                 }
             };
             if load_cs {
@@ -3302,7 +3663,56 @@ impl<'a> Kv256kPool<'a> {
         }
         let mp = self.meta[1].contents().as_ptr() as *mut u32;
         unsafe { for (i, &p) in hot_pids.iter().enumerate() { *mp.add(i) = p; } }
-        {
+        if let Some(call) = self.ikv4_call.take() {
+            // the K/V comes from pages of a cartridge (`append_ikv4_kv`), a part of them on the device at a time
+            let bufs = self.ikv4.as_ref().expect("append_ikv4_kv without tables");
+            let pages = unsafe { std::slice::from_raw_parts(call.pages, call.len) };
+            let per = (IKV4_STAGE_BYTES / call.page_bytes).max(1);
+            let (pg_lo, pg_hi) = (call.tok0 / IKV4_PAGE_TOKS, (call.tok0 + n_toks).div_ceil(IKV4_PAGE_TOKS));
+            let mut pg = pg_lo;
+            while pg < pg_hi {
+                let pg1 = (pg + per).min(pg_hi);
+                self.eng.gpu.write(&bufs.stage, 0, &pages[pg * call.page_bytes..pg1 * call.page_bytes]);
+                // tokens of the append in these pages: [i0, i0 + cnt) of the append
+                let lo = call.tok0.max(pg * IKV4_PAGE_TOKS);
+                let hi = (call.tok0 + n_toks).min(pg1 * IKV4_PAGE_TOKS);
+                let (i0, cnt) = (lo - call.tok0, hi - lo);
+                let dst0 = start_pos + i0;
+                let cb = self.eng.gpu.cmd();
+                let e = Enc::new(&cb);
+                e.pso(&self.eng.gpu.pso("k_ikv4_to_wht_compress"));
+                e.buf(&bufs.stage, 0, 3);
+                e.buf(&self.kv_comp, 0, 6);
+                e.buf(&self.meta[1], 0, 7);
+                e.buf(&self.kv_scales, 0, 8);
+                e.buf(&bufs.aux, 0, 9);
+                e.buf(&self.k_dc_mean, 0, 10);
+                for layer_slot in 0..N_SLOT {
+                    let (is_swa, fi) = self.eng.slot_kind[layer_slot];
+                    if is_swa { continue; }
+                    let fa = Ikv4ToWhtArgs {
+                        src_tok0: (lo - pg * IKV4_PAGE_TOKS) as u32,
+                        slot_idx: fi as u32,
+                        layer_slot: layer_slot as u32,
+                        pool_cap: self.lru.hot_cap as u32,
+                        page_toks: pt as u32,
+                        kv_bits: self.cfg.kv_bits,
+                        dst_pos0: dst0 as u32,
+                        pid_list_off: (dst0 / pt - start_pos / pt) as u32,
+                        n_toks: cnt as u32,
+                        use_dc_mean: self.use_dc_mean as u32,
+                        src_page_bytes: call.page_bytes as u32,
+                        pad0: 0,
+                    };
+                    e.bytes(&fa, 5);
+                    e.dispatch((cnt, NKV, 1), 128);
+                }
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                pg = pg1;
+            }
+        } else {
             let cb = self.eng.gpu.cmd();
             let e = Enc::new(&cb);
             e.pso(&self.eng.gpu.pso("k_fp16_to_wht_compress"));
@@ -3392,13 +3802,13 @@ impl<'a> Kv256kPool<'a> {
     /// deduplicating prefix blocks through `RadixPageTable`, summarizing completed pages on GPU,
     /// and evicting cold far pages directly to `F_NOCACHE` NVMe so RAM NEVER exceeds `max_mem_bytes`!
     pub fn prefill_streaming(&mut self, sess: &mut Kv256kSession, toks: &[u32], chunk_size: usize) -> Result<Duration, String> {
+        self.check_session_owner(sess)?;
         assert!(!toks.is_empty());
         assert!(self.cfg.chunk_cap >= 64, "Kv256kConfig::chunk_cap must be >= 64 for streaming prefill");
         let t0 = Instant::now();
         let chunk_lim = chunk_size.clamp(64, self.cfg.chunk_cap).min(self.cfg.max_ctx);
         if sess.cs_slot.is_none() {
-            let cs = self.alloc_cs()?;
-            sess.cs_slot = Some(cs);
+            let cs = self.alloc_session_cs(sess)?;
             self.zero_cs_slots(&[cs]);
         }
         let cs_slot = sess.cs_slot.unwrap();
@@ -3410,6 +3820,7 @@ impl<'a> Kv256kPool<'a> {
             if sess.pos % pt == 0 && p0 + pt <= toks.len() && sess.pos == p0 {
                 let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p0..p0 + pt]);
                 if let Some((lid, spid)) = self.radix.acquire_existing(h) {
+                    *self.shared_pages.entry(lid).or_insert(1) += 1;
                     sess.logical_pages.push(lid);
                     sess.sum_pages.push(spid);
                     sess.page_hashes.push(Some(h));
@@ -3441,7 +3852,13 @@ impl<'a> Kv256kPool<'a> {
                     sess.page_hashes.push(None);
                 }
                 let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                let pid = match self.pin_local_page(lid, lp >= first_page) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        self.unpin_pids(&pinned_now);
+                        return Err(error);
+                    }
+                };
                 pinned_now.push(pid);
                 local_pids.push(pid);
                 if lp >= first_page { chunk_pids.push(pid); }
@@ -3710,15 +4127,23 @@ impl<'a> Kv256kPool<'a> {
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
+                    let spid = match self.alloc_sum_page() {
+                        Ok(spid) => spid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_now);
+                            return Err(error);
+                        }
+                    };
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                     self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
                     let p_start = lp * pt;
                     if p_start >= p0 && p_start + pt <= p0 + t {
                         let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p_start..p_start + pt]);
-                        self.radix.insert_new(h, sess.logical_pages[lp], spid, pt as u32);
-                        sess.page_hashes[lp] = Some(h);
+                        if !self.radix.map.contains_key(&h) {
+                            self.radix.insert_new(h, sess.logical_pages[lp], spid, pt as u32);
+                            sess.page_hashes[lp] = Some(h);
+                        }
                         sess.last_prefix_hash = h;
                     }
                 }
@@ -3762,6 +4187,7 @@ impl<'a> Kv256kPool<'a> {
         chunk_size: usize,
         mut on_chunk_taps: Option<&mut dyn FnMut(&Buf, usize, usize)>,
     ) -> Result<Duration, String> {
+        self.check_session_owner(sess)?;
         if toks.is_empty() {
             return Ok(Duration::ZERO);
         }
@@ -3789,8 +4215,7 @@ impl<'a> Kv256kPool<'a> {
             None
         };
         if sess.cs_slot.is_none() {
-            let cs = self.alloc_cs()?;
-            sess.cs_slot = Some(cs);
+            let cs = self.alloc_session_cs(sess)?;
             self.zero_cs_slots(&[cs]);
         }
         let cs_slot = sess.cs_slot.unwrap();
@@ -3845,7 +4270,13 @@ impl<'a> Kv256kPool<'a> {
                     sess.page_hashes.push(None);
                 }
                 let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                let pid = match self.pin_local_page(lid, lp >= first_page) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        self.unpin_pids(&pinned_now);
+                        return Err(error);
+                    }
+                };
                 pinned_now.push(pid);
                 local_pids.push(pid);
                 if lp >= first_page {
@@ -4244,7 +4675,13 @@ impl<'a> Kv256kPool<'a> {
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
+                    let spid = match self.alloc_sum_page() {
+                        Ok(spid) => spid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_now);
+                            return Err(error);
+                        }
+                    };
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                     self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
@@ -4285,7 +4722,8 @@ impl<'a> Kv256kPool<'a> {
                 pending_first_page: 0,
                 pending_old_pages: 0,
                 pending_pinned: Vec::new(),
-                meta_cache_sess: usize::MAX,
+                pending_cs_slot: None,
+                meta_cache_sess: None,
                 meta_cache_nfar: 0,
                 meta_cache_evictions: u64::MAX,
                 meta_cache_pinned_len: usize::MAX,
@@ -4302,6 +4740,7 @@ impl<'a> Kv256kPool<'a> {
         tree: &crate::spec::TreeSpec,
         toks_opt: Option<&[u32]>,
     ) -> Result<PreparedSparseVerify, String> {
+        self.check_session_owner(sess)?;
         let t = tree.n_nodes;
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
@@ -4310,6 +4749,9 @@ impl<'a> Kv256kPool<'a> {
             return Err("verify_tokens requires use_tiered_swa = true".to_string());
         }
         self.ensure_verify_buf()?;
+        if self.verify_buf.as_ref().unwrap().pending_cs_slot.is_some() {
+            return Err("finish pending sparse verification before preparing another draft".into());
+        }
 
         let pt = self.cfg.page_toks;
         let cur_p0 = sess.pos;
@@ -4349,7 +4791,13 @@ impl<'a> Kv256kPool<'a> {
                 sess.page_hashes.push(None);
             }
             let lid = sess.logical_pages[lp];
-            let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = match self.pin_local_page(lid, lp >= first_page) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_now);
+                    return Err(error);
+                }
+            };
             pinned_now.push(pid);
             local_pids.push(pid);
             if lp >= first_page {
@@ -4368,7 +4816,7 @@ impl<'a> Kv256kPool<'a> {
         // Incremental far_pt / sum_pt / pin_mask cache: skips re-uploading 4,064 u32s on CPU every step!
         let (cache_start, need_pin_upload) = {
             let vb = self.verify_buf.as_ref().unwrap();
-            let hit = vb.meta_cache_sess == sess.id
+            let hit = vb.meta_cache_sess == Some(cs_slot)
                 && vb.meta_cache_evictions == self.lru.evictions
                 && nfar_lim >= vb.meta_cache_nfar;
             let start = if hit { vb.meta_cache_nfar } else { 0 };
@@ -4429,7 +4877,8 @@ impl<'a> Kv256kPool<'a> {
             vb.pending_first_page = first_page;
             vb.pending_old_pages = old_n_pages;
             vb.pending_pinned = pinned_now;
-            vb.meta_cache_sess = sess.id;
+            vb.pending_cs_slot = Some(cs_slot);
+            vb.meta_cache_sess = Some(cs_slot);
             vb.meta_cache_nfar = nfar_lim;
             vb.meta_cache_evictions = self.lru.evictions;
             vb.meta_cache_pinned_len = sess.pinned_pages.len();
@@ -4713,27 +5162,34 @@ impl<'a> Kv256kPool<'a> {
                 dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
                 wscale: f32, pad2: u32, pad3: u32, pad4: u32,
             }
+            let ff = self.eng.geom.ff;
+            let nexp = self.eng.geom.nexp;
             let moe_eff = moe_ovr.unwrap_or_else(|| self.eng.per_stage_moe.get().map_or(self.verify_moe, |arr| arr[crate::engine::stage_of_slot(slot)]));
             let ra = RouterTopkRouteArgs {
                 w_off: l.router, xh_off: da.fh, logits_off: da.rlog, bias_off: l.exp_bias,
                 sel_off: da.sel, t: t as u32, perm_off: da.perm, inv_off: da.inv,
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
-                gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
+                gu_y: (ff / 8) as u32, dn_y: (E / 16) as u32,
                 ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
                 wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
-            enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
+            enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (nexp / 4, 1, 1), 128);
 
             if skip & (1 << C_GU) == 0 {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
+                    wtype: l.gu.ty, nrows: (2 * ff) as u32, k: es,
                     xh_off: da.fh, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.acth, ldo: da.perm,
                     situ: 1, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
-                e.pso(&self.eng.gpu.pso("k_moe_u_gu_p"));
+                let gu_k = match l.gu.ty {
+                    crate::gguf::T_Q2_K => "k_moe_u_gu_p_q2k",
+                    crate::gguf::T_Q3_K => "k_moe_u_gu_p_q3k",
+                    _ => "k_moe_u_gu_p",
+                };
+                e.pso(&self.eng.gpu.pso(gu_k));
                 e.bytes(&g, 5);
                 e.dispatch_indirect(&self.act, da.ind as usize * 4, 64);
                 e.barrier();
@@ -4746,28 +5202,34 @@ impl<'a> Kv256kPool<'a> {
                 if use_wht32 {
                     #[repr(C)] #[derive(Clone, Copy)]
                     struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
-                    let wa = Wht32ActArgs { xh_off: da.acth, nrows: (t * TOPK) as u32, k: FF as u32, pad0: 0 };
+                    let wa = Wht32ActArgs { xh_off: da.acth, nrows: (t * TOPK) as u32, k: ff as u32, pad0: 0 };
                     e.pso(&self.eng.gpu.pso("k_wht32_act"));
                     e.bytes(&wa, 5);
-                    e.dispatch((FF / 32, t * TOPK, 1), 32);
+                    e.dispatch((ff / 32, t * TOPK, 1), 32);
                     e.barrier();
                 }
                 let (w_off, exp_b, row_b, w_ty) = if use_q4_dn {
                     let st = dn_q4_ref.as_ref().unwrap();
                     e.buf(&st.buf, 0, 0);
-                    let rb = ((FF / 32) * 18) as u32;
+                    let rb = ((ff / 32) * 18) as u32;
                     (st.offs[ip], (E as u32) * rb, rb, crate::gguf::T_Q4_0)
                 } else {
                     (l.dn.off, l.dn.expert_bytes as u32, l.dn.row_bytes, l.dn.ty)
                 };
                 let d = MoeGemmHArgs {
                     w_lo: w_off as u32, w_hi: (w_off >> 32) as u32, expert_bytes: exp_b, row_bytes: row_b,
-                    wtype: w_ty, nrows: es, k: FF as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
+                    wtype: w_ty, nrows: es, k: ff as u32, xh_off: da.acth, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
-                e.pso(&self.eng.gpu.pso("k_moe_u_dn_p"));
+                let dn_k = match w_ty {
+                    crate::gguf::T_Q2_K => "k_moe_u_dn_p_q2k",
+                    crate::gguf::T_Q3_K => "k_moe_u_dn_p_q3k",
+                    crate::gguf::T_Q4_K => "k_moe_u_dn_p_q4k",
+                    _ => "k_moe_u_dn_p",
+                };
+                e.pso(&self.eng.gpu.pso(dn_k));
                 e.bytes(&d, 5);
-                e.dispatch_indirect(&self.act, (da.ind as usize + 12) * 4, 64);
+                e.dispatch_indirect_held(&self.act, (da.ind as usize + 12) * 4, 64);
                 e.barrier();
                 if use_q4_dn {
                     e.buf(&self.eng.w, 0, 0);
@@ -5068,8 +5530,14 @@ impl<'a> Kv256kPool<'a> {
         after_commit: F,
     ) -> Result<f64, String> {
         let n_acc = path.len();
+        self.check_session_owner(sess)?;
+        let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
         let (pending_p0, pending_t, pending_max_depth, first_page, old_n_pages, pinned_old) = {
             let vb = self.verify_buf.as_mut().ok_or("commit_verify called before verify_tokens")?;
+            if vb.pending_cs_slot != Some(cs_slot) {
+                return Err("no pending verification for this session".into());
+            }
+            vb.pending_cs_slot = None;
             (vb.pending_p0, vb.pending_t, vb.pending_max_depth, vb.pending_first_page, vb.pending_old_pages, std::mem::take(&mut vb.pending_pinned))
         };
         assert_eq!(p0, pending_p0, "commit_verify p0 mismatch");
@@ -5325,6 +5793,9 @@ impl<'a> Kv256kPool<'a> {
         &mut self, sessions: &mut [Kv256kSession], meta_idx: usize, tok_in_idx: usize, tok_out_idx: usize,
         skip: u32, run_argmax: bool,
     ) -> Result<(CmdBuf, Vec<u32>), String> {
+        for sess in sessions.iter() {
+            self.check_session_owner(sess)?;
+        }
         let b_len = sessions.len();
         assert!(b_len >= 1 && b_len <= self.cfg.max_active_batch);
         let pt = self.cfg.page_toks;
@@ -5333,7 +5804,13 @@ impl<'a> Kv256kPool<'a> {
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
 
         for s in sessions.iter_mut() {
-            let wp = self.ensure_session_decode_pages(s)?;
+            let wp = match self.ensure_session_decode_pages(s) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    self.unpin_pids(&pinned_pids);
+                    return Err(error);
+                }
+            };
             pinned_pids.push(wp);
             write_pids.push(wp);
             // If Tiered SWA crosses a 32-token block boundary past inner capacity (pos >= 288 && pos % 32 == 0),
@@ -5349,14 +5826,32 @@ impl<'a> Kv256kPool<'a> {
             let cur_p = s.pos / pt;
             for lp in nfar..=cur_p {
                 if lp < s.logical_pages.len() {
-                    let pid = self.lru.alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                    let pid = match self.pin_local_page(s.logical_pages[lp], false) {
+                        Ok(pid) => pid,
+                        Err(error) => {
+                            self.unpin_pids(&pinned_pids);
+                            return Err(error);
+                        }
+                    };
                     pinned_pids.push(pid);
                 }
             }
         }
 
-        let mp = self.meta[meta_idx].contents().as_ptr() as *mut u32;
-        let tp = self.toks[tok_in_idx].contents().as_ptr() as *mut i32;
+        // A GPU with memory of its own: the tables and the token are read into host vectors, changed there and written
+        // back, all through the driver. Written through `contents()` their pages moved to the host at every step
+        // and back when the first kernel read them (see `Engine::set_tokens`).
+        let unified = self.eng.gpu.unified_memory();
+        let (mut meta_h, mut tok_h): (Vec<u32>, Vec<i32>) = (Vec::new(), Vec::new());
+        let (mp, tp) = if unified {
+            (self.meta[meta_idx].contents().as_ptr() as *mut u32, self.toks[tok_in_idx].contents().as_ptr() as *mut i32)
+        } else {
+            meta_h.resize(self.meta[meta_idx].length() / 4, 0);
+            tok_h.resize(self.toks[tok_in_idx].length() / 4, 0);
+            self.eng.gpu.read(&self.meta[meta_idx], 0, unsafe { std::slice::from_raw_parts_mut(meta_h.as_mut_ptr() as *mut u8, meta_h.len() * 4) });
+            self.eng.gpu.read(&self.toks[tok_in_idx], 0, unsafe { std::slice::from_raw_parts_mut(tok_h.as_mut_ptr() as *mut u8, tok_h.len() * 4) });
+            (meta_h.as_mut_ptr(), tok_h.as_mut_ptr())
+        };
         let ml = self.ml;
         unsafe {
             for (j, &(sp, dp)) in grad_jobs.iter().enumerate() {
@@ -5408,6 +5903,10 @@ impl<'a> Kv256kPool<'a> {
                     }
                 }
             }
+        }
+        if !unified {
+            self.eng.gpu.write(&self.meta[meta_idx], 0, unsafe { std::slice::from_raw_parts(meta_h.as_ptr() as *const u8, meta_h.len() * 4) });
+            self.eng.gpu.write(&self.toks[tok_in_idx], 0, unsafe { std::slice::from_raw_parts(tok_h.as_ptr() as *const u8, tok_h.len() * 4) });
         }
 
         let cb = self.eng.gpu.cmd();
@@ -5516,6 +6015,7 @@ impl<'a> Kv256kPool<'a> {
                     e.buf(&self.swa_inner_sc, 0, 6);
                     e.buf(&self.swa_outer_comp, 0, 8);
                     e.buf(&self.swa_outer_sc, 0, 9);
+                    let nsw = self.swa_split(b_len);
                     let ta = TieredSwaAttnArgs {
                         b: b_len as u32,
                         inner_cap: self.swa_inner_cap as u32,
@@ -5530,11 +6030,16 @@ impl<'a> Kv256kPool<'a> {
                         inner_pt_off: ml.swa_inner_pt,
                         outer_pt_off: ml.swa_outer_pt,
                         q_off: da.q, k_off: da.k, v_off: da.v, r_off: da.rel,
-                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, pad1: 0,
+                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, nsplit: if nsw > 1 { nsw as u32 } else { 0 },
                         kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
-                        relbias_w: l.rel_bias, pad2: 0, pad3: 0, pad4: 0,
+                        relbias_w: l.rel_bias, part_off: da.part, pad3: 0, pad4: 0,
                     };
-                    enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    if nsw > 1 {
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, nsw), 128);
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_combine_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    } else {
+                        enc_go(self.eng, &e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, b_len, 1), 128);
+                    }
                 } else {
                     e.buf(&self.swa_pool, 0, 3);
                     let _ = (max_pos + 1).min(EXT);
@@ -5591,10 +6096,17 @@ impl<'a> Kv256kPool<'a> {
                     seq_nfar_off: ml.seq_nfar, sum_pt_off: ml.sum_pt, sum_pt_stride: ml.far_pt_stride as u32, sum_base_off: ml.sum_base,
                     scores_off: self.al.scores_off, topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off, pin_mask_off: ml.pin_mask,
+                    stage: 0, nsplit: 0,
                 };
                 let score_k = if use_wht2 { "k_score_pages_wht2" } else { "k_score_pages_quest" };
                 // C_FFNPOST is unused in fused decode -> gives 100% isolated scorer timing across all 8 full layers!
-                enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &qs, (NKV, b_len, 1), 256);
+                let nsp = self.sparse_split(b_len);
+                if use_wht2 && nsp > 1 {
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 1, nsplit: nsp as u32, ..qs }, (NKV, b_len, nsp), 256);
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 2, ..qs }, (NKV, b_len, 1), 256);
+                } else {
+                    enc_go(self.eng, &e, skip, C_FFNPOST, score_k, &qs, (NKV, b_len, 1), 256);
+                }
 
                 let sa = SparseWhtAttnArgs {
                     b: b_len as u32, pool_cap: self.lru.hot_cap as u32, slot_idx: slot_idx as u32, layer_slot: slot as u32,
@@ -5607,10 +6119,15 @@ impl<'a> Kv256kPool<'a> {
                     local_pt_off: ml.local_pt, far_pt_off: ml.far_pt, sum_pt_off: ml.sum_pt, sum_base_off: ml.sum_base,
                     topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off,
-                    sum_format: use_wht2 as u32, pad1: 0,
+                    sum_format: use_wht2 as u32, nsplit: if nsp > 1 { nsp as u32 } else { 0 }, part_off: da.part, pad2: 0,
                 };
                 // C_WOPOST is unused in fused decode -> gives 100% isolated 8-full-layer sparse WHT attention timing!
-                enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, 1), 128);
+                if nsp > 1 {
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, nsp), 128);
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_combine_wht_b", &sa, (NKV, b_len, 1), 128);
+                } else {
+                    enc_go(self.eng, &e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, b_len, 1), 128);
+                }
             }
 
             // 4. wo + FP16 CS post-conv + residual
@@ -5831,6 +6348,7 @@ impl<'a> Kv256kPool<'a> {
                     e.buf(&self.swa_inner_sc, 0, 6);
                     e.buf(&self.swa_outer_comp, 0, 8);
                     e.buf(&self.swa_outer_sc, 0, 9);
+                    let nsw = self.swa_split(1);
                     let ta = TieredSwaAttnArgs {
                         b: 1,
                         inner_cap: self.swa_inner_cap as u32,
@@ -5845,11 +6363,16 @@ impl<'a> Kv256kPool<'a> {
                         inner_pt_off: ml.swa_inner_pt,
                         outer_pt_off: ml.swa_outer_pt,
                         q_off: da.q, k_off: da.k, v_off: da.v, r_off: da.rel,
-                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, pad1: 0,
+                        sink_off: da.sink, gate_off: da.gate, out_off: da.agh, nsplit: if nsw > 1 { nsw as u32 } else { 0 },
                         kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
-                        relbias_w: l.rel_bias, pad2: 0, pad3: 0, pad4: 0,
+                        relbias_w: l.rel_bias, part_off: da.part, pad3: 0, pad4: 0,
                     };
-                    enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    if nsw > 1 {
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, nsw), 128);
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_combine_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    } else {
+                        enc_go(self.eng, e, skip, C_ATTN, "k_attn_swa_tiered_b", &ta, (NKV, 1, 1), 128);
+                    }
                 } else {
                     e.buf(&self.swa_pool, 0, 3);
                     let nsplit = 64usize.div_ceil(NKV).min(da.max_split).max(1);
@@ -5905,9 +6428,16 @@ impl<'a> Kv256kPool<'a> {
                     seq_nfar_off: ml.seq_nfar, sum_pt_off: ml.sum_pt, sum_pt_stride: ml.far_pt_stride as u32, sum_base_off: ml.sum_base,
                     scores_off: self.al.scores_off, topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off, pin_mask_off: ml.pin_mask,
+                    stage: 0, nsplit: 0,
                 };
                 let score_k = if use_wht2 { "k_score_pages_wht2" } else { "k_score_pages_quest" };
-                enc_go(self.eng, e, skip, C_FFNPOST, score_k, &qs, (NKV, 1, 1), 256);
+                let nsp = self.sparse_split(1);
+                if use_wht2 && nsp > 1 {
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 1, nsplit: nsp as u32, ..qs }, (NKV, 1, nsp), 256);
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &QuestScoreArgs { stage: 2, ..qs }, (NKV, 1, 1), 256);
+                } else {
+                    enc_go(self.eng, e, skip, C_FFNPOST, score_k, &qs, (NKV, 1, 1), 256);
+                }
 
                 let sa = SparseWhtAttnArgs {
                     b: 1, pool_cap: self.lru.hot_cap as u32, slot_idx: slot_idx as u32, layer_slot: slot as u32,
@@ -5920,9 +6450,14 @@ impl<'a> Kv256kPool<'a> {
                     local_pt_off: ml.local_pt, far_pt_off: ml.far_pt, sum_pt_off: ml.sum_pt, sum_base_off: ml.sum_base,
                     topk_off: self.al.topk_off, topk_cnt_off: self.al.topk_cnt_off,
                     ret_mask_off: self.al.ret_mask_off, head_mask_off: self.al.head_mask_off,
-                    sum_format: use_wht2 as u32, pad1: 0,
+                    sum_format: use_wht2 as u32, nsplit: if nsp > 1 { nsp as u32 } else { 0 }, part_off: da.part, pad2: 0,
                 };
-                enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, 1), 128);
+                if nsp > 1 {
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, nsp), 128);
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_combine_wht_b", &sa, (NKV, 1, 1), 128);
+                } else {
+                    enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, 1), 128);
+                }
             }
 
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
@@ -5967,7 +6502,7 @@ impl<'a> Kv256kPool<'a> {
                 post: (!self.eng.sep_topk) as u32, ctr: 12,
                 bias_off: l.exp_bias, sel_off: da.sel, wscale: self.eng.wscale, ..Default::default()
             };
-            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, NEXP as u32, E as u32, x_off, da.rlog)], rpost);
+            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, self.eng.geom.nexp as u32, E as u32, x_off, da.rlog)], rpost);
             if !self.eng.sep_topk {
                 e.buf(&self.meta[meta_idx], 0, 7);
             } else {
@@ -5984,9 +6519,15 @@ impl<'a> Kv256kPool<'a> {
                 norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eng.eps,
                 gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
                 act_off: da.b1_act, wscale: self.eng.wscale, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                pad: [l.gu.ty, 0, 0],
                 ..Default::default()
             };
-            enc_go(self.eng, e, skip, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            let gu_k = match l.gu.ty {
+                crate::gguf::T_Q2_K => "k_moe_gu_q2k",
+                crate::gguf::T_Q3_K => "k_moe_gu_q3k",
+                _ => "k_moe_gu",
+            };
+            enc_go(self.eng, e, skip, C_GU, gu_k, &ma, (self.eng.geom.ff / 4, TOPK, 1), 128);
 
             let dn = MoeDownHcsArgs {
                 sel_off: da.sel, act_off: da.b1_act,
@@ -6225,6 +6766,7 @@ impl<'a> Kv256kPool<'a> {
     /// Execute one complete 48-layer sparse-WHT decode step for a single session, optionally
     /// skipping the 200K-vocab LM head & argmax when ingesting non-final prompt tokens!
     pub fn step_one(&mut self, sess: &mut Kv256kSession, tok_in: u32, compute_argmax: bool) -> Result<u32, String> {
+        self.check_session_owner(sess)?;
         sess.next_tok = tok_in;
         let skip = if compute_argmax {
             0
@@ -6243,7 +6785,13 @@ impl<'a> Kv256kPool<'a> {
         cb.waitUntilCompleted();
         self.unpin_pids(&pinned);
         let pred = if compute_argmax {
-            unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
+            if self.eng.gpu.unified_memory() {
+                unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
+            } else {
+                let mut b = [0u8; 4];
+                self.eng.gpu.read(&self.toks[1], 0, &mut b);
+                i32::from_le_bytes(b) as u32
+            }
         } else {
             0
         };
@@ -6359,7 +6907,7 @@ pub fn run_bench_256k(
     eng: &Engine, tk: &Tokenizer, n_instances: usize, ctx_len: usize,
     top_k_pages: usize, kv_bits: u32, max_mem_gb: Option<f64>,
 ) {
-    assert!(eng.hgemm, "run_bench_256k requires M5 fp16 tensor path");
+    assert!(eng.hgemm, "run_bench_256k requires the validated fp16 tensor path");
     let kv_bits = match kv_bits {
         4 | 3 | 33 | 2 => kv_bits,
         _ => 3, // default to winning WHT-K3V2 recipe
@@ -6662,6 +7210,7 @@ pub fn run_bench_256k(
             qp_off, sink_off, seq_nfar_off: 0, sum_pt_off: 0, sum_pt_stride: 0, sum_base_off: 16,
             scores_off: al.scores_off, topk_off: al.topk_off, topk_cnt_off: al.topk_cnt_off,
             ret_mask_off: al.ret_mask_off, head_mask_off: al.head_mask_off, pin_mask_off: u32::MAX,
+            stage: 0, nsplit: 0,
         };
         let bench_scorer = |label: &str, kname: &str, buf: &Buf, mib: f64| {
             let mut times = Vec::new();
@@ -6880,7 +7429,7 @@ pub fn run_bench_256k(
         let radix_sum_pages = n_pages_256k + b_len * 64;
 
         let est_base = |sum_p: usize, hot_p: usize| -> usize {
-            let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false);
+            let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false, eng.geom);
             let ml = SparseMetaLayout::new(b_len, n_pages_256k, page_toks, 0);
             let al = SparseAuxLayout::new(b_len, n_pages_256k, top_k_pages, 0);
             da.end as usize * 4
@@ -7705,6 +8254,106 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a GPU that supports sparse inference"]
+    fn sparse_session_forks_keep_independent_state_and_share_sealed_pages() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let eng = Engine::load(&model, 512);
+        let cfg = Kv256kConfig {
+            max_active_batch: 3, max_ctx: 512, page_toks: 64, kv_bits: 4,
+            top_k_pages: 4, use_centroids: true, use_wht2_sketch: true,
+            use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+            duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 2usize << 30,
+            sum_pool_pages: 32, hot_full_pages: 64, chunk_cap: 256,
+        };
+        let mut pool = Kv256kPool::try_new(&eng, cfg).unwrap();
+        let tokens: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .take(324).map(|token| token.parse().unwrap()).collect();
+        let mut root = Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut root, &tokens[..321], 256).unwrap();
+        {
+            let mut other_pool = Kv256kPool::try_new(&eng, pool.cfg.clone()).unwrap();
+            let mut other_root = Kv256kSession::new(0);
+            other_pool.prefill_append_chunked(&mut other_root, &tokens[..321], 256).unwrap();
+            assert_eq!(other_root.cs_slot, root.cs_slot);
+            assert_eq!(other_root.logical_pages, root.logical_pages);
+            assert!(other_pool.fork_session(&root, 1).is_err());
+            assert!(other_pool.step_one(&mut root, tokens[321], true).is_err());
+            assert!(other_pool.try_reset_session(&mut root).is_err());
+            assert_eq!(root.pos, 321);
+            assert_eq!(other_pool.free_cs.len(), 2);
+            other_pool.reset_session(&mut other_root);
+        }
+        let mut early = pool.fork_session(&root, 1).unwrap();
+        assert_eq!(early.pos, 321);
+        assert_eq!(early.logical_pages[..5], root.logical_pages[..5]);
+        assert_eq!(early.sum_pages[..5], root.sum_pages[..5]);
+        assert_ne!(early.logical_pages[5], root.logical_pages[5]);
+        assert_ne!(early.cs_slot, root.cs_slot);
+        assert_ne!(early.swa_pages, root.swa_pages);
+        assert!(!early.swa_outer_pages.is_empty());
+        assert_ne!(early.swa_outer_pages, root.swa_outer_pages);
+        assert!(pool.load_session_from_engine(&mut early, 321, 0).is_err());
+        let expected = pool.step_one(&mut root, tokens[321], true).unwrap();
+        assert_eq!(pool.step_one(&mut early, tokens[321], true).unwrap(), expected);
+        let pos = early.pos;
+        pool.verify_tokens(&mut early, &tokens[322..323], false).unwrap();
+        assert!(pool.fork_session(&root, 3).is_err());
+        assert!(pool.commit_verify(&mut root, pos, 0).is_err());
+        pool.commit_verify(&mut early, pos, 0).unwrap();
+        let mut late = pool.fork_session(&root, early.id).unwrap();
+        assert!(pool.fork_session(&root, 3).is_err());
+        assert_eq!(late.pos, 322);
+        assert_eq!(early.pos, late.pos);
+        for session in [&mut early, &mut late] {
+            let pos = session.pos;
+            pool.verify_tokens(session, &tokens[322..323], false).unwrap();
+            pool.commit_verify(session, pos, 0).unwrap();
+        }
+        let expected = pool.step_one(&mut root, tokens[322], true).unwrap();
+        pool.step_one(&mut early, tokens[323], true).unwrap();
+
+        let lid = late.logical_pages[0];
+        let summary = late.sum_pages[0];
+        pool.reset_session(&mut root);
+        pool.verify_tokens(&mut early, &tokens[..1], false).unwrap();
+        let shared_pid = pool.lru.peek_hot(lid).unwrap();
+        pool.reset_session(&mut early);
+        assert_eq!(pool.lru.pin_count[shared_pid as usize], 0);
+        assert!(pool.lru.peek_hot(lid).is_some());
+        assert!(!pool.free_sum.contains(&summary));
+        let free = pool.lru.free_pids.len();
+        pool.lru.last_used[shared_pid as usize] = 0;
+        let pressure_pages: Vec<_> = (0..pool.lru.hot_cap).map(|index| {
+            let pressure_lid = pool.radix.alloc_logical_id();
+            if index == free {
+                let good_file = std::mem::replace(&mut pool.cold.file, File::open("/dev/null").unwrap());
+                assert!(pool.lru.alloc_for_logical(pressure_lid, false, false,
+                    &mut pool.cold, &pool.kv_comp, &pool.kv_scales).is_err());
+                pool.cold.file = good_file;
+                assert_eq!(pool.lru.peek_hot(lid), Some(shared_pid));
+                assert_eq!(pool.lru.hot_to_logical[shared_pid as usize], Some(lid));
+            }
+            pool.lru.alloc_for_logical(pressure_lid, false, false,
+                &mut pool.cold, &pool.kv_comp, &pool.kv_scales).unwrap();
+            pressure_lid
+        }).collect();
+        assert!(pool.lru.peek_hot(lid).is_none());
+        for lid in pressure_pages {
+            pool.lru.free_logical(lid, &mut pool.cold);
+        }
+        let good_file = std::mem::replace(&mut pool.cold.file, File::open("/dev/null").unwrap());
+        assert!(pool.lru.demand_fetch_batch(&[lid], &mut pool.cold, &pool.kv_comp, &pool.kv_scales).is_err());
+        pool.cold.file = good_file;
+        assert!(pool.lru.peek_hot(lid).is_none());
+        assert!(pool.lru.logical_to_cold.contains_key(&lid));
+        assert_eq!(pool.step_one(&mut late, tokens[322], true).unwrap(), expected);
+        pool.reset_session(&mut late);
+        assert!(pool.lru.peek_hot(lid).is_none());
+        assert!(pool.free_sum.contains(&summary));
+        assert!(pool.shared_pages.is_empty());
+    }
+
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
         for (i, &(na, oa, la)) in ranges.iter().enumerate() {
             assert!(la > 0, "{na} has zero length");
@@ -7742,7 +8391,7 @@ mod tests {
 
         for &cap in &[1usize, 4, 16, 64, 256] {
             for &need_chunk_y in &[false, true] {
-                let d = OptArena::new(cap, 200_000, 201_024, need_chunk_y);
+                let d = OptArena::new(cap, 200_000, 201_024, need_chunk_y, crate::engine::ModelGeom::stock());
                 let mut persist: Vec<(&str, u32, usize)> = vec![("vec0", d.vec0, B_NVEC * cap * E)];
                 for i in 0..4 {
                     persist.push(("msg", d.msg[i], cap * E));

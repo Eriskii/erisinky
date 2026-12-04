@@ -11,7 +11,7 @@
 use crate::engine::{Engine, EXT, HD, LOOP_END, LOOP_START, NCH, NH, NKV, NREL, N_PHYS, N_SLOT};
 use crate::metal::{Buf, Enc};
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 
 pub const KV_BLK: usize = 32;
