@@ -172,3 +172,41 @@ void k_st_mma(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID
     }
     if (tid % 16 == 0 && c0[0] + c1[0] + c2[0] + c3[0] == 12345.0f) pc.out[gid.x] = 1.0f;
 }
+
+// load-ratio microbenchmarks (one kernel per mode: branches around coop matrices change the code): per step, 4
+// multiply-adds into 4 accumulators (2x2 A x B) after NA A loads and NB B loads from threadgroup memory
+[ForceInline]
+void st_mma_ratio<let NA : int, let NB : int>(uniform PCMma pc, uint tid, uint3 gid) {
+    const uint iters = pc.args[0];
+    for (uint i = tid; i < 64 * 32; i += TG) st_mb[i] = half(float(i % 7) * 0.01);
+    GroupMemoryBarrierWithGroupSync();
+    StMA a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[0]), 16u);
+    StMA a1 = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[128 + tid % 7]), 16u);
+    StMBl b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[256]), 16u);
+    StMBl b1 = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[384 + tid % 5]), 16u);
+    StMC c0 = StMC(0.0), c1 = StMC(1.0), c2 = StMC(2.0), c3 = StMC(3.0);
+    const uint sg = tid / 16;
+    for (uint it = 0; it < iters; it++) {
+        const uint o = ((it + sg) & 3) * 512;
+        if (NA == 1) a1 = a;   // the operands a load does not replace rotate, so every product changes each step
+        if (NB == 1) b1 = b;
+        if (NB == 0) { StMBl t = b; b = b1; b1 = t; }
+        if (NA >= 1) a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[o]), 32u);
+        if (NA >= 2) a1 = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[o + 128]), 32u);
+        if (NB >= 1) b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[o + 256]), 32u);
+        if (NB >= 2) b1 = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[o + 384]), 32u);
+        c0 = linalg.coopMatMulAdd<float, false>(a, b, c0);
+        c1 = linalg.coopMatMulAdd<float, false>(a, b1, c1);
+        c2 = linalg.coopMatMulAdd<float, false>(a1, b, c2);
+        c3 = linalg.coopMatMulAdd<float, false>(a1, b1, c3);
+    }
+    if (tid % 16 == 0 && c0[0] * c1[1] + c2[2] * c3[3] == 12345.0f) pc.out[gid.x] = 1.0f;
+}
+[shader("compute")] [WaveSize(16)] [numthreads(TG, 1, 1)]
+void k_st_mma_22(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<2, 2>(pc, tid, gid); }
+[shader("compute")] [WaveSize(16)] [numthreads(TG, 1, 1)]
+void k_st_mma_20(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<2, 0>(pc, tid, gid); }
+[shader("compute")] [WaveSize(16)] [numthreads(TG, 1, 1)]
+void k_st_mma_11(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<1, 1>(pc, tid, gid); }
+[shader("compute")] [WaveSize(16)] [numthreads(TG, 1, 1)]
+void k_st_mma_10(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<1, 0>(pc, tid, gid); }

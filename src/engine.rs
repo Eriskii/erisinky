@@ -197,6 +197,25 @@ pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, p
 pub(crate) struct HSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub xh_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub hout: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct GemmHArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub seg: [HSeg; 10] }
+/// Vulkan Q4_K integer-B tiles (shaders/xe_hgemm.slang k_gemm_q4k*, k_moe_q4k*, k_xsum): GemmHArgs / MoeGemmHArgs plus the
+/// offsets of the inputs' token sums
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GemmQ4Args { nseg: u32, t: u32, pad: [u32; 2], seg: [HSeg; 10], xs_off: [u32; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeQ4Args { g: MoeGemmHArgs, xs_off: u32, perm_off: u32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct XsumArgs { xh_off: u32, ldx: u32, k: u32, rows: u32, out_off: u32 }
+/// the integer-B Q4_K GEMMs (Vulkan; ~1.5x the fp16-dequantizing tiles on Xe3, and exact weights). INK_NO_Q4I=1: the
+/// fp16 tiles instead (A/B comparisons)
+fn q4i() -> bool {
+    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| cfg!(not(target_os = "macos")) && std::env::var_os("INK_NO_Q4I").is_none())
+}
+/// per path: (dense projections, MoE gate/up); INK_NO_Q4I_DENSE / INK_NO_Q4I_MOE turn one off (bisecting)
+fn q4i_paths() -> (bool, bool) {
+    static Q: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| (q4i() && std::env::var_os("INK_NO_Q4I_DENSE").is_none(), q4i() && std::env::var_os("INK_NO_Q4I_MOE").is_none()))
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MoeGemmHArgs {
     pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub xh_off: u32,
@@ -354,7 +373,7 @@ pub struct BArena {
     vec0: u32, q: u32, gate: u32, k: u32, v: u32, rel: u32, sink: u32, kdyn: u32, vdyn: u32, qp: u32, rp: u32, attn_g: u32,
     inp: [u32; 3], msg: [u32; 4], cin: [u32; 3], fin: u32, finc: u32, ctrlg: [u32; 4],
     cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
-    xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
+    xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4], xsum: u32,
     tl: [u32; NTC], tl2: u32, ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32,
     ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32,
@@ -384,6 +403,8 @@ impl BArena {
         b.agh = take(t * NH * HD / 2);
         b.xgh = take(t * TOPK * E / 2);
         b.acth = take(t * TOPK * FF / 2);
+        // Q4_K token sums (Vulkan integer-B GEMMs): up to 3 inputs of E halves per token (K / 16 halves of sums each)
+        b.xsum = take(if q4i() { 3 * t * (E / 16) / 2 + 64 } else { 0 });
         for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
         for i in 0..4 { b.ctrlg[i] = take(t * 64); }
         b.wo_y = take(t * E); b.ffn_y = take(t * E);
@@ -3471,11 +3492,50 @@ impl Engine {
             e.barrier();
             return;
         }
+        let rest;
+        let segs = if q4i_paths().0 && t > 64 && self.skip.get() & (1 << cls) == 0 {
+            rest = self.gemm_q4k(e, segs, t);
+            if rest.is_empty() { e.barrier(); return; }
+            &rest[..]
+        } else { segs };
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
         if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
         else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+    }
+    /// token sums of `rows` fp16 rows (k halves, `ldx` apart) for the Q4_K integer-B GEMMs; no barrier
+    fn xsum(&self, e: &Enc, xh_off: u32, ldx: usize, k: usize, rows: usize, out_off: u32) {
+        let a = XsumArgs { xh_off, ldx: ldx as u32, k: k as u32, rows: rows as u32, out_off };
+        e.pso(&self.gpu.pso("k_xsum")); e.bytes(&a, 5); e.dispatch(((rows * k / 8).div_ceil(256), 1, 1), 256);
+    }
+    /// Vulkan: the Q4_K segments of a prefill GEMM on the integer-B tile (k_gemm_q4k_2x8: 64 tokens x 256 rows per
+    /// threadgroup): token sums of each distinct input, then one dispatch (no barrier after it). Returns the other segments.
+    fn gemm_q4k(&self, e: &Enc, segs: &[HSeg], t: usize) -> Vec<HSeg> {
+        let (q4, rest): (Vec<HSeg>, Vec<HSeg>) = segs.iter().partition(|s| s.wtype == T_Q4_K && s.k % 256 == 0 && s.wsrc == 0);
+        if q4.is_empty() { return rest; }
+        let b = self.ba.get();
+        let mut a = GemmQ4Args { nseg: q4.len() as u32, t: t as u32, ..Default::default() };
+        let mut xs: Vec<(u32, u32, u32)> = Vec::new();    // (input, k, sums)
+        let (mut next, mut tiles) = (b.xsum, 0u32);
+        for (i, sg) in q4.iter().enumerate() {
+            let off = match xs.iter().find(|x| x.0 == sg.xh_off && x.1 == sg.k) {
+                Some(x) => x.2,
+                None => {
+                    let off = next;
+                    next += (t * sg.k as usize / 32).next_multiple_of(64) as u32;
+                    assert!(next <= b.xsum + (3 * b.cap * (E / 16) / 2 + 64) as u32, "Q4_K token sums overflow their arena region");
+                    self.xsum(e, sg.xh_off, sg.k as usize, sg.k as usize, t, off);
+                    xs.push((sg.xh_off, sg.k, off));
+                    off
+                }
+            };
+            a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(256);
+            a.xs_off[i] = off;
+        }
+        e.barrier();
+        e.pso(&self.gpu.pso("k_gemm_q4k_2x8")); e.bytes(&a, 5); e.dispatch((t.div_ceil(64), tiles as usize, 1), 256);
+        rest
     }
     pub(crate) fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
@@ -3797,9 +3857,12 @@ impl Engine {
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
+        // Vulkan: the gate/up GEMM on the Q4_K integer-B tile (k_moe_q4k: 64 gate + 64 up rows per threadgroup)
+        let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
+        let gu_q4 = q4i_paths().1 && self.hgemm && !moe_lora && l.gu.ty == T_Q4_K && E % 256 == 0;
         if self.hgemm {
-            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
-                                  dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
+            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind,
+                                  gu_y: (if gu_q4 { FF / 64 } else { FF / 32 }) as u32, dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
             self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
@@ -3815,9 +3878,10 @@ impl Engine {
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
-            self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
+            // the integer-B tile reads the source rows through perm (no gather pass) and needs their token sums
+            if gu_q4 { if self.skip.get() & (1 << C_GU) == 0 { self.xsum(e, sh(b.fh, E / 2), E, E, n, b.xsum); } }
+            else { self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true); }
             e.barrier();
-            let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
@@ -3841,8 +3905,15 @@ impl Engine {
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        if gu_q4 {
+                            // 128-token tiles: 4 token groups (256 threads); 64-token tiles: 2 (128 threads)
+                            let q = MoeQ4Args { g: MoeGemmHArgs { xh_off: sh(b.fh, E / 2), ..g }, xs_off: b.xsum, perm_off: b.perm, pad: [0; 2] };
+                            e.pso(&self.gpu.pso(if c == 0 { "k_moe_q4k" } else { "k_moe_q4k2" })); e.bytes(&q, 5);
+                            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, if c == 0 { 256 } else { 128 });
+                        } else {
+                            e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        }
                     }
                     e.barrier();
                 }

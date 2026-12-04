@@ -298,3 +298,175 @@ void xe_rd_tile<let NTB : int, let NRB : int>(half* X, uint K, uint ldx, uint nt
         }
     }
 }
+
+// ---- shared pieces of the Q4_K integer-B tile
+// k order inside each group of 4 in the integer-B tile's fragments: [0, 2, 1, 3]. Masking a 32-bit word of 4 quants gives
+// (w0, w2) and (w1, w3) pairs for free; X is permuted the same way when staged.
+[ForceInline]
+uint4 xe_perm4(uint4 v) {
+    return uint4((v.x & 0xFFFFu) | (v.y << 16), (v.x >> 16) | (v.y & 0xFFFF0000u),
+                 (v.z & 0xFFFFu) | (v.w << 16), (v.z >> 16) | (v.w & 0xFFFF0000u));
+}
+
+[ForceInline]
+XB xe_bfrag_u(uint d8[8]) {
+    XB b;
+    [unroll] for (uint i = 0; i < 8; i++) { const half2 h = bit_cast<half2>(d8[i]); b[2 * i] = h.x; b[2 * i + 1] = h.y; }
+    return b;
+}
+
+// 8 accumulators: 32 tokens x 32 rows (c<token block><row block>)
+struct Acc8 { XC c00, c01, c10, c11, c20, c21, c30, c31; };   // c<token block><row block>
+[ForceInline]
+XC xe_acc8_get(Acc8 a, uint i) {
+    switch (i) {
+    case 0: return a.c00; case 1: return a.c01; case 2: return a.c10; case 3: return a.c11;
+    case 4: return a.c20; case 5: return a.c21; case 6: return a.c30; default: return a.c31;
+    }
+}
+[ForceInline]
+Acc8 xe_acc8_zero() {
+    Acc8 a;
+    a.c00 = XC(0.0); a.c01 = XC(0.0); a.c10 = XC(0.0); a.c11 = XC(0.0); a.c20 = XC(0.0); a.c21 = XC(0.0); a.c30 = XC(0.0); a.c31 = XC(0.0);
+    return a;
+}
+
+// ---- Q4_K integer-B tile. Each lane builds its B fragments with integer ops only: B = 1 + n * sc / 1024 as fp16 bits
+// 0x3C00 | (n * sc) (exact: n * sc <= 945 < 1024 = fp16's mantissa on [1, 2)): per pair of weights one and + one
+// multiply, no conversions. (The XMX flushes fp16 subnormals, so an offset stays; 1 rather than e.g. 1024 keeps it the
+// size of the signal: no cancellation to amplify the accumulation's rounding with outlier activations.) A super-block
+// (256 k: one d, dmin per row) accumulates into a temp tile t; at its end, all as multiply-adds or whole-tile ops:
+//   o = A' . (-1)              A' = per-token sub-block sums of x as hi + lo fp16 pairs (8 sub-blocks x 2 = 16 k): the
+//                              offset sum x to ~fp32 precision (the same for every row: one product per token block)
+//   t += (A' . B'h) / 2^10 + (A' . B'l) / 2^21
+//                              the min term in units of t: r = -dmin * mn / d of the sub-block (both halves of its pair)
+//                              split into fp16 hi + lo (lo scaled by 2^11), so it is as exact as the rest: in one fp16 it
+//                              would be the dominant error with real weights (and dmin * mn itself is often below fp16's
+//                              normal range: the XMX flushes subnormals)
+//   acc += 1024 d * (t + o)    fp32 (per-lane scalar d: lane = row)
+// The token sums come precomputed (k_xsum: XS rows of K / 16 halves, hi/lo per sub-block); they are staged into threadgroup
+// memory once per super-block, a super-block ahead. Weights are never rounded to fp16 (~10x more accurate than the
+// dequantizing tiles). ~21 TF/s on a B390 vs ~13.5 for xe_hgemm_tile2.
+// Threadgroup = NTG token groups x NRG row groups of subgroups (16 NTG NRG threads) = 32 NTG tokens x 32 NRG rows: subgroup
+// s works on tokens (s / NRG) * 32 .. and two blocks of 16 rows chosen by the caller (w0: row block 0, w1: row block 1 of
+// this lane). Big threadgroups in both directions keep the L2 -> SLM traffic down (each X tile is read once per 32 NRG
+// rows, each weight once per 32 NTG tokens). K % 256 == 0 (Q4_K rows). Every thread calls it.
+groupshared uint4 xq_x[2][512];          // [buf][(k half) * 64 NTG + token * 2 + i]: 32 NTG tokens x 32 k, contiguous A blocks
+#define XQ_NT (16 * NTG * NRG)              // threads
+groupshared uint4 xq_m[2][256];          // [super-block % 2][token * 2 + i]: the super-block's 8 (hi, lo) sum pairs per token
+[ForceInline]
+float xe_sum8h(uint4 v) {
+    const half2 a = bit_cast<half2>(v.x), b = bit_cast<half2>(v.y), c = bit_cast<half2>(v.z), d = bit_cast<half2>(v.w);
+    return ((float(a.x) + float(a.y)) + (float(b.x) + float(b.y))) + ((float(c.x) + float(c.y)) + (float(d.x) + float(d.y)));
+}
+[ForceInline]
+uint xe_q4k_sc(uint4 h, uint j) {        // 6-bit scale of sub-block j (j constant after unrolling)
+    const uint jl = 8 * (j & 3);
+    return j < 4 ? (h.y >> jl) & 63 : ((h.w >> jl) & 0xF) | (((h.y >> (jl + 6)) & 3) << 4);
+}
+[ForceInline]
+uint xe_q4k_mn(uint4 h, uint j) {        // 6-bit min of sub-block j
+    const uint jl = 8 * (j & 3);
+    return j < 4 ? (h.z >> jl) & 63 : ((h.w >> (jl + 4)) & 0xF) | (((h.z >> (jl + 6)) & 3) << 4);
+}
+// B'h / B'l of the min term: r_j = -dmin * mn_j / d (0 if d == 0) = hi + lo / 2^11; elements 2j, 2j + 1 = hi_j (lo_j)
+[ForceInline]
+void xe_q4k_minb(uint4 h, out XB bh, out XB bl) {
+    const half2 dd = bit_cast<half2>(h.x);
+    const float r = float(dd.x) != 0.0f ? -float(dd.y) / float(dd.x) : 0.0f;
+    [unroll] for (uint j = 0; j < 8; j++) {
+        const float v = r * float(xe_q4k_mn(h, j));
+        const float vh = asfloat(asuint(v) & 0xFFFFE000u);       // exact in fp16 (not v - float(half(v)): folded to 0)
+        const half hi = half(vh), lo = half((v - vh) * 2048.0f);
+        bh[2 * j] = hi; bh[2 * j + 1] = hi; bl[2 * j] = lo; bl[2 * j + 1] = lo;
+    }
+}
+// stage 32 k of X: 128 NTG uint4, 8 / NRG per thread (token q / 4, chunk q % 4 for q = tid + XQ_NT i)
+[ForceInline]
+void xe_q4k_stage<let NTG : int, let NRG : int>(uint4 v[4], uint buf, uint tid) {
+    [unroll] for (uint i = 0; i < 8 / NRG; i++) {
+        const uint q = tid + XQ_NT * i, xt = q / 4, xc = q % 4;
+        xq_x[buf][(xc / 2) * 64 * NTG + xt * 2 + xc % 2] = xe_perm4(v[i]);
+    }
+}
+[ForceInline]
+// X / XS: the rows and sums of the tile's first token (rows ldx / K / 16 halves apart), or with perm: of row perm[t] for
+// token t (a gathered GEMM straight from the source rows: no gather pass)
+void xe_q4k_tile<let NTG : int, let NRG : int>(half* X, uint K, uint ldx, half* XS, uint* perm, bool use_perm, uint ntg, uint8_t* w0, uint8_t* w1,
+                                              uint tid, inout Acc8 acc) {
+    const uint sgi = tid / 16, tok0 = (sgi / NRG) * 32;
+    half* xp[4];   // (arrays sized by expressions of generic parameters miscompile: fixed size, generic bounds)
+    uint4 xv[4];
+    [unroll] for (uint i = 0; i < 8 / NRG; i++) {
+        const uint q = tid + XQ_NT * i, xt = q / 4 < ntg ? q / 4 : 0;   // tokens >= ntg read token 0 (never written)
+        xp[i] = X + (uint64_t) (use_perm ? perm[xt] : xt) * ldx + (q % 4) * 8;
+        xv[i] = *((uint4*) xp[i]);
+    }
+    xe_q4k_stage<NTG, NRG>(xv, 0, tid);
+    // sums: 64 NTG uint4 per super-block (token q / 2, half q % 2), XQ_NS per thread; with more threads than that the extra
+    // ones duplicate (same value to the same place: no branch)
+#define XQ_NS ((4 + NRG - 1) / NRG)
+    uint sq[2];
+    half* sp[2];
+    uint4 sv[2];
+    [unroll] for (uint i = 0; i < XQ_NS; i++) {
+        sq[i] = (tid + XQ_NT * i) % (64 * NTG);
+        const uint st = sq[i] / 2 < ntg ? sq[i] / 2 : 0;
+        sp[i] = XS + (uint64_t) (use_perm ? perm[st] : st) * (K / 16) + (sq[i] % 2) * 8;
+        sv[i] = *((uint4*) sp[i]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const XB boff = XB(half(-1.0));
+    const uint nsb = K / 256;
+    uint buf = 0;
+    for (uint S = 0; S < nsb; S++) {
+        block_q4_K* b0p = (block_q4_K*) w0 + S;
+        block_q4_K* b1p = (block_q4_K*) w1 + S;
+        const uint4 h0 = *((uint4*) b0p), h1 = *((uint4*) b1p);
+        // this super-block's sums to threadgroup memory (read in its epilogue, after 8 barriers); fetch the next one's
+        [unroll] for (uint i = 0; i < XQ_NS; i++) xq_m[S & 1][sq[i]] = sv[i];
+        [unroll] for (uint i = 0; i < XQ_NS; i++) sv[i] = *((uint4*) (sp[i] + min(S + 1, nsb - 1) * 16));
+        Acc8 t = xe_acc8_zero();
+        [unroll] for (uint j = 0; j < 8; j++) {
+            const uint k0 = S * 256 + j * 32;
+            const uint kn = min(k0 + 32, K - 32);
+            [unroll] for (uint i = 0; i < 8 / NRG; i++) xv[i] = *((uint4*) (xp[i] + kn));
+            const uint sc0 = xe_q4k_sc(h0, j), sc1 = xe_q4k_sc(h1, j), sh = (j & 1) * 4;
+            [unroll] for (uint kb = 0; kb < 2; kb++) {
+                const uint4 q0 = *((uint4*) (&b0p.qs[(j / 2) * 32 + kb * 16])), q1 = *((uint4*) (&b1p.qs[(j / 2) * 32 + kb * 16]));
+                uint d0[8], d1[8];
+                [unroll] for (int i = 0; i < 4; i++) {
+                    const uint u0 = q0[i] >> sh, u1 = q1[i] >> sh;
+                    d0[2 * i] = (u0 & 0x000F000Fu) * sc0 | 0x3C003C00u; d0[2 * i + 1] = ((u0 >> 8) & 0x000F000Fu) * sc0 | 0x3C003C00u;
+                    d1[2 * i] = (u1 & 0x000F000Fu) * sc1 | 0x3C003C00u; d1[2 * i + 1] = ((u1 >> 8) & 0x000F000Fu) * sc1 | 0x3C003C00u;
+                }
+                const XB b0 = xe_bfrag_u(d0), b1 = xe_bfrag_u(d1);
+#define XQ_LD(TB) const XA a##TB = xa_load_tg(__getAddress(xq_x[buf][kb * 64 * NTG + (tok0 + TB * 8) * 2]), 2u);
+#define XQ_MMA(TB) t.c##TB##0 = xmma(a##TB, b0, t.c##TB##0); t.c##TB##1 = xmma(a##TB, b1, t.c##TB##1);
+                XQ_LD(0) XQ_LD(1) XQ_LD(2) XQ_LD(3)
+                XQ_MMA(0) XQ_MMA(1) XQ_MMA(2) XQ_MMA(3)
+#undef XQ_LD
+#undef XQ_MMA
+            }
+            xe_q4k_stage<NTG, NRG>(xv, buf ^ 1, tid);
+            GroupMemoryBarrierWithGroupSync();
+            buf ^= 1;
+        }
+        // super-block epilogue: offset, scale, min term (A' = this super-block's sums, complete after the last barrier)
+        const float d0f = 1024.0f * float(bit_cast<half2>(h0.x).x), d1f = 1024.0f * float(bit_cast<half2>(h1.x).x);
+        XB m0h, m0l, m1h, m1l;
+        xe_q4k_minb(h0, m0h, m0l); xe_q4k_minb(h1, m1h, m1l);
+        const uint mb = S & 1;
+#define XQ_END(TB) { const XA am = xa_load_tg(__getAddress(xq_m[mb][(tok0 + TB * 8) * 2]), 2u); \
+            const XC o = xmma(am, boff, XC(0.0)); \
+            const XC n0 = xmma(am, m0h, XC(0.0)) + xmma(am, m0l, XC(0.0)) * (1.0f / 2048.0f); \
+            const XC n1 = xmma(am, m1h, XC(0.0)) + xmma(am, m1l, XC(0.0)) * (1.0f / 2048.0f); \
+            acc.c##TB##0 = acc.c##TB##0 + (t.c##TB##0 + o + n0 * (1.0f / 1024.0f)) * d0f; \
+            acc.c##TB##1 = acc.c##TB##1 + (t.c##TB##1 + o + n1 * (1.0f / 1024.0f)) * d1f; }
+        XQ_END(0) XQ_END(1) XQ_END(2) XQ_END(3)
+#undef XQ_END
+    }
+}
+
+#undef XQ_NT
+#undef XQ_NS

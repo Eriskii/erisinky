@@ -837,6 +837,12 @@ fn check(o: &Opts) {
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < first_ref { continue; }
+        // dev: INK_CHECK_DUMP=file appends our (softcapped) logits of every checked position, f32 little-endian
+        if let Ok(path) = std::env::var("INK_CHECK_DUMP") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            f.write_all(&lg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
         let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
         let (a1, a2) = (am(&lg), am(r));

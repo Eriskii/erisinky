@@ -278,4 +278,15 @@ fn mma_throughput() {
         let flops = groups as f64 * 16.0 * iters as f64 * 4.0 * 8.0 * 16.0 * 16.0 * 2.0;
         println!("mma {what:>16}: {:.1} TFLOP/s", flops / best / 1e12);
     }
+    // SLM loads per 4 multiply-adds (NA A loads + NB B loads)
+    for name in ["k_st_mma_10", "k_st_mma_11", "k_st_mma_20", "k_st_mma_22"] {
+        let args = g.buffer_with(&[iters, 0u32].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let groups = 96 * 8;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            best = best.min(run(&g, |e| { e.pso(&g.pso(name)); e.buf(&x, 0, 0); e.buf(&out, 0, 1); e.buf(&args, 0, 2); e.dispatch((groups, 1, 1), 256); }));
+        }
+        let flops = groups as f64 * 16.0 * iters as f64 * 4.0 * 8.0 * 16.0 * 16.0 * 2.0;
+        println!("mma {name:>16}: {:.1} TFLOP/s", flops / best / 1e12);
+    }
 }

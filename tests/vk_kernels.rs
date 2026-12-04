@@ -83,10 +83,12 @@ struct GemmCase { w: Buf, a: Buf, wq: Vec<u8>, x: Vec<u16>, rows: usize, k: usiz
 fn gemm_case(g: &Gpu, rows: usize, k: usize, t: usize, seed: u64) -> GemmCase {
     let mut rng = Rng(seed);
     let wq = q4k_rows(rows, k, &mut rng);
-    let x: Vec<u16> = (0..t * k).map(|_| f16(rng.f())).collect();
+    // INK_X_OUTLIERS=s: every 37th channel scaled by s (heavy-tailed activations, like the model's)
+    let os: f32 = std::env::var("INK_X_OUTLIERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let x: Vec<u16> = (0..t * k).map(|i| f16(rng.f() * if (i % k) % 37 == 0 { os } else { 1.0 })).collect();
     let w = g.buffer_with(&wq);
     let xh_floats = (t * k).div_ceil(2).next_multiple_of(64);
-    let a = g.buffer((xh_floats + t * rows + 4096) * 4);
+    let a = g.buffer((xh_floats + t * rows + t * k / 32 + 8192) * 4);   // X | Y | Q4_K token sums
     unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), a.contents().as_ptr() as *mut u16, x.len()) };
     GemmCase { w, a, wq, x, rows, k, t, out_off: xh_floats }
 }
@@ -98,8 +100,31 @@ fn gemm_args(c: &GemmCase) -> GemmHArgs {
     a
 }
 
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct XsumArgs { xh_off: u32, ldx: u32, k: u32, rows: u32, out_off: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+struct GemmQ4Args { nseg: u32, t: u32, pad: [u32; 2], seg: [HSeg; 10], xs_off: [u32; 10] }
+
+/// token sums of `rows` X rows (k halves each, at `xh_off`) to `out_off` (k_xsum), then a barrier
+fn dispatch_xsum(g: &Gpu, e: &Enc, a: &Buf, xh_off: u32, k: usize, rows: usize, out_off: u32) {
+    let xa = XsumArgs { xh_off, ldx: k as u32, k: k as u32, rows: rows as u32, out_off };
+    e.pso(&g.pso("k_xsum")); e.buf(a, 0, 2); e.bytes(&xa, 5);
+    e.dispatch(((rows * k / 8).div_ceil(256), 1, 1), 256);
+    e.barrier();
+}
+
 fn dispatch_gemm(g: &Gpu, e: &Enc, c: &GemmCase, name: &str) {
     let a = gemm_args(c);
+    if name == "k_gemm_q4k_2x8" {   // token sums, then 32 NTG tokens x 32 NRG rows per threadgroup of 16 NTG NRG
+        let (ntg, nrg) = (2, 8);
+        let xs_off = (c.out_off + c.t * c.rows) as u32;
+        if std::env::var_os("INK_BENCH_NO_XSUM").is_none() { dispatch_xsum(g, e, &c.a, 0, c.k, c.t, xs_off); }
+        let q = GemmQ4Args { nseg: 1, t: c.t as u32, pad: [0; 2], seg: a.seg, xs_off: [xs_off; 10] };
+        e.pso(&g.pso(name));
+        e.buf(&c.w, 0, 0); e.buf(&c.w, 0, 1); e.buf(&c.a, 0, 2); e.bytes(&q, 5);
+        e.dispatch((c.t.div_ceil(32 * ntg), c.rows.div_ceil(32 * nrg), 1), 16 * ntg * nrg);
+        return;
+    }
     e.pso(&g.pso(name));
     e.buf(&c.w, 0, 0); e.buf(&c.w, 0, 1); e.buf(&c.a, 0, 2); e.bytes(&a, 5);
     // k_gemm_rd_<NTB>_<NRB>: 256 threads, 64 rows x (16 / (4 / NRB)) * NTB * 8 tokens per threadgroup
@@ -113,7 +138,7 @@ fn dispatch_gemm(g: &Gpu, e: &Enc, c: &GemmCase, name: &str) {
 #[test]
 fn gemm_sg_matches_cpu() {
     let g = Gpu::new("", &[]);
-    for (name, rows, k, t) in [("k_gemm_sg8", 136, 512, 141), ("k_gemm_sg4", 64, 256, 37)] {
+    for (name, rows, k, t) in [("k_gemm_sg8", 136, 512, 141), ("k_gemm_sg4", 64, 256, 37), ("k_gemm_q4k_2x8", 300, 768, 141), ("k_gemm_q4k_2x8", 64, 256, 37), ("k_gemm_q4k_2x8", 520, 2304, 77)] {
         let c = gemm_case(&g, rows, k, t, 7);
         run(&g, |e| dispatch_gemm(&g, e, &c, name));
         let y = unsafe { std::slice::from_raw_parts((c.a.contents().as_ptr() as *const f32).add(c.out_off), t * rows) };
@@ -134,6 +159,104 @@ fn gemm_sg_matches_cpu() {
     }
 }
 
+/// real Q4_K weights (INK_GGUF; default the Inkling-2-Mini Q4_K_M): integer-B vs fp16-dequantizing GEMM against an fp32 CPU
+/// reference, with heavy-tailed activations. (Ignored: needs the model file.)
+#[test]
+#[ignore]
+fn q4k_real_weights() {
+    let path = std::env::var("INK_GGUF").unwrap_or("/data/models/Inkling-2-Mini/Inkling-2-Mini-Q4_K_M.gguf".into());
+    let gg = inkling::gguf::Gguf::open(&path).unwrap();
+    let name = std::env::var("INK_TENSOR").unwrap_or("blk.0.attn_q.weight".into());
+    let tn = gg.tensor(&name);
+    let (k, rows_all) = (tn.ne[0] as usize, tn.ne[1] as usize);
+    let rows = rows_all.min(512);
+    let rb = tn.row_bytes() as usize;
+    let mut wq = gg.bytes(tn)[..rows * rb].to_vec();
+    if std::env::var_os("INK_ZERO_DMIN").is_some() { for blk in wq.chunks_exact_mut(144) { blk[2] = 0; blk[3] = 0; } }
+    let g = Gpu::new("", &[]);
+    for os in [1.0f32, 30.0] {
+        let t = 141usize;
+        let mut rng = Rng(3);
+        let x: Vec<u16> = (0..t * k).map(|i| f16(rng.f() * if (i % k) % 37 == 0 { os } else { 1.0 })).collect();
+        let w = g.buffer_with(&wq);
+        let xh_floats = (t * k).div_ceil(2).next_multiple_of(64);
+        let a = g.buffer((xh_floats + t * rows + t * k / 32 + 8192) * 4);
+        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), a.contents().as_ptr() as *mut u16, x.len()) };
+        let c = GemmCase { w, a, wq: wq.clone(), x: x.clone(), rows, k, t, out_off: xh_floats };
+        let mut want = vec![0f64; t * rows];
+        for r in 0..rows {
+            let wr = q4k_deq(&wq[r * rb..(r + 1) * rb], k);
+            for tt in 0..t { want[tt * rows + r] = (0..k).map(|i| wr[i] as f64 * h2f(x[tt * k + i]) as f64).sum(); }
+        }
+        for name in ["k_gemm_sg8", "k_gemm_q4k_2x8"] {
+            run(&g, |e| dispatch_gemm(&g, e, &c, name));
+            let y = unsafe { std::slice::from_raw_parts((c.a.contents().as_ptr() as *const f32).add(c.out_off), t * rows) };
+            let (mut se, mut ss, mut worst) = (0f64, 0f64, 0f64);
+            for i in 0..t * rows { let d = y[i] as f64 - want[i]; se += d * d; ss += want[i] * want[i]; worst = worst.max(d.abs()); }
+            println!("{name} {rows}x{k} outliers x{os}: rms err {:.3e} max {:.3e} (output rms {:.3})", (se / (t * rows) as f64).sqrt(), worst, (ss / (t * rows) as f64).sqrt());
+        }
+    }
+}
+
+/// the engine's QKV shape: several Q4_K segments (blk.0 q, gate, rel, sink, k; q and gate written as half) of one input in
+/// one k_gemm_q4k_2x8 dispatch, against an fp32 CPU reference. (Ignored: needs the model file.)
+#[test]
+#[ignore]
+fn q4k_multiseg_real() {
+    let path = std::env::var("INK_GGUF").unwrap_or("/data/models/Inkling-2-Mini/Inkling-2-Mini-Q4_K_M.gguf".into());
+    let gg = inkling::gguf::Gguf::open(&path).unwrap();
+    let names = ["blk.0.attn_q.weight", "blk.0.attn_gate.weight", "blk.0.attn_rel.weight", "blk.0.attn_sink_proj.weight", "blk.0.attn_k.weight"];
+    let hout = [1u32, 1, 0, 0, 0];
+    let g = Gpu::new("", &[]);
+    let t = 197usize;
+    let k = gg.tensor(names[0]).ne[0] as usize;
+    let mut rng = Rng(5);
+    let x: Vec<u16> = (0..t * k).map(|i| f16(rng.f() * if (i % k) % 37 == 0 { 20.0 } else { 1.0 })).collect();
+    // one weight buffer with all segments; arena: X | outputs | sums
+    let mut wall = Vec::new();
+    let mut woff = Vec::new();
+    for n in names { woff.push(wall.len()); wall.extend_from_slice(gg.bytes(gg.tensor(n))); while wall.len() % 256 != 0 { wall.push(0); } }
+    let w = g.buffer_with(&wall);
+    let xh_floats = (t * k).div_ceil(2).next_multiple_of(64);
+    let mut outs = Vec::new();
+    let mut o = xh_floats;
+    for n in names { let r = gg.tensor(n).ne[1] as usize; outs.push(o); o += (t * r).next_multiple_of(64); }
+    let xs_off = o;
+    let a = g.buffer((o + t * k / 32 + 8192) * 4);
+    unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), a.contents().as_ptr() as *mut u16, x.len()) };
+    let mut q = GemmQ4Args { nseg: names.len() as u32, t: t as u32, pad: [0; 2], seg: [HSeg::default(); 10], xs_off: [xs_off as u32; 10] };
+    let mut tiles = 0;
+    for (i, n) in names.iter().enumerate() {
+        let tn = gg.tensor(n);
+        q.seg[i] = HSeg { w_lo: woff[i] as u32, w_hi: 0, row_bytes: tn.row_bytes() as u32, wtype: 12, nrows: tn.ne[1] as u32, k: k as u32,
+                          tile_start: tiles, xh_off: 0, out_off: outs[i] as u32, ldo: tn.ne[1] as u32, wsrc: 0, hout: hout[i] };
+        tiles += (tn.ne[1] as u32).div_ceil(256);
+    }
+    run(&g, |e| {
+        dispatch_xsum(&g, e, &a, 0, k, t, xs_off as u32);
+        e.pso(&g.pso("k_gemm_q4k_2x8")); e.buf(&w, 0, 0); e.buf(&w, 0, 1); e.buf(&a, 0, 2); e.bytes(&q, 5);
+        e.dispatch((t.div_ceil(64), tiles as usize, 1), 256);
+    });
+    for (i, n) in names.iter().enumerate() {
+        let tn = gg.tensor(n);
+        let (rows, rb) = (tn.ne[1] as usize, tn.row_bytes() as usize);
+        let wb = gg.bytes(tn);
+        let (mut se, mut ss) = (0f64, 0f64);
+        for r in 0..rows {
+            let wr = q4k_deq(&wb[r * rb..(r + 1) * rb], k);
+            for tt in 0..t {
+                let want: f64 = (0..k).map(|j| wr[j] as f64 * h2f(x[tt * k + j]) as f64).sum();
+                let got = unsafe {
+                    if hout[i] != 0 { h2f(*(a.contents().as_ptr() as *const u16).add(2 * outs[i] + tt * rows + r)) as f64 }
+                    else { *(a.contents().as_ptr() as *const f32).add(outs[i] + tt * rows + r) as f64 }
+                };
+                se += (got - want) * (got - want); ss += want * want;
+            }
+        }
+        println!("{n}: {rows} rows, rel rms err {:.3e}", (se / ss).sqrt());
+    }
+}
+
 /// prefill-shaped GEMM throughput: 2304 rows x K 2304 x T tokens (INK_BENCH_T, default 2048)
 #[test]
 #[ignore]
@@ -141,12 +264,16 @@ fn bench_gemm_sg8() {
     let g = Gpu::new("", &[]);
     let t: usize = std::env::var("INK_BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
     let c = gemm_case(&g, 2304, 2304, t, 9);
-    for name in ["k_gemm_sg8"] {
+    for name in ["k_gemm_sg8", "k_gemm_q4k_2x8"] {
         let mut best = f64::MAX;
         for _ in 0..8 { best = best.min(run(&g, |e| { for _ in 0..4 { dispatch_gemm(&g, e, &c, name); e.barrier(); } }) / 4.0); }
         let flops = 2.0 * 2304.0 * 2304.0 * t as f64;
         println!("{name} 2304x2304 T={t}: {:.3} ms, {:.1} TFLOP/s", best * 1e3, flops / best / 1e12);
     }
+    let xs_off = (c.out_off + c.t * c.rows) as u32;
+    let mut best = f64::MAX;
+    for _ in 0..8 { best = best.min(run(&g, |e| { for _ in 0..4 { dispatch_xsum(&g, e, &c.a, 0, c.k, c.t, xs_off); } }) / 4.0); }
+    println!("k_xsum {}x{}: {:.1} us, {:.0} GB/s", c.t, c.k, best * 1e6, (c.t * c.k * 2) as f64 / best / 1e9);
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -164,7 +291,8 @@ fn bench_moe_sg8() {
     // arena (floats): X half [ne * ntok][k] | out half [ne * ntok][1152] | tiles | ntiles | aw
     let x_f = ne * ntok * k / 2;
     let out_f = ne * ntok * 1152 / 2;
-    let a = g.buffer((x_f + out_f + ne * 4 + 64 + ne * ntok) * 4);
+    let xs_f = ne * ntok * k / 32;
+    let a = g.buffer((x_f + out_f + ne * 4 + 64 + ne * ntok + xs_f) * 4);
     let base = a.contents().as_ptr() as *mut u32;
     unsafe {
         let xh = base as *mut u16;
@@ -178,15 +306,81 @@ fn bench_moe_sg8() {
     let args = MoeGemmHArgs { row_bytes: (k / 256 * 144) as u32, expert_bytes: (rows * k / 256 * 144) as u32, wtype: 12, nrows: rows as u32,
         k: k as u32, xh_off: 0, tiles_off: (x_f + out_f) as u32, ntiles_off: (x_f + out_f + ne * 4) as u32, out_off: x_f as u32, ldo: 1152,
         situ: 1, aw_off: (x_f + out_f + ne * 4 + 64) as u32, beta: 1.0, lbeta: 0.0, ..Default::default() };
-    let mut best = f64::MAX;
-    for _ in 0..6 {
-        best = best.min(run(&g, |e| {
-            e.pso(&g.pso("k_moe_sg8")); e.buf(&w, 0, 0); e.buf(&a, 0, 2); e.bytes(&args, 5);
-            e.dispatch((ne, 1152 / 32, 1), 256);
-        }));
+    let xs_off = (x_f + out_f + ne * 4 + 64 + ne * ntok) as u32;
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct MoeQ4Args { g: MoeGemmHArgs, xs_off: u32, perm_off: u32, pad: [u32; 2] }
+    let q4 = MoeQ4Args { g: args, xs_off, perm_off: u32::MAX, pad: [0; 2] };
+    run(&g, |e| dispatch_xsum(&g, e, &a, 0, k, ne * ntok, xs_off));
+    for (name, ny, tg) in [("k_moe_sg8", 1152 / 32, 256), ("k_moe_q4k", 1152 / 64, 256)] {
+        let mut best = f64::MAX;
+        for _ in 0..6 {
+            best = best.min(run(&g, |e| {
+                e.pso(&g.pso(name)); e.buf(&w, 0, 0); e.buf(&a, 0, 2);
+                if name == "k_moe_q4k" { e.bytes(&q4, 5) } else { e.bytes(&args, 5) }
+                e.dispatch((ne, ny, 1), tg);
+            }));
+        }
+        let flops = 2.0 * (ne * ntok) as f64 * rows as f64 * k as f64;
+        println!("{name} {ne} experts x {ntok} tokens, {rows}x{k}: {:.3} ms, {:.1} TFLOP/s", best * 1e3, flops / best / 1e12);
     }
-    let flops = 2.0 * (ne * ntok) as f64 * rows as f64 * k as f64;
-    println!("k_moe_sg8 {ne} experts x {ntok} tokens, {rows}x{k}: {:.3} ms, {:.1} TFLOP/s", best * 1e3, flops / best / 1e12);
+}
+
+/// random Q8_0 rows (34-byte blocks of 32: small d, random int8)
+fn q80_rows(rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
+    let mut w = vec![0u8; rows * k / 32 * 34];
+    for blk in w.chunks_exact_mut(34) {
+        for b in blk.iter_mut() { *b = rng.next() as u8; }
+        blk[0..2].copy_from_slice(&f16(0.0005 + 0.0005 * rng.f().abs()).to_le_bytes());
+    }
+    w
+}
+
+/// random Q5_0 rows (22-byte blocks of 32: d, 32 high bits, 16 bytes of nibble pairs)
+fn q50_rows(rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
+    let mut w = vec![0u8; rows * k / 32 * 22];
+    for blk in w.chunks_exact_mut(22) {
+        for b in blk.iter_mut() { *b = rng.next() as u8; }
+        blk[0..2].copy_from_slice(&f16(0.003 + 0.003 * rng.f().abs()).to_le_bytes());
+    }
+    w
+}
+
+/// MoE down GEMM shape (Q8_0, K = 1152 -> 2304 rows, half output) on full 128-token tiles: 128 experts
+#[test]
+#[ignore]
+fn bench_moe_down() {
+    let g = Gpu::new("", &[]);
+    let (ne, ntok, k, rows) = (128usize, 128usize, 1152usize, 2304usize);
+    let mut rng = Rng(6);
+    // INK_DOWN_Q5=1: Q5_0 weights (the other half of the model's down projections)
+    let q5 = std::env::var_os("INK_DOWN_Q5").is_some();
+    let (wtype, rb) = if q5 { (6u32, k / 32 * 22) } else { (8u32, k / 32 * 34) };
+    let w = g.buffer_with(&if q5 { q50_rows(ne * rows, k, &mut rng) } else { q80_rows(ne * rows, k, &mut rng) });
+    let x_f = ne * ntok * k / 2;
+    let out_f = ne * ntok * rows / 2;
+    let a = g.buffer((x_f + out_f + ne * 4 + 64 + ne * ntok + ne * ntok * k / 32) * 4);
+    let base = a.contents().as_ptr() as *mut u32;
+    unsafe {
+        let xh = base as *mut u16;
+        for i in 0..ne * ntok * k { *xh.add(i) = f16(rng.f()); }
+        let tiles = base.add(x_f + out_f);
+        for e in 0..ne { *tiles.add(e * 4) = e as u32; *tiles.add(e * 4 + 1) = (e * ntok) as u32; *tiles.add(e * 4 + 2) = ntok as u32; }
+        *base.add(x_f + out_f + ne * 4) = ne as u32;
+    }
+    let args = MoeGemmHArgs { row_bytes: rb as u32, expert_bytes: (rows * rb) as u32, wtype, nrows: rows as u32,
+        k: k as u32, xh_off: 0, tiles_off: (x_f + out_f) as u32, ntiles_off: (x_f + out_f + ne * 4) as u32, out_off: x_f as u32, ldo: rows as u32,
+        situ: 0, ..Default::default() };
+    for (name, ny, tg) in [("k_moe_sg8", rows / 64, 256)] {
+        let mut best = f64::MAX;
+        for _ in 0..6 {
+            best = best.min(run(&g, |e| {
+                e.pso(&g.pso(name)); e.buf(&w, 0, 0); e.buf(&a, 0, 2); e.bytes(&args, 5);
+                e.dispatch((ne, ny, 1), tg);
+            }));
+        }
+        let flops = 2.0 * (ne * ntok) as f64 * rows as f64 * k as f64;
+        println!("{name} down {ne} experts x {ntok} tokens, {rows}x{k} {}: {:.3} ms, {:.1} TFLOP/s", if q5 { "Q5_0" } else { "Q8_0" }, best * 1e3, flops / best / 1e12);
+    }
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
