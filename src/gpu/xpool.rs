@@ -280,16 +280,60 @@ impl XPool {
         hdr[16..20].copy_from_slice(&((plan.dense_end >> 8) as u32).to_le_bytes());
         gpu.write(&img, 0, &hdr);
         // dense tensors
-        for &(foff, n, ioff) in &plan.dense {
-            gpu.write(&img, ioff as usize, unsafe { std::slice::from_raw_parts(g.map.add(foff as usize), n as usize) });
-        }
+        let dense: Vec<(usize, *const u8, usize)> = plan.dense.iter().map(|&(foff, n, ioff)| (ioff as usize, unsafe { g.map.add(foff as usize) } as *const u8, n as usize)).collect();
+        gpu.write_many(&img, &dense);
         let st = Rc::new(RefCell::new(State {
             plan: plan.clone(), img_dev: img.dev_addr(), map: g.map, classes, layer_class, where_: vec![None; nl * NE],
             stats: XStats::default(), verbose: std::env::var("INK_XPOOL_LOG").is_ok(),
         }));
         let st2 = st.clone();
         gpu.set_fault_handler(Some(Box::new(move |mem: &dyn RawMem, recs: &[u32]| st2.borrow_mut().repair(mem, recs))));
-        XPool { plan, img, st, pool_bytes, n_units }
+        let xp = XPool { plan, img, st, pool_bytes, n_units };
+        // The pool has a slot for every unit (the compressed models on 12 GB and more): load them all now.
+        // A cold pool costs more than these copies. Every fault makes the driver run the launches after it again:
+        // a decode of 61 tokens from a cold pool loaded 4.6 GiB in 0.9 s and ran 318,000 launches a second time,
+        // and a prefill of 14 tokens took 2.5 s. `INK_XPOOL_PRELOAD=0` keeps the loading on demand.
+        if n_units == nl * xp.plan.nexp && std::env::var("INK_XPOOL_PRELOAD").map_or(true, |v| v != "0") {
+            xp.preload(gpu);
+            // every expert is on the device now and none will leave: the kernels can skip their residency checks
+            gpu.set_all_resident();
+        }
+        xp
+    }
+
+    /// Load every unit, in (layer, expert) order, and write the table once. Only when there is a slot for each.
+    fn preload(&self, gpu: &Gpu) {
+        let t0 = std::time::Instant::now();
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        let plan = st.plan.clone();
+        let mut tab = vec![0u8; XROWS * NE * 4];
+        // (image offset, address in the mapped file, bytes) of every part: copied together below
+        let mut segs: Vec<(usize, *const u8, usize)> = Vec::with_capacity(2 * plan.layers() * plan.nexp);
+        for l in 0..plan.layers() {
+            let c = st.layer_class[l];
+            let (gu, dn) = (plan.xt[2 * l], plan.xt[2 * l + 1]);
+            for e in 0..plan.nexp {
+                let slot = st.classes[c].free.pop().expect("a slot for every unit") as usize;
+                let off = st.classes[c].base + slot * st.classes[c].unit;
+                let dn_off = off + al(gu.ebytes + PAD, 256);
+                unsafe {
+                    segs.push((off, st.map.add(gu.foff as usize + e * gu.ebytes), gu.ebytes));
+                    segs.push((dn_off, st.map.add(dn.foff as usize + e * dn.ebytes), dn.ebytes));
+                }
+                st.classes[c].slots[slot] = Some((l as u16, e as u16));
+                st.classes[c].refd[slot] = true;
+                st.where_[l * NE + e] = Some(slot as u32);
+                tab[(2 * l * NE + e) * 4..][..4].copy_from_slice(&((off >> 8) as u32).to_le_bytes());
+                tab[((2 * l + 1) * NE + e) * 4..][..4].copy_from_slice(&((dn_off >> 8) as u32).to_le_bytes());
+                st.stats.loads += 1;
+                st.stats.load_bytes += (gu.ebytes + dn.ebytes) as u64;
+            }
+        }
+        gpu.write_many(&self.img, &segs);
+        gpu.write(&self.img, XTAB_OFF, &tab);
+        st.stats.load_ns += t0.elapsed().as_nanos() as u64;
+        if st.verbose { eprintln!("[xpool] preload: {} units, {:.1?}", st.stats.loads, t0.elapsed()); }
     }
 
     pub fn stats(&self) -> XStats { self.st.borrow().stats }

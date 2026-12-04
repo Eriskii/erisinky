@@ -9,6 +9,15 @@
     tools/runpod_gpu_test.py run --gpu ... --env INK_REPO=URL --env INK_REF=BRANCH # no archive: build on the pod
     tools/runpod_gpu_test.py pods | terminate POD_ID
 
+A pod that stays up for kernel work (it keeps the model and the compiled kernels between jobs):
+
+    tools/runpod_gpu_test.py dev-start --gpu "NVIDIA GeForce RTX 4090" --archive inkling-linux.tar.gz --state dev.json
+    tools/runpod_gpu_test.py dev-job --state dev.json --script job.sh [--send new.tar.gz] [--log job.log]
+    tools/runpod_gpu_test.py dev-stop --state dev.json
+
+`dev-job` sends the files of `--send` (they arrive in /in on the pod), then the script, waits for it and prints
+its output. The pod terminates itself after 40 minutes without a job.
+
 `run` always terminates the pod at the end, also after Ctrl-C; tools/pod_gpu_test.sh (what the pod runs) has a
 watchdog of its own. This costs money on the RunPod account: a run of the default checks takes 20 to 25
 minutes (USD 0.10 to 0.20 on a 16 GB card).
@@ -119,6 +128,80 @@ def run(a):
     print(f"{why} after {(time.time() - start) / 60:.0f} min; log in {a.log}")
 
 
+def deploy(a, env, wait_archive=True):
+    """create a pod that runs tools/pod_gpu_test.sh; returns (pod id, base URL, token)"""
+    token = env["BIN_TOKEN"] = secrets.token_hex(16)
+    pod_script = base64.b64encode(open(os.path.join(HERE, "pod_gpu_test.sh"), "rb").read()).decode()
+    inp = {"cloudType": a.cloud, "gpuCount": 1, "gpuTypeId": a.gpu, "name": "inkling-gpu-dev", "imageName": a.image,
+           "containerDiskInGb": a.disk, "volumeInGb": 0, "minVcpuCount": 6, "minMemoryInGb": a.ram, "ports": "8000/http", "startSsh": False,
+           "dockerArgs": f"bash -c 'echo {pod_script} | base64 -d > /run.sh && bash /run.sh'",
+           "env": [{"key": k, "value": v} for k, v in env.items()]}
+    d = gql("mutation($input: PodFindAndDeployOnDemandInput) { podFindAndDeployOnDemand(input: $input) "
+            "{ id costPerHr machine { gpuDisplayName location } } }", {"input": inp})["podFindAndDeployOnDemand"]
+    if not d:
+        sys.exit("no pod: the card is not available with these requirements")
+    base = f"https://{d['id']}-8000.proxy.runpod.net"
+    print(f"pod {d['id']}: {d['machine']['gpuDisplayName']} in {d['machine']['location']}, USD {d['costPerHr']}/h, log {base}/run.log", flush=True)
+    return d["id"], base, token
+
+
+def put(base, token, path, name=None, tries=40):
+    """send a file to /in on the pod; the server starts a few seconds after the pod"""
+    for _ in range(tries):
+        st, _ = http(f"{base}/put/{token}/{name or os.path.basename(path)}", data=open(path, "rb").read(), method="PUT", timeout=120)
+        if st == 201:
+            return
+        time.sleep(5)
+    sys.exit(f"could not send {path}: HTTP {st}")
+
+
+def dev_start(a):
+    env = dict(e.split("=", 1) for e in a.env)
+    env.update({"MAX_MIN": str(a.max_min), "DEV": "1"})
+    pod, base, token = deploy(a, env)
+    json.dump({"pod": pod, "base": base, "token": token, "jobs": 0}, open(a.state, "w"))
+    try:
+        put(base, token, a.archive, "inkling-linux.tar.gz")
+        while True:
+            st, body = http(base + "/run.log")
+            if st == 200 and b"dev mode: waiting for jobs" in body:
+                break
+            if st == 200 and b"##### done" in body:
+                sys.exit("the pod stopped during the set-up:\n" + body.decode(errors="replace")[-1500:])
+            time.sleep(5)
+    except BaseException:
+        terminate(pod)
+        raise
+    print(f"ready; state in {a.state}")
+
+
+def dev_job(a):
+    st = json.load(open(a.state))
+    n = st["jobs"]
+    for f in a.send:
+        put(st["base"], st["token"], f)
+    put(st["base"], st["token"], a.script, f"job-{n}.sh")
+    st["jobs"] = n + 1
+    json.dump(st, open(a.state, "w"))
+    t0, shown = time.time(), 0
+    while time.time() - t0 < a.timeout_min * 60:
+        code, body = http(f"{st['base']}/job-{n}.log")
+        if code == 200 and len(body) > shown:
+            sys.stdout.write(body[shown:].decode(errors="replace")); sys.stdout.flush()
+            shown = len(body)
+        dc, done = http(f"{st['base']}/job-{n}.done", timeout=15)
+        if dc == 200:
+            code, body = http(f"{st['base']}/job-{n}.log")
+            if code == 200 and len(body) > shown:
+                sys.stdout.write(body[shown:].decode(errors="replace"))
+            if a.log and code == 200:
+                open(a.log, "wb").write(body)
+            print(f"[job {n}: exit {done.decode().strip()}, {time.time() - t0:.0f} s]")
+            return
+        time.sleep(3)
+    sys.exit(f"job {n} did not finish in {a.timeout_min} minutes (the pod keeps running it)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -136,7 +219,30 @@ def main():
     r.add_argument("--image", default="nvidia/cuda:12.4.1-devel-ubuntu22.04")
     r.add_argument("--disk", type=int, default=70, help="container disk in GB")
     r.add_argument("--ram", type=int, default=28, help="minimum host memory in GB (the stock model wants 16 GiB of page cache)")
+    ds = sp.add_parser("dev-start")
+    ds.add_argument("--gpu", required=True)
+    ds.add_argument("--cloud", default="ALL", choices=["ALL", "COMMUNITY", "SECURE"])
+    ds.add_argument("--archive", required=True)
+    ds.add_argument("--state", default="devpod.json")
+    ds.add_argument("--max-min", type=int, default=240, help="longest life of the pod in minutes")
+    ds.add_argument("--env", action="append", default=[], metavar="K=V")
+    ds.add_argument("--image", default="nvidia/cuda:12.4.1-devel-ubuntu22.04")
+    ds.add_argument("--disk", type=int, default=70)
+    ds.add_argument("--ram", type=int, default=24)
+    dj = sp.add_parser("dev-job")
+    dj.add_argument("--state", default="devpod.json")
+    dj.add_argument("--script", required=True)
+    dj.add_argument("--send", action="append", default=[], help="file to put into /in on the pod before the job (repeatable)")
+    dj.add_argument("--log")
+    dj.add_argument("--timeout-min", type=int, default=30)
+    sp.add_parser("dev-stop").add_argument("--state", default="devpod.json")
     a = ap.parse_args()
+    if a.cmd == "dev-start":
+        return dev_start(a)
+    if a.cmd == "dev-job":
+        return dev_job(a)
+    if a.cmd == "dev-stop":
+        return terminate(json.load(open(a.state))["pod"])
     if a.cmd == "stock":
         stock()
     elif a.cmd == "pods":

@@ -15,6 +15,9 @@ impl Sampler {
     }
 
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
+    /// state of the generator (the sampler on the device continues it and gives it back: Engine::gpu_sampler_begin)
+    pub fn state(&self) -> u64 { self.state }
+    pub fn set_state(&mut self, s: u64) { self.state = s; }
 
     fn next_f32(&mut self) -> f32 {
         // splitmix64

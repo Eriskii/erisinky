@@ -122,6 +122,8 @@ impl Gpu {
         assert!(off + dst.len() <= b.length());
         unsafe { std::ptr::copy_nonoverlapping((b.contents().as_ptr() as *const u8).add(off), dst.as_mut_ptr(), dst.len()); }
     }
+    /// (the CUDA / ROCm backend has a form of `read` that does not wait for command buffers committed later)
+    pub fn read_done(&self, b: &Buf, off: usize, dst: &mut [u8]) { self.read(b, off, dst) }
     /// Copy host memory into a buffer.
     pub fn write(&self, b: &Buf, off: usize, src: &[u8]) {
         assert!(off + src.len() <= b.length());
@@ -142,12 +144,34 @@ impl Gpu {
     pub fn has_kernel(&self, name: &str) -> bool { self.lib.newFunctionWithName(&NSString::from_str(name)).is_some() }
     /// wait for all committed work (Metal: callers wait on their command buffers)
     pub fn sync(&self) {}
+    /// (the CUDA driver compiles kernels at their first launch and can load the ones it has from a cache)
+    pub fn preload_kernels(&self) {}
+    /// (the CUDA driver's expert pool; Apple GPUs address the whole model file)
+    pub fn set_all_resident(&self) {}
+    /// copy between buffers (the CUDA / ROCm backend copies on the device)
+    pub fn copy(&self, src: &Buf, soff: usize, dst: &Buf, doff: usize, len: usize) {
+        assert!(soff + len <= src.length() && doff + len <= dst.length());
+        unsafe { std::ptr::copy_nonoverlapping((src.contents().as_ptr() as *const u8).add(soff), (dst.contents().as_ptr() as *mut u8).add(doff), len); }
+    }
+    /// Apple GPUs share memory with the CPU
+    pub fn unified_memory(&self) -> bool { true }
+    /// (see the CUDA / ROCm driver: there a threadgroup runs on one of many processors)
+    pub fn spreads_threadgroups(&self) -> bool { false }
+    /// kernels compiled at their first launch (the CUDA driver does that); none on Metal
+    pub fn kernels_compiled(&self) -> u32 { 0 }
     /// per-kernel timing of the CUDA / ROCm driver; nothing to do on Metal (use Instruments)
     pub fn prof_mark(&self, _label: &str) {}
 }
 
 /// true if the command buffer ran to completion without an error (call after `waitUntilCompleted`)
 pub fn cmd_completed(cb: &CmdBuf) -> bool { cb.status() == MTLCommandBufferStatus::Completed }
+
+/// A copy from a buffer to host memory (Apple GPUs share memory with the CPU; the CUDA / ROCm backend copies through
+/// the driver)
+pub fn buf_read(b: &Buf, off: usize, dst: &mut [u8]) {
+    assert!(off + dst.len() <= b.length());
+    unsafe { std::ptr::copy_nonoverlapping((b.contents().as_ptr() as *const u8).add(off), dst.as_mut_ptr(), dst.len()); }
+}
 
 pub struct Enc {
     pub e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -173,6 +197,10 @@ impl Enc {
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         unsafe { self.e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(b, off, MTLSize { width: tg, height: 1, depth: 1 }); }
     }
+    /// (the CUDA / ROCm driver reads the grids of consecutive indirect dispatches in one go; plain indirect dispatch on Metal)
+    #[inline] pub fn dispatch_indirect_held(&self, b: &Buf, off: usize, tg: usize) { self.dispatch_indirect(b, off, tg) }
+    /// (the CUDA / ROCm driver packs the threadgroups of some kernels into larger blocks; nothing to do on Metal)
+    #[inline] pub fn unpacked(&self) {}
     #[inline] pub fn barrier(&self) { self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
     pub fn end(self) { self.e.endEncoding(); }
 }

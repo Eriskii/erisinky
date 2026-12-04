@@ -12,7 +12,7 @@
 //!   * template kernels plus `template [[host_name("x")]] kernel void k<...>(...);` instantiations
 //!     become a device function template plus one `INK_KERNEL(x)` wrapper per instantiation.
 //!   * address-space qualifiers (`device`, `thread`, `constant`, `threadgroup`) are removed;
-//!     `threadgroup T x[N];` declarations become `__shared__ T x[N];`.
+//!     `threadgroup T x[N];` declarations become `alignas(16) __shared__ T x[N];`.
 //!   * half literals (`8.0h`) become `half(8.0f)`; `char` becomes `schar` (MSL `char` is signed).
 //!   * items that need Apple-only APIs (Metal 4 tensors / MetalPerformancePrimitives) are dropped,
 //!     together with everything that refers to them.
@@ -305,7 +305,8 @@ fn rewrite_common(t: &[Tok]) -> Vec<Tok> {
                         j += 1;
                     }
                     i += 1;
-                    if decl { out.push(Tok { k: K::Ident, s: "__shared__".into(), pp: x.pp }); }
+                    // (16-byte alignment: the runtime header reads pairs of halves of a weight tile with 4-byte loads)
+                    if decl { out.push(Tok { k: K::Ident, s: "alignas(16) __shared__".into(), pp: x.pp }); }
                     else if i < t.len() && t[i].k == K::Ws && !t[i].s.contains('\n') { i += 1; }
                     continue;
                 }
@@ -409,14 +410,14 @@ fn prologue(params: &[Param]) -> Result<String, String> {
                     s += &format!(" {ty} {} = ({ty}) __b->buf[{n}];", p.name);
                 }
             }
-            "threadgroup_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz);", p.name),
-            "threadgroups_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x, __b->gy, __b->gz);", p.name),
+            "threadgroup_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(INK_TGX(__b), blockIdx.y + __b->goy, blockIdx.z + __b->goz);", p.name),
+            "threadgroups_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(INK_GX(__b), __b->gy, __b->gz);", p.name),
             "thread_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz);", p.name),
-            "threads_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x * blockDim.x, __b->gy, __b->gz);", p.name),
-            "thread_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) threadIdx.x;", p.name),
-            "simdgroup_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) (threadIdx.x >> 5);", p.name),
+            "threads_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(INK_GX(__b) * INK_TGN(), __b->gy, __b->gz);", p.name),
+            "thread_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) INK_TID();", p.name),
+            "simdgroup_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) (INK_TID() >> 5);", p.name),
             "thread_index_in_simdgroup" => s += &format!(" const {ty} {} = ({ty}) (threadIdx.x & 31u);", p.name),
-            "simdgroups_per_threadgroup" => s += &format!(" const {ty} {} = ({ty}) ((blockDim.x + 31u) >> 5);", p.name),
+            "simdgroups_per_threadgroup" => s += &format!(" const {ty} {} = ({ty}) ((INK_TGN() + 31u) >> 5);", p.name),
             "threads_per_simdgroup" => s += &format!(" const {ty} {} = ({ty}) 32;", p.name),
             other => return Err(format!("unsupported kernel attribute [[{other}]]")),
         }
@@ -623,7 +624,7 @@ mod tests {
         assert!(o.contains("INK_KERNEL(k_x)(const ink_bind_t * __b)"), "{o}");
         assert!(o.contains("const uchar * W = (const uchar *) __b->buf[0];"), "{o}");
         assert!(o.contains("const Args & a = *(const Args *) __b->buf[5];"), "{o}");
-        assert!(o.contains("ink_mk<uint2>(blockIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz)"), "{o}");
+        assert!(o.contains("ink_mk<uint2>(INK_TGX(__b), blockIdx.y + __b->goy, blockIdx.z + __b->goz)"), "{o}");
         assert!(o.contains("__shared__ float sh[32];"), "{o}");
         assert!(o.contains("float * q = sh;"), "{o}");
         assert!(o.contains("half(8.0f)"), "{o}");

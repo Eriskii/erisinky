@@ -118,6 +118,18 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--vram GB`: GPU memory the engine may use, in MiB (0: what the device has free). CUDA / ROCm only.
 pub static VRAM_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What `Engine::load` keeps free of experts on a GPU with memory of its own, when the caller knows better than
+/// "the dense K/V cache at the full context": a session whose context lives in a Kv256k pool sets
+/// DENSE_RESERVE_CTX to the dense context it will really use (0: the engine's context) and EXTRA_RESERVE_BYTES to
+/// the bytes of its pool. Without them a pool of 131,072 tokens and more left 75% of the experts of the Q2_K model
+/// on a 12 GB card: the reserve was for 4 GiB of dense fp16 K/V that such a session does not hold.
+pub static DENSE_RESERVE_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static EXTRA_RESERVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The dense context the K/V reserve of the loaded engine covers (see DENSE_RESERVE_CTX): more positions than that
+/// in the dense K/V cache come out of memory nothing was set aside for.
+pub fn dense_reserve_ctx(max_ctx: usize) -> usize {
+    match DENSE_RESERVE_CTX.load(std::sync::atomic::Ordering::Relaxed) { 0 => max_ctx, n => max_ctx.min(n.max(EXT)) }
+}
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
@@ -161,7 +173,7 @@ pub const KERNELS: &[&str] = &[
     "k_wo_mv_hcs", "k_moe_down_hcs",
     "k_attn_paged_b_hcs", "k_postconv_hcs_chunk", "k_state_upd_hcs",
     "k_kvprep_wht_write", "k_fp16_to_wht_compress", "k_page_summarize_kv",
-    "k_score_pages_quest", "k_attn_sparse_wht_b", "k_attn_wht_chunk",
+    "k_score_pages_quest", "k_attn_sparse_wht_b", "k_attn_combine_wht_b", "k_attn_combine_swa_tiered_b", "k_attn_wht_chunk",
     "k_compute_k_dc_mean", "k_page_summarize_wht2", "k_score_pages_wht2", "k_score_chunk_pages_wht2",
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
@@ -314,6 +326,8 @@ struct DenseVerifyAttnArgs {
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkMergeArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub topk_off: u32, pub top_k: u32, pub first_slice: u32, pub pad0: u32, pub pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct SmpArgs { pub logits_off: u32, pub n: u32, pub cand_off: u32, pub list_off: u32, pub top_k: u32, pub out_index: u32, pub st_off: u32, pub pad0: u32, pub temp: f32, pub top_p: f32, pub softcap: f32, pub pad1: f32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct VerTopkPartArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub cand_off: u32, pub slice_idx: u32, pub n_slices: u32, pub top_k: u32, pub pad0: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -548,7 +562,10 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32,
+    /// the sampler on the device (see k_smp_thr in kernels.metal): candidates, list, [threshold, counter, generator state]
+    pub smp_cand: u32, pub smp_list: u32, pub smp_st: u32,
+    pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -574,7 +591,8 @@ impl Arena {
         let amax = take(2 * 256);
         let plora_tmp = take(512);
         let plora_wo = take(E);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, total: o }
+        let smp_cand = take(2048); let smp_list = take(512); let smp_st = take(64);
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, plora_tmp, plora_wo, smp_cand, smp_list, smp_st, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -703,6 +721,14 @@ pub struct Engine {
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    /// while set, `shrink_kv` keeps the K/V buffers (a caller that fills and empties them many times in a row sets it:
+    /// on a GPU with memory of its own every new buffer costs page moves between host and device)
+    pub kv_hold: std::cell::Cell<bool>,
+    /// host copy of the last logits on such a GPU (see `logits`)
+    logits_host: RefCell<Vec<f32>>,
+    /// Some((temperature, top_p, top_k)): a step that writes its next token draws it with the sampler on the device
+    /// instead of taking the argmax (`gpu_sampler_begin`)
+    gpu_sampler: Cell<Option<(f32, f32, u32)>>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -889,7 +915,9 @@ impl Engine {
         // prefill batch: 4096 tokens on Apple Silicon; a GPU with its own memory starts with 1024 (the batch arena is
         // about 0.2 MiB per token, and that memory would otherwise hold experts)
         let chunk_default = if gpu.unified() { 4096 } else { 1024 };
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(chunk_default).min(max_ctx);
+        let chunk_env: Option<usize> = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok());
+        #[allow(unused_mut)]
+        let mut chunk: usize = chunk_env.unwrap_or(chunk_default).min(max_ctx);
         // ---- weights: one zero-copy buffer over the file (Apple Silicon, emulator), or the weight image with the
         // expert pool sized to the GPU memory budget
         #[cfg(target_os = "macos")]
@@ -907,12 +935,28 @@ impl Engine {
                 let avail = if gpu.unified() { usize::MAX } else { dev_free.saturating_sub(384 << 20) };
                 let budget = if asked > 0 { asked.min(avail) } else { avail };
                 // memory the engine needs besides the weights at the full context: K/V cache, prefill arena, conv state, staging
-                let kv = n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb + n_full * 2 * NKV * max_ctx * HD * kvb;
+                let mut rctx = dense_reserve_ctx(max_ctx);
+                let extra = EXTRA_RESERVE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                 let lean = std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err();
-                let arena = BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb, geom).end as usize * 4;
                 let other = pb.data.len() + n_slot * NCH * 3 * 4 + (max_ctx + 8) * 4 + (96 << 20);
-                let reserve = kv + arena + other;
+                let reserve_for = |chunk: usize, rctx: usize| {
+                    let kv = n_swa * 2 * NKV * rctx.min(EXT) * HD * kvb + n_full * 2 * NKV * rctx * HD * kvb;
+                    kv + BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb, geom).end as usize * 4 + other + extra
+                };
+                let mut reserve = reserve_for(chunk, rctx);
                 let all = plan.all_units_bytes();
+                // A session with a pool (DENSE_RESERVE_CTX is set): when the experts do not all fit, but would with the
+                // smallest dense needs (a prefill batch of 256 tokens, dense K/V for 4096), take those. With one
+                // expert missing every kernel checks residency and no step is sent as a graph: decode at 258k tokens
+                // on a 12 GB card is 55 tok/s with 98% of the experts and about 90 with all of them.
+                if budget != usize::MAX && rctx < max_ctx && chunk_env.is_none() && budget.saturating_sub(plan.dense_end + reserve) < all {
+                    let (c2, r2) = (chunk.min(256), rctx.min(4 * EXT));
+                    if budget.saturating_sub(plan.dense_end + reserve_for(c2, r2)) >= all {
+                        chunk = c2;
+                        rctx = r2;
+                        reserve = reserve_for(c2, r2);
+                    }
+                }
                 let min_pool = crate::metal::xpool::XPool::min_pool_bytes(&plan);
                 let pool = if budget == usize::MAX { all } else { budget.saturating_sub(plan.dense_end + reserve).min(all) };
                 if pool < min_pool {
@@ -923,18 +967,28 @@ impl Engine {
                 // a token runs the loop layers once per pass
                 let weights: Vec<f64> = (0..n_phys).map(|i| if (loop_start..loop_end).contains(&i) { n_pass as f64 } else { 1.0 }).collect();
                 let xp = crate::metal::xpool::XPool::new(&gpu, &g, plan, pool, &weights);
-                eprintln!("[inkling] {}: {:.1} GiB total, budget {:.1} GiB -> dense weights {:.2} GiB + expert pool {:.2} GiB ({} of {} experts, {:.0}%) | reserved for K/V + prefill {:.2} GiB",
+                eprintln!("[inkling] {}: {:.1} GiB total, budget {:.1} GiB -> dense weights {:.2} GiB + expert pool {:.2} GiB ({} of {} experts, {:.0}%) | reserved for K/V + prefill {:.2} GiB{}",
                           gpu.device_name(), gib(dev_total), if budget == usize::MAX { gib(dev_total) } else { gib(budget) }, gib(xp.plan.dense_end), gib(xp.pool_bytes),
-                          xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve));
+                          xp.n_units, n_phys * nexp, 100.0 * xp.n_units as f64 / (n_phys * nexp) as f64, gib(reserve),
+                          if extra > 0 || rctx < max_ctx { format!(" (dense K/V for {rctx} tokens, {:.2} GiB for the caller's pool)", gib(extra)) } else { String::new() });
+                if xp.n_units < n_phys * nexp {
+                    // (measured: an RTX 4070 Ti with 96% of the Q2_K experts decodes at 56 tok/s, with all of them at 94;
+                    // an RTX 4090 limited to 15 GiB with 85% of the stock model's at 57, with all of them at 125)
+                    eprintln!("[inkling] not every expert fits: the kernels check where each expert is and a missing one is loaded when a token needs it, \
+                               which about halves the decode speed. A smaller context (-c), a model with smaller experts, or more free GPU memory avoids it.");
+                }
                 (xp.img.clone(), Some(xp))
             }
         };
+        gpu.preload_kernels();
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
-        let cap0 = KV_CAP0.min(max_ctx);
+        // (a GPU with memory of its own: start with the whole sliding window. Every growth there is a new pair of
+        //  buffers, a fill and 768 copies, and a short session grows four times in its first 1,024 tokens)
+        let cap0 = if gpu.unified_memory() { KV_CAP0 } else { EXT }.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(n_slot * NCH * 3 * 4);
@@ -978,7 +1032,7 @@ impl Engine {
             // the tensor operations, see gpu/rt/ink_rt.h, and `metal4` is true there)
             tensor: metal4 && std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: metal4 && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(), kv_hold: std::cell::Cell::new(false), logits_host: RefCell::new(Vec::new()), gpu_sampler: Cell::new(None),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(n_pass),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
@@ -1793,9 +1847,17 @@ impl Engine {
             let eb = self.kvb;
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
             // every (slot, K|V, group) row block moves to its place in the larger layout
-            unsafe {
-                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
-                for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+            if !self.gpu.unified_memory() {
+                // (a GPU with memory of its own: copies on the device. A CPU that touches these buffers makes the
+                //  driver move them to the host and back, whole, for the few pages it reads and writes)
+                let n = old * HD * eb;
+                let ob = buf.borrow();
+                for blk in 0..nslots * 2 * NKV { self.gpu.copy(&ob, blk * n, &nb, blk * cap * HD * eb, n); }
+            } else {
+                unsafe {
+                    let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                    for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+                }
             }
             *buf.borrow_mut() = nb;
             capc.set(cap);
@@ -1835,8 +1897,9 @@ impl Engine {
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
+        if self.kv_hold.get() { return; }
         let n_swa = self.geom.n_swa;
-        let cap0 = KV_CAP0.min(self.max_ctx);
+        let cap0 = if self.gpu.unified_memory() { KV_CAP0 } else { EXT }.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
         *self.kv_full.borrow_mut() = self.gpu.buffer(self.geom.n_full * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
@@ -1850,7 +1913,12 @@ impl Engine {
     }
     fn realloc_act(&self, bytes: usize) {
         let nb = self.gpu.buffer(bytes);
-        unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        if !self.gpu.unified_memory() {
+            // (device to device: host pointers would move both buffers' pages to the host and back)
+            self.gpu.copy(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        }
         *self.act.borrow_mut() = nb;
     }
     /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the batch arena if allocated)
@@ -2436,12 +2504,18 @@ impl Engine {
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
         assert!(start + toks.len() <= self.max_ctx + 8, "set_tokens out of bounds: {}..{} > {}", start, start + toks.len(), self.max_ctx + 8);
+        if !self.gpu.unified_memory() {
+            // A GPU with memory of its own: one copy through the driver. Written through `contents()` the page of the
+            // token moved to the host at every token and back when the embedding kernel read it (0.25 to 0.4 ms per
+            // token on an RTX 4090).
+            let v: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+            self.gpu.write(&self.toks, start * 4, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
+            return;
+        }
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
-    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
-    }
+    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> { self.arena_host(off as usize, n) }
     /// expert ids chosen by each of the layer executions of the last decode step
     pub fn routes(&self) -> Vec<[u8; TOPK]> {
         let n_slot = self.geom.n_slot;
@@ -2506,9 +2580,67 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn token_at(&self, i: usize) -> u32 {
+        if !self.gpu.unified_memory() {
+            // (the greedy path writes the next token on the GPU: the buffer on the device is the only copy)
+            let mut b = [0u8; 4];
+            self.gpu.read(&self.toks, i * 4, &mut b);
+            return i32::from_le_bytes(b) as u32;
+        }
+        unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
+    }
+    /// true if this backend can draw the tokens of `step(pos, true, true)` on the device with these sampler settings
+    /// (a GPU with memory of its own: there the host otherwise sits between two steps; INK_GPU_SAMPLE=0 switches it off)
+    pub fn gpu_sampler_ok(&self, top_k: usize) -> bool {
+        !self.gpu.unified_memory() && top_k <= 64 && self.gpu.has_kernel("k_smp_draw") && std::env::var("INK_GPU_SAMPLE").map_or(true, |v| v != "0")
+    }
+    /// From now on `step(pos, true, true)` draws token pos + 1 with the sampler on the device. `state`: the state of
+    /// the host sampler's generator, which the device continues.
+    pub fn gpu_sampler_begin(&self, temp: f32, top_p: f32, top_k: usize, state: u64) {
+        self.gpu.write(&self.act.borrow(), (self.ar.smp_st as usize + 2) * 4, &state.to_le_bytes());
+        self.gpu_sampler.set(Some((temp, top_p, top_k.clamp(1, 64) as u32)));
+    }
+    /// Back to the argmax; returns the state of the generator.
+    pub fn gpu_sampler_end(&self) -> u64 {
+        self.gpu_sampler.set(None);
+        let mut b = [0u8; 8];
+        self.gpu.read(&self.act.borrow(), (self.ar.smp_st as usize + 2) * 4, &mut b);
+        u64::from_le_bytes(b)
+    }
+    /// `token_at` for a token that a command buffer the caller has waited for wrote, while later command buffers
+    /// (which write later tokens) may still run: no wait for the queue
+    pub fn token_at_done(&self, i: usize) -> u32 {
+        if !self.gpu.unified_memory() {
+            let mut b = [0u8; 4];
+            self.gpu.read_done(&self.toks, i * 4, &mut b);
+            return i32::from_le_bytes(b) as u32;
+        }
+        self.token_at(i)
+    }
     pub fn logits(&self) -> &[f32] {
+        if !self.gpu.unified_memory() {
+            // A GPU with memory of its own: one copy through the driver into a host buffer (0.8 MB). Read through
+            // `contents()` the logits moved to the host page by page for every sampled token, and the arena pages
+            // moved back when the next token wrote them (see `set_tokens`). The slice is valid until the next call.
+            let mut h = self.logits_host.borrow_mut();
+            h.resize(self.n_vocab, 0.0);
+            let bytes = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, self.n_vocab * 4) };
+            self.gpu.read(&self.act.borrow(), self.ar.logits as usize * 4, bytes);
+            return unsafe { std::slice::from_raw_parts(h.as_ptr(), self.n_vocab) };
+        }
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    }
+    /// `n` floats of the arena at float offset `off`, copied to the host (through the driver on a GPU with memory of
+    /// its own: see `logits`)
+    fn arena_host(&self, off: usize, n: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        if !self.gpu.unified_memory() {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+            self.gpu.read(&self.act.borrow(), off * 4, bytes);
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping((self.act.borrow().contents().as_ptr() as *const f32).add(off), v.as_mut_ptr(), n); }
+        }
+        v
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
@@ -3046,6 +3178,7 @@ impl Engine {
             a.seg[i].tg_start = tg;
             tg += s.nrows.div_ceil(8);
         }
+        if a.post != 0 { e.unpacked(); }       // the top-k epilogue uses threadgroup memory and barriers
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
     fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_t(e, cls, jobs, 1); }
@@ -3305,7 +3438,17 @@ impl Engine {
                 self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
         }
-        if logits && argmax {
+        if logits && argmax && self.gpu_sampler.get().is_some() {
+            // the sampler on the device: the token of position pos + 1 is drawn here (kernels.metal, k_smp_thr)
+            let (temp, top_p, top_k) = self.gpu_sampler.get().unwrap();
+            let tp = VerTopkPartArgs { slice_off: ar.logits, vstart: 0, vcount: self.n_vocab as u32, cand_off: ar.smp_cand, slice_idx: 0, n_slices: 1, top_k: 64, pad0: 0 };
+            self.go(e, C_ARGMAX, "k_ver_topk_part", &tp, (32, 1, 1), 256);
+            let sa = SmpArgs { logits_off: ar.logits, n: self.n_vocab as u32, cand_off: ar.smp_cand, list_off: ar.smp_list, top_k, out_index: pos as u32 + 1,
+                               st_off: ar.smp_st, pad0: 0, temp, top_p, softcap: self.effective_decode_softcap(), pad1: 0.0 };
+            self.go(e, C_ARGMAX, "k_smp_thr", &sa, (1, 1, 1), 256);
+            self.go(e, C_ARGMAX, "k_smp_collect", &sa, (64, 1, 1), 256);
+            self.go(e, C_ARGMAX, "k_smp_draw", &sa, (1, 1, 1), 256);
+        } else if logits && argmax {
             let nparts = 128u32;
             let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
@@ -3331,14 +3474,11 @@ impl Engine {
     /// Read back GPU-extracted top-64 logits for slot 0 after `encode_step_with_taps(..., logits=true, argmax=false, Some(..))`.
     pub fn read_ver_topk0(&self) -> crate::spec::TopKLogits {
         let b = self.ba.get();
-        let act_ptr = self.act.borrow().contents().as_ptr() as *const f32;
+        let row = self.arena_host(b.ver_topk as usize, 128);
         let mut tk = crate::spec::TopKLogits { k: crate::spec::SPEC_TOP_K, ..Default::default() };
-        unsafe {
-            let row = act_ptr.add(b.ver_topk as usize);
-            for j in 0..crate::spec::SPEC_TOP_K {
-                tk.vals[j] = *row.add(j);
-                tk.ids[j] = (*row.add(64 + j)).to_bits();
-            }
+        for j in 0..crate::spec::SPEC_TOP_K {
+            tk.vals[j] = row[j];
+            tk.ids[j] = row[64 + j].to_bits();
         }
         tk
     }
@@ -4035,7 +4175,9 @@ impl Engine {
                             out_off: b.acth, ldo: ff as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        // (the route kernel wrote the grids of every class, gate/up and down: one read for all of them)
+                        if c == 0 { e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg); }
+                        else { e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg); }
                     }
                     e.barrier();
                 }
@@ -4048,7 +4190,7 @@ impl Engine {
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
-                    e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
+                    e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
                 }
                 e.barrier();
             }
@@ -4386,17 +4528,15 @@ impl Engine {
     /// Read back tiny `[T][128]` top-64 buffer (`<= 4 KiB`) after `encode_verify_tokens_dense` completes.
     pub fn read_verify_topk(&self, t: usize) -> Vec<crate::spec::TopKLogits> {
         let b = self.ba.get();
-        let act_ptr = self.act.borrow().contents().as_ptr() as *const f32;
+        let rows = self.arena_host(b.ver_topk as usize, t * 128);
         let mut out = Vec::with_capacity(t);
         for i in 0..t {
             let mut tk = crate::spec::TopKLogits::default();
             tk.k = crate::spec::SPEC_TOP_K;
-            unsafe {
-                let row = act_ptr.add(b.ver_topk as usize + i * 128);
-                for j in 0..crate::spec::SPEC_TOP_K {
-                    tk.vals[j] = *row.add(j);
-                    tk.ids[j] = (*row.add(64 + j)).to_bits();
-                }
+            let row = &rows[i * 128..(i + 1) * 128];
+            for j in 0..crate::spec::SPEC_TOP_K {
+                tk.vals[j] = row[j];
+                tk.ids[j] = row[64 + j].to_bits();
             }
             out.push(tk);
         }
@@ -4659,7 +4799,7 @@ impl Engine {
             };
             e.pso(&self.gpu.pso(dn_k));
             e.bytes(&d, 5);
-            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
+            e.dispatch_indirect_held(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);       // the router wrote this grid with the gate/up one
             e.barrier();
             if use_q4_dn {
                 e.buf(&self.w, 0, 0);

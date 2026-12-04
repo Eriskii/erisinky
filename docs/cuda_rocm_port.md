@@ -6,6 +6,9 @@ with 12 GB to 16 GB of memory, how it works, and what was tested.
 
 ## Quick start
 
+New here with an NVIDIA card of 12 to 24 GB? [`nvidia_guide.md`](nvidia_guide.md) is the short version: which
+model, which commands, how to pack and mount cartridges, what fits.
+
 ```sh
 cargo build --release                       # no GPU SDK is needed to build
 

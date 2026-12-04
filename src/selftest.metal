@@ -149,10 +149,83 @@ kernel void st_mm_sg(device const half * X [[buffer(0)]], device const half * Wd
         if (cT.is_valid_element(i)) { const auto ix = cT.get_multidimensional_index(i); L[lane * 64 + i] = (ix[0] << 16) | ix[1]; } else L[lane * 64 + i] = -1;
     }
     L[lane * 64 + 63] = cT.get_capacity();
-    for (short q = 0; q < 8; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
+    #pragma unroll
+    for (short i = 0; i < 32; ++i) {
+        const auto ix = cT.get_multidimensional_index(i);
         const uint r = ix[0], t = ix[1];
-        if (t < a.n) for (int e = 0; e < 4; e++) O[t * ST_M + r + e] = cT[4 * q + e];
+        if (t < a.n) O[t * ST_M + r] = cT[i];
+    }
+}
+
+// 7a. tensor matmul, simdgroup scope, the small-batch shape of the speculative verify step:
+//     Y[8 tok][16 rows] = X[8][K] * W[16][K]^T in k-steps of 64. a.n tokens exist, a.a = K, a.b = offset of X in halves
+//     (an odd offset: token rows that are only 2-byte aligned).
+#define ST_VM 16
+#define ST_VK 64
+kernel void st_mm_v8(device const half * X [[buffer(0)]], device const half * Wd [[buffer(1)]], device float * O [[buffer(2)]],
+                     constant StArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[ST_VM * ST_VK];
+    const int nt = (int) a.n;
+    const uint K = a.a;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(ST_VK, ST_VM));
+    auto tX = tensor(X + a.b, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(8, ST_VM, ST_VK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA), float>();
+    for (short i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    for (uint k0 = 0; k0 < K; k0 += ST_VK) {
+        for (uint i = tid; i < ST_VM * ST_VK; i += 32) sa[i] = Wd[(i / ST_VK) * K + k0 + (i % ST_VK)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { auto sx = tX.slice(k0, 0); mm.run(sx, tA, cT); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            const auto ix = cT.get_multidimensional_index(i);
+            const uint r = ix[0], t = ix[1];
+            if (t < a.n) O[t * ST_VM + r] = cT[i];
+        }
+    }
+}
+
+// 7b. timing kernel (`inkling bench-mm`): the fp16 GEMM loop of prefill (k_gemm_sg8 in prefill.metal) without the weight
+//     unpacking. A threadgroup of 8 simdgroups stages a 64-row x 32-k tile of half weights per k-step (double-buffered) and
+//     every simdgroup runs the tensor multiply on its own 16 tokens. Y[T][R] = X[T][K] * W[R][K]^T, grid (T / 128, R / 64).
+struct StBenchArgs { uint K, T, R, pad; };
+kernel void st_mm_bench(device const half * X [[buffer(0)]], device const half * Wd [[buffer(1)]], device float * O [[buffer(2)]],
+                        constant StBenchArgs & a [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sa[2][ST_M * ST_K];
+    const uint K = a.K, T = a.T, t0 = (tgq.x * 8 + sg) * 16, r0 = tgq.y * ST_M;
+    const bool on = t0 < T;
+    const int nt = on ? min(16, (int) (T - t0)) : 0;
+    auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(ST_K, ST_M));
+    auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(ST_K, ST_M));
+    auto tX = tensor(X + (ulong) (on ? t0 : 0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, ST_M, ST_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
+    const bool wact = tid < 128;                 // 128 threads stage 16 weights each: row widx / 32, k offset widx % 32
+    const uint widx = tid * 16;
+    device const half * wr = Wd + (ulong) (r0 + widx / ST_K) * K + (widx % ST_K);
+    half wv[16];
+    if (wact) for (int i = 0; i < 16; i++) sa[0][widx + i] = wr[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint buf = 0;
+    for (uint k0 = 0; k0 < K; k0 += ST_K) {
+        const bool more = k0 + ST_K < K;
+        if (more && wact) for (int i = 0; i < 16; i++) wv[i] = wr[k0 + ST_K + i];
+        if (on) { auto sx = tX.slice(k0, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
+        if (more && wact) for (int i = 0; i < 16; i++) sa[buf ^ 1][widx + i] = wv[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1;
+    }
+    if (!on) return;
+    #pragma unroll
+    for (short i = 0; i < 32; ++i) {
+        const auto ix = cT.get_multidimensional_index(i);
+        const uint r = r0 + ix[0], t = t0 + ix[1];
+        if (t < T) O[(ulong) t * a.R + r] = cT[i];
     }
 }
 
@@ -181,6 +254,42 @@ kernel void st_mm_tg(device const half * Q [[buffer(0)]], device const half * Kd
     co.store(to);
 }
 
+// 8b. the same with 8 simdgroups and a.n of the 32 queries, as k_attn_h runs it, plus the fp32 product of the relative bias:
+//     G[32 q][96] = R[32][16] * B[96][16]^T. O[32][128] as above; OG[32][96] = G.
+kernel void st_mm_tg8(device const half * Q [[buffer(0)]], device const half * Kd [[buffer(1)]], device const half * V [[buffer(2)]],
+                      device float * O [[buffer(3)]], device const float * RB [[buffer(4)]], constant StArgs & a [[buffer(5)]],
+                      device float * OG [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float ss[64 * 32];
+    threadgroup float gg[96 * 32];
+    threadgroup half sp[64 * 32];
+    const int nq = (int) a.n;
+    auto tq = tensor(Q, dextents<int32_t, 2>(128, nq), array<int, 2>({1, 128}));
+    auto tk = tensor(Kd, dextents<int32_t, 2>(128, 64), array<int, 2>({1, 128}));
+    auto tv = tensor(V, dextents<int32_t, 2>(128, 64), array<int, 2>({1, 128}));
+    auto tr = tensor(RB, dextents<int32_t, 2>(16, nq), array<int, 2>({1, 16}));
+    auto tb = tensor(RB + 32 * 16, dextents<int32_t, 2>(16, 96), array<int, 2>({1, 16}));
+    auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(64, 32));
+    auto tg = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(gg, dextents<int32_t, 2>(96, 32));
+    auto tp = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp, dextents<int32_t, 2>(64, 32));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 64, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_qk;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 96, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+                              execution_simdgroups<8>> mm_g;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(32, 128, 64, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+                              execution_simdgroups<8>> mm_pv;
+    { auto cs = mm_qk.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>(); mm_qk.run(tq, tk, cs); cs.store(ts); }
+    { auto cg = mm_g.template get_destination_cooperative_tensor<decltype(tr), decltype(tb), float>(); mm_g.run(tr, tb, cg); cg.store(tg); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64 * 32; i += 256) sp[i] = half(ss[i] * 0.125f);
+    for (uint i = tid; i < 96 * 32; i += 256) OG[i] = gg[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();
+    mm_pv.run(tp, tv, co);
+    mm_pv.run(tp, tv, co);          // twice: the accumulators persist between chunks in the kernel
+    auto to = tensor(O, dextents<int32_t, 2>(128, 32), array<int, 2>({1, 128}));
+    co.store(to);
+}
+
 // 9. indirect dispatch: the first kernel writes a grid size, the second runs with it and counts its threadgroups
 kernel void st_grid(device uint * G [[buffer(0)]], constant StArgs & a [[buffer(5)]]) { G[0] = a.a; G[1] = a.b; G[2] = 1; }
 kernel void st_count(device atomic_uint * C [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
@@ -195,6 +304,19 @@ kernel void st_xw(device const uchar * W [[buffer(0)]], device float * A [[buffe
     const uint e = (uint) A[tg];
     const ulong off = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.ebytes);
     if (tid == 0) A[16 + tg] = (float) W[off + 7];
+}
+// launch-cost benchmark (`inkling bench-launch`): every thread runs a.a multiply-adds on registers and reads a.b floats;
+// one thread per threadgroup stores a result. a.n = threads per threadgroup, a.c = where this launch starts to read
+// (the host moves it from launch to launch, so that the reads do not come from the cache of the device).
+kernel void st_launch(device float * O [[buffer(0)]], device const float * I [[buffer(1)]], constant StArgs & a [[buffer(5)]],
+                      uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    float s = (float) tid;
+    for (uint i = 0; i < a.a; i++) s = fma(s, 1.0001f, 0.5f);
+    // the 32 threads of a simdgroup read 32 neighbouring floats in each step (as the weight loads of the real kernels do)
+    const uint sgi = tg * (a.n / 32u) + (tid >> 5);
+    const uint base = a.c + sgi * 32u * a.b + (tid & 31u);
+    for (uint i = 0; i < a.b; i++) s += I[(base + i * 32u) & ((1u << 28) - 1u)];
+    if (tid == 0) O[tg & 1023u] = s;
 }
 // in-place update: it must run exactly once per commit, also when the kernel before it faulted
 kernel void st_bump(device float * A [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
