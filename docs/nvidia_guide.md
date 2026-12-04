@@ -1,5 +1,7 @@
 # Inkling 2 Mini on an NVIDIA card: a short guide
 
+(AMD cards: section 7.)
+
 This page is for someone with a consumer NVIDIA card (12 to 24 GB) who wants to run the model and give it long
 contexts. It says what to download, what to run, and what to expect. The measurements behind it are in
 [`cuda_tuning.md`](cuda_tuning.md); how the port works is in [`cuda_rocm_port.md`](cuda_rocm_port.md).
@@ -159,6 +161,23 @@ OpenCode were run against it on an Apple GPU only.**
 - **If something looks wrong**, these switches turn the newer paths off one at a time: `INK_GRAPH=0` (CUDA graphs),
   `INK_NO_MARKS=1` (overlapping steps), `INK_GPU_SAMPLE=0` (sampler on the card), `INK_IKV_GPU_DECODE=0` (cartridge
   mount on the card). `INK_GPU_HOST=1` prints where the host's time goes; `INK_GPU_DEBUG=1` names a kernel that fails.
-- **What has been tested and what has not** is listed in `cuda_tuning.md` ("What was run, and what was not").
-  In short: an RTX 4070 Ti and an RTX 4090 with the commands on this page; not a 16 GB card, not AMD, not the
-  harness.
+- **What has been tested and what has not** is listed in `changes_from_upstream.md` ("Tested where"), with the
+  detail in `cuda_tuning.md`. In short: an RTX 4070 Ti and an RTX 4090 with the commands on this page, an RTX 5080
+  (16 GB) for the regression and the server; not the interactive harness.
+
+## 7. AMD cards
+
+The same binary runs on AMD cards through ROCm: it needs `libamdhip64.so` and hiprtc at run time (ROCm 5.7 or
+later; `INK_BACKEND=hip` forces it). Everything on this page applies, with other numbers. One card has been
+measured, by a contributor: a Radeon RX 6750 XT (12 GB) with ROCm 7.13.
+
+| | RX 6750 XT (12 GB), Q2_K model |
+|---|---:|
+| Generation, short context (`bench --slow`) | 90 tokens/s |
+| Reading a prompt (prefill) | 259 tokens/s |
+| Mount of 3 cartridges (26,538 tokens) | 84 ms |
+| Generation with them mounted, pool of 131,072 or 262,144 | 57 tokens/s |
+
+Every expert of the Q2_K model fits, also with a pool of 262,144 tokens. Use `--slow` there too (fast mode ran at
+7 tokens/s). `cuda_rocm_port.md` ("Real GPU: AMD Radeon RX 6750 XT") has the full table and what does not work
+well on such a card. The server (section 5) has not been run on an AMD card.

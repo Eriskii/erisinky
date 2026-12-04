@@ -22,7 +22,7 @@ Run-time requirements:
 | GPU | Libraries the binary loads at run time |
 |---|---|
 | NVIDIA | `libcuda.so.1` (the driver) and `libnvrtc.so` (CUDA toolkit, or `pip install nvidia-cuda-nvrtc-cu12`) |
-| AMD | `libamdhip64.so` and hiprtc (ROCm 5.7 or later; ROCm 7.2 was used for the compile checks) |
+| AMD | `libamdhip64.so` and hiprtc (ROCm 5.7 or later; ROCm 7.2 was used for the compile checks, ROCm 7.13 on a real card) |
 
 The binary chooses CUDA first, then HIP. Set `INK_BACKEND=cuda`, `hip` or `emu` to force one.
 The first run compiles the kernels (about 2 minutes) and stores the result in
@@ -218,6 +218,48 @@ verify path gives the same value as the T4 at each of the 32 positions. So the C
 bit-identical logits on a card from 2018 (Turing) and a card from 2025 (Blackwell). The first start
 compiles the kernels of a model geometry in 154 s.
 
+### Real GPU: AMD Radeon RX 6750 XT (12 GB), ROCm
+
+Run by a contributor (dave-9000ish) on their own card and reported in two pull requests on the fork
+(`jakemannix/erisinky` 8 and 10): an RX 6750 XT (`gfx1031`, RDNA2, 12 GB, in an external enclosure) with the
+user-space ROCm 7.13 packages (`libamdhip64.so.7`, `libhiprtc.so.7`). Their changes are in `src/gpu/cudalike.rs`,
+`src/gpu/mod.rs` and `src/gpu/rt/ink_rt.h`. The numbers are from the head of the second pull request (before the
+session forks were merged). The llama.cpp column is their run of llama.cpp's ROCm backend on the same card.
+
+| Test | This engine | llama.cpp on the card |
+|---|---|---|
+| `gpu-selftest` | 14 of 14 pass | |
+| Decode parity, Q2_K model (`check-tokens`) | 39/39, logit hash `999347e8caf9df2f` | (the reference tokens) |
+| `bench-mm`, 1024 x 2048 x 2304 | 2.69 ms (3.59 TFLOPS) | |
+| Q2_K model, prefill of 2,394 tokens | 259 tokens/s | 291 |
+| Q2_K model, decode (`run` / `bench --slow`) | 78 / 90 tokens/s | 56 |
+| 96-expert Q3_K model (7.62 GiB), prefill / decode | 254 / 60 to 66 tokens/s | 416 / 53 |
+| `inkling-ikv check -n 32 -c 8192` | fp16 roundtrip bit-exact, 16/16 | |
+| `read --sparse`, 3 cartridges (26,538 tokens), pool of 131,072 | mount 84 ms, first token after 537 ms, decode 57 tokens/s | |
+| The same with a pool of 262,144 | every expert on the card; mount 82 ms, decode 57 tokens/s | |
+| Pool after a mount on the GPU against the CPU decoder (`INK_IKV_POOL_HASH=1`) | the same seven hashes | |
+| Fast mode (measured before the second pull request) | 7 tokens/s: use `--slow` | |
+
+What it took on this card:
+
+- **Shared buffers in device memory.** The card has no concurrent access to managed memory
+  (`hipDeviceAttributeConcurrentManagedAccess` is 0): `hipMallocManaged` memory stays in host memory and every
+  kernel access crosses the bus (decode ran at 3 tokens/s). The driver asks for that attribute; without it a
+  "shared" buffer is device memory, and a host pointer into it (`contents()`) is a copy that the driver reads from
+  the device when it is asked for and writes back before the next launch, read or write.
+- **A matrix multiply for the hot prefill shape** from packed fp16 pairs and the two-element dot product
+  instruction of RDNA2 and CDNA (`__builtin_amdgcn_fdot2`), `fmaf` otherwise.
+- **Kernels compiled when first used, and events,** as on CUDA. Graphs (`hipGraph`) are wired and off by default
+  (`INK_GRAPH=1`): launches without them were faster with ROCm 7.13.
+- **No fused multiply-add in the two cartridge kernels** (`ink_mul_add_nofma`): hiprtc contracts `a * b + c`, and
+  the mount on the GPU then differed from the CPU decoder in the last bit.
+
+Limits of the host copies: a copy is the whole buffer, so code that takes a host pointer into a large buffer for
+every token would be slow on such a card (the decode, prefill and cartridge paths take none); and a pointer kept
+across a launch shows what the buffer held when the pointer was taken. Commands that were not run on this card:
+the multi-stream and persona servers, the batched engine, `inkling-ikv serve`, and everything after the session
+forks.
+
 ### Open: the batched kernels with the Q2_K model
 
 Single-token decode of the Q2_K model agrees with the emulator in every run above. The kernels that work on
@@ -348,17 +390,17 @@ in about 1 s.
 
 - Linux only (the engine uses `mmap` and POSIX file calls).
 - Buffers that the CPU also reads (K/V cache, activation arena, conv state) are managed memory
-  (`cuMemAllocManaged` / `hipMallocManaged`). NVIDIA moves such pages to the side that uses them.
-  ROCm does the same only on GPUs and kernels with HMM support; on other AMD cards managed memory
-  stays in host memory and every kernel access crosses the bus. That is correct but slow. The fix is
-  to keep these buffers in device memory and copy explicitly at the few places where the CPU reads
-  them (`Gpu::buffer_dev`, `Gpu::read`, `Gpu::write` exist for this); it is not done yet.
+  (`cuMemAllocManaged` / `hipMallocManaged`). NVIDIA moves such pages to the side that uses them, and so do AMD
+  GPUs with concurrent managed access. On an AMD card without it (RDNA2, for one) managed memory stays in host
+  memory, so there these buffers are device memory with a host copy made on demand (see the RX 6750 XT above for
+  what that means for code that takes host pointers).
 - The emulator needs about 50 minutes to load the DSpark drafter (a 120-billion-operation fold of the output head that a
   GPU does in 80 ms), so emulator tests of `--fast` are slow.
 - With the expert pool, `--fast` keeps the original down-projection weights: the Q4_0 repack of the down experts needs
   every expert on the GPU and a second 4.3 GiB copy.
-- Performance is not tuned. The tensor operations are plain dot products per thread; NVIDIA
-  tensor cores and AMD matrix instructions are not used.
+- Performance: NVIDIA cards with tensor cores have their own matrix paths and three rounds of tuning
+  (`cuda_tuning.md`). AMD has one hand-written matrix multiply (the hot prefill shape); the other tensor
+  operations there are plain loops, and only one AMD card has been measured.
 - `--kv-disk` and the sparse 256K engine keep data out of the page cache with `F_NOCACHE` on
   macOS. Linux has no equivalent switch, so those files stay in the page cache.
 - The weight-space tools (`ws_edit.rs`) use Apple Accelerate on macOS and plain Rust routines

@@ -823,6 +823,12 @@ Not run that night: a card with 12 GB of its own; the stock model; Claude Code o
 CUDA (they ran against it on an Apple GPU); ROCm with the merged build (the author of pull request 8 ran its
 head on an RX 6750 XT).
 
+Merged after this run and not run on an NVIDIA card: the second ROCm pull request (10). It adds a path for AMD
+cards without concurrent managed access and a matrix multiply for AMD; on NVIDIA it changes two things in the
+host code (every launch, read and write asks whether host copies of buffers exist, and set-up buffers are copied
+to the card explicitly), and the kernels NVIDIA compiles stay the ones measured here. Its AMD numbers (decode 78
+to 90 tokens/s, prefill 259 on an RX 6750 XT) are in `cuda_rocm_port.md`.
+
 ## How to measure
 
 ```sh
