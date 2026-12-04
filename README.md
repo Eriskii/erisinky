@@ -240,7 +240,7 @@ Measured on an Arc B390 (Core Ultra X9 388H, LPDDR5-7467, ~100 GB/s), Q4_K_M:
 | | `inkling` (Vulkan) | `llama.cpp` (Vulkan) |
 |---|---|---|
 | Decode (greedy, `--slow`) | **24–25 tok/s** (~87% of the ~28 tok/s roofline: 3.53 GB of weights per token at the measured ~100 GB/s) | 19.3 tok/s |
-| Prefill, 2048-token chunk | **930–940 tok/s** | 335 tok/s |
+| Prefill, 2048-token chunk | **980–995 tok/s** | 335 tok/s |
 | Batched decode, B = 32, `--temp 1` | **158 tok/s** aggregate (225 greedy, but greedy `bench-batch` streams are identical and share experts) | — |
 
 Verification on the B390: `check --ref` (llama.cpp logits, 2126-token prefill + decode: 25/25 argmax), `check-verify` (dense 16/16), `check-spec` (bit-exact lossless on Dense & Sparse), `check-batch` (4/4), `check-loopcd`, `bench-offload` (bit-exact). Backend and kernel tests: `cargo test --release --test vk_backend --test vk_kernels` (`--ignored` for throughput benchmarks).

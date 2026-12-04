@@ -516,3 +516,193 @@ fn bench_post_tok() {
     println!("comb+postconv: {:.0} + {:.0} us | fused k_post_tok {:.0} us ({:.0} GB/s of yd + res + out)", tcb * 1e6, tpc * 1e6, tptc * 1e6,
              gbs((4.0 + 2.0) * row * t as f64, tptc));
 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnBArgs { t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, window: u32, qp_off: u32,
+                   rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, ghalf: u32, kpos0: i32, pad: u32 }
+
+/// prefill attention: k_attn_h (relative bias from the per-step MMA table) vs k_attn_h_dot (f32 dot per score) on random
+/// inputs, a sliding-window and a global configuration; and their speed
+#[test]
+fn attn_h_bias_table() {
+    let g = Gpu::new("", &[]);
+    const NH: usize = 24; const HD: usize = 128; const NREL: usize = 16; const EXT: usize = 1024; const NKV: usize = 8;
+    for (t, p0, window) in [(256usize, 700usize, 1024u32), (192, 1500, 0)] {
+        let cap = p0 + t;
+        let mut rng = Rng(21);
+        // arena (floats): q half [t][NH*HD] | r [t][NH*NREL] | sinks [t][NH] | gate [t][NH*HD] | out half x2
+        let qp = 0usize; let rp = qp + t * NH * HD / 2; let sink = rp + t * NH * NREL; let gate = sink + t * NH;
+        let out0 = gate + t * NH * HD; let out1 = out0 + t * NH * HD / 2; let end = out1 + t * NH * HD / 2;
+        let a = g.buffer((end + 4096) * 4);
+        let kv = g.buffer(2 * NKV * cap * HD * 2 + 4096);
+        let pb = g.buffer(EXT * NREL * 4 + 4096);
+        unsafe {
+            let f = a.contents().as_ptr() as *mut f32;
+            let h = f as *mut u16;
+            for i in 0..t * NH * HD { *h.add(2 * qp + i) = f16(rng.f() * 0.3); }
+            for i in 0..t * NH * NREL { *f.add(rp + i) = rng.f(); }
+            for i in 0..t * NH { *f.add(sink + i) = rng.f(); }
+            for i in 0..t * NH * HD { *f.add(gate + i) = rng.f(); }
+            let kh = kv.contents().as_ptr() as *mut u16;
+            for i in 0..2 * NKV * cap * HD { *kh.add(i) = f16(rng.f()); }
+            let b = pb.contents().as_ptr() as *mut f32;
+            let bs: f32 = std::env::var("INK_RELB_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+            for i in 0..EXT * NREL { *b.add(i) = rng.f() * bs; }
+        }
+        let mk = |out: usize| AttnBArgs { t: t as u32, p0: p0 as u32, ring: 0, cap: cap as u32, k_base: 0, v_base: (NKV * cap * HD) as u32, window,
+            qp_off: qp as u32, rp_off: rp as u32, sink_off: sink as u32, gate_off: gate as u32, out_off: out as u32, relbias_w: 0, ghalf: 0, kpos0: 0, pad: 0 };
+        let mut secs = [0f64; 2];
+        for (i, (name, out)) in [("k_attn_h", out0), ("k_attn_h_dot", out1)].iter().enumerate() {
+            let args = mk(*out);
+            secs[i] = (0..3).map(|_| run(&g, |e| {
+                e.pso(&g.pso(name)); e.buf(&pb, 0, 1); e.buf(&a, 0, 2); e.buf(&kv, 0, 3); e.bytes(&args, 5);
+                e.dispatch((t.div_ceil(32), NH, 1), 256);
+            })).fold(f64::MAX, f64::min);
+        }
+        let (mut worst, mut ss) = (0f32, 0f64);
+        unsafe {
+            let h = a.contents().as_ptr() as *const u16;
+            for i in 0..t * NH * HD {
+                let (x, y) = (h2f(*h.add(2 * out0 + i)), h2f(*h.add(2 * out1 + i)));
+                worst = worst.max((x - y).abs()); ss += (y * y) as f64;
+            }
+        }
+        let rms = (ss / (t * NH * HD) as f64).sqrt();
+        // CPU reference for a few (row, head): softmax over the sink and the visible keys of q.k + bias(d), times sigmoid(gate)
+        let (mut e_tab, mut e_dot) = (0f64, 0f64);
+        unsafe {
+            let f = a.contents().as_ptr() as *const f32;
+            let h = f as *const u16;
+            let kh = kv.contents().as_ptr() as *const u16;
+            let b = pb.contents().as_ptr() as *const f32;
+            for &(j, hd) in &[(0usize, 0usize), (31, 5), (100, 13), (t - 1, 23), (t / 2, 7)] {
+                let pj = p0 + j; let grp = hd / 3;
+                let lo = if window > 0 && pj + 1 > window as usize { pj + 1 - window as usize } else { 0 };
+                let mut sc = Vec::new();
+                for pos in lo..=pj {
+                    let mut s = 0f64;
+                    for d in 0..HD { s += h2f(*h.add(2 * qp + j * NH * HD + hd * HD + d)) as f64 * h2f(*kh.add(grp * cap * HD + pos * HD + d)) as f64; }
+                    let dist = pj - pos;
+                    if dist < EXT { for i in 0..NREL { s += *f.add(rp + j * NH * NREL + hd * NREL + i) as f64 * *b.add(dist * NREL + i) as f64; } }
+                    sc.push((pos, s));
+                }
+                let sink = *f.add(sink + j * NH + hd) as f64;
+                let m = sc.iter().map(|x| x.1).fold(sink, f64::max);
+                let den: f64 = (sink - m).exp() + sc.iter().map(|x| (x.1 - m).exp()).sum::<f64>();
+                for d in 0..HD {
+                    let mut o = 0f64;
+                    for &(pos, s) in &sc { o += (s - m).exp() * h2f(*kh.add(NKV * cap * HD + grp * cap * HD + pos * HD + d)) as f64; }
+                    let gt = *f.add(gate + j * NH * HD + hd * HD + d) as f64;
+                    let want = o / den / (1.0 + (-gt).exp());
+                    let i = j * NH * HD + hd * HD + d;
+                    e_tab = e_tab.max((h2f(*h.add(2 * out0 + i)) as f64 - want).abs());
+                    e_dot = e_dot.max((h2f(*h.add(2 * out1 + i)) as f64 - want).abs());
+                }
+            }
+        }
+        println!("attn T={t} p0={p0} window={window}: max |table - dot| {worst:.3e} (output rms {rms:.3e}) | vs CPU: table {e_tab:.3e}, dot {e_dot:.3e} | {:.0} us vs {:.0} us", secs[0] * 1e6, secs[1] * 1e6);
+        assert!((worst as f64) < 4e-3 * rms.max(1e-3) + 2e-3, "bias table vs dot: {worst} (rms {rms})");
+    }
+}
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedAttnArgs { pool_cap: u32, slot_idx: u32, is_swa: u32, pt_stride: u32, pt_mod: u32,
+                        pt_off: u32, qtiles_off: u32, qp_off: u32, rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecAttnGqaArgs { pool_cap: u32, slot_idx: u32, is_swa: u32, pt_stride: u32, pt_mod: u32,
+                         pt_off: u32, seq_p0_off: u32, qp_off: u32, rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, w: u32, pad: [u32; 2] }
+
+/// the paged attentions (batched prefill k_packed_attn_h, batched speculative verify k_spec_attn_gqa_h): relative bias from
+/// the per-step MMA table vs the f32 dot per score, on a shuffled page table, global and sliding-window, positions past EXT
+#[test]
+fn paged_attn_bias_table() {
+    let g = Gpu::new("", &[]);
+    const NH: usize = 24; const HD: usize = 128; const NREL: usize = 16; const EXT: usize = 1024; const NKV: usize = 8; const KV_BLK: usize = 32;
+    let npages = 48usize;                       // positions 0 .. 1536
+    let page_elems = 2 * NKV * KV_BLK * HD;
+    let kv = g.buffer(npages * page_elems * 2 + 4096);
+    let pb = g.buffer(EXT * NREL * 4 + 4096);
+    let mut rng = Rng(31);
+    unsafe {
+        let kh = kv.contents().as_ptr() as *mut u16;
+        for i in 0..npages * page_elems { *kh.add(i) = f16(rng.f()); }
+        let b = pb.contents().as_ptr() as *mut f32;
+        for i in 0..EXT * NREL { *b.add(i) = rng.f(); }
+    }
+    // page table: a fixed shuffle of the pages
+    let mut pt: Vec<u32> = (0..npages as u32).collect();
+    for i in (1..npages).rev() { let j = (rng.next() as usize) % (i + 1); pt.swap(i, j); }
+    for &is_swa in &[0u32, 1] {
+        let pt_mod = if is_swa != 0 { 33u32 } else { npages as u32 };
+        // ---- packed: 3 query tiles of one sequence at positions 1200 .. 1295 (and a partial tile)
+        // (INK_BENCH_ATTN=1: 512 rows / 16 sequences, timed)
+        let big = std::env::var_os("INK_BENCH_ATTN").is_some();
+        let (t, p0) = (if big { 512usize } else { 90 }, 1200usize);
+        let ntile = t.div_ceil(32);
+        let meta_n = 64 * 4 + npages + 16;
+        let (qp, rp, sink, gate) = (0usize, t * NH * HD / 2, t * NH * HD / 2 + t * NH * NREL, t * NH * HD / 2 + t * NH * NREL + t * NH);
+        let out0 = gate + t * NH * HD / 2; let out1 = out0 + t * NH * HD / 2; let end = out1 + t * NH * HD / 2;
+        let a = g.buffer((end + 4096) * 4);
+        let meta = g.buffer(meta_n * 4 + 4096);
+        unsafe {
+            let f = a.contents().as_ptr() as *mut f32; let h = f as *mut u16;
+            for i in 0..t * NH * HD { *h.add(2 * qp + i) = f16(rng.f() * 0.3); *h.add(2 * gate + i) = f16(rng.f()); }
+            for i in 0..t * NH * NREL { *f.add(rp + i) = rng.f(); }
+            for i in 0..t * NH { *f.add(sink + i) = rng.f(); }
+            let m = meta.contents().as_ptr() as *mut u32;
+            for (i, &v) in pt.iter().enumerate() { *m.add(256 + i) = v; }
+            for q in 0..ntile { let t0 = q * 32; *m.add(q * 4) = 0; *m.add(q * 4 + 1) = t0 as u32; *m.add(q * 4 + 2) = (p0 + t0) as u32; *m.add(q * 4 + 3) = (t - t0).min(32) as u32; }
+        }
+        let mut diffs = [0f32; 2];
+        let mut rmss = [0f64; 2];
+        let mk = |out: usize| PackedAttnArgs { pool_cap: npages as u32, slot_idx: 0, is_swa, pt_stride: npages as u32, pt_mod, pt_off: 256, qtiles_off: 0,
+            qp_off: qp as u32, rp_off: rp as u32, sink_off: sink as u32, gate_off: gate as u32, out_off: out as u32, relbias_w: 0, pad: [0; 3] };
+        let mut us = [0f64; 4];
+        for (i, (name, out)) in [("k_packed_attn_h", out0), ("k_packed_attn_h_dot", out1)].iter().enumerate() {
+            let args = mk(*out);
+            us[i] = (0..3).map(|_| run(&g, |e| { e.pso(&g.pso(name)); e.buf(&pb, 0, 1); e.buf(&a, 0, 2); e.buf(&kv, 0, 3); e.bytes(&args, 5); e.buf(&meta, 0, 7); e.dispatch((ntile, NH, 1), 256); }))
+                .fold(f64::MAX, f64::min) * 1e6;
+        }
+        unsafe {
+            let h = a.contents().as_ptr() as *const u16;
+            let (mut w, mut ss) = (0f32, 0f64);
+            for i in 0..t * NH * HD { let (x, y) = (h2f(*h.add(2 * out0 + i)), h2f(*h.add(2 * out1 + i))); w = w.max((x - y).abs()); ss += (y * y) as f64; }
+            diffs[0] = w; rmss[0] = (ss / (t * NH * HD) as f64).sqrt();
+        }
+        // ---- spec: 3 sequences x W = 8 draft tokens (rows packed per KV group), each at its own position
+        let (nseq, w_) = (if big { 16usize } else { 3 }, 8usize);
+        let rows = nseq * NKV * 3 * w_;
+        let (qp, rp, sink, gate) = (0usize, rows * HD / 2, rows * HD / 2 + rows * NREL, rows * HD / 2 + rows * NREL + nseq * w_ * NH);
+        let out0 = gate + nseq * w_ * NH * HD / 2; let out1 = out0 + nseq * w_ * NH * HD / 2; let end = out1 + nseq * w_ * NH * HD / 2;
+        let a = g.buffer((end + 4096) * 4);
+        unsafe {
+            let f = a.contents().as_ptr() as *mut f32; let h = f as *mut u16;
+            for i in 0..rows * HD { *h.add(2 * qp + i) = f16(rng.f() * 0.3); }
+            for i in 0..nseq * w_ * NH * HD { *h.add(2 * gate + i) = f16(rng.f()); }
+            for i in 0..rows * NREL { *f.add(rp + i) = rng.f(); }
+            for i in 0..nseq * w_ * NH { *f.add(sink + i) = rng.f(); }
+        }
+        let meta2 = g.buffer((64 + nseq * npages + 16) * 4 + 4096);
+        unsafe {
+            let m = meta2.contents().as_ptr() as *mut u32;
+            for s in 0..nseq { *m.add(32 + s) = 950 + ((s * 137) % 400) as u32; }
+            for s in 0..nseq { for (i, &v) in pt.iter().enumerate() { *m.add(64 + s * npages + i) = v; } }
+        }
+        let mk = |out: usize| SpecAttnGqaArgs { pool_cap: npages as u32, slot_idx: 0, is_swa, pt_stride: npages as u32, pt_mod, pt_off: 64, seq_p0_off: 32,
+            qp_off: qp as u32, rp_off: rp as u32, sink_off: sink as u32, gate_off: gate as u32, out_off: out as u32, relbias_w: 0, w: w_ as u32, pad: [0; 2] };
+        for (i, (name, out)) in [("k_spec_attn_gqa_h", out0), ("k_spec_attn_gqa_h_dot", out1)].iter().enumerate() {
+            let args = mk(*out);
+            us[2 + i] = (0..3).map(|_| run(&g, |e| { e.pso(&g.pso(name)); e.buf(&pb, 0, 1); e.buf(&a, 0, 2); e.buf(&kv, 0, 3); e.bytes(&args, 5); e.buf(&meta2, 0, 7); e.dispatch((nseq, NKV, 1), 256); }))
+                .fold(f64::MAX, f64::min) * 1e6;
+        }
+        unsafe {
+            let h = a.contents().as_ptr() as *const u16;
+            let (mut w, mut ss) = (0f32, 0f64);
+            for i in 0..nseq * w_ * NH * HD { let (x, y) = (h2f(*h.add(2 * out0 + i)), h2f(*h.add(2 * out1 + i))); w = w.max((x - y).abs()); ss += (y * y) as f64; }
+            diffs[1] = w; rmss[1] = (ss / (nseq * w_ * NH * HD) as f64).sqrt();
+        }
+        println!("is_swa {is_swa}: packed max |table - dot| {:.3e} (rms {:.3e}) {:.0} vs {:.0} us | spec {:.3e} (rms {:.3e}) {:.0} vs {:.0} us",
+                 diffs[0], rmss[0], us[0], us[1], diffs[1], rmss[1], us[2], us[3]);
+        for i in 0..2 { assert!(rmss[i] > 1e-3 && (diffs[i] as f64) < 1e-2 * rmss[i] + 1e-3, "table vs dot {i}: {} (rms {})", diffs[i], rmss[i]); }
+    }
+}

@@ -290,3 +290,47 @@ fn mma_throughput() {
         println!("mma {name:>16}: {:.1} TFLOP/s", flops / best / 1e12);
     }
 }
+
+/// how exact the fp16 MMA is: random fp16 A (8x16), B (16x16) of mixed magnitudes, C vs the exact f64 product
+#[test]
+fn mma_precision() {
+    let g = gpu();
+    let mut seed = 0x1234_5678u64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0 };
+    let f16b = |x: f32| -> u16 { half_bits(x) };
+    let mut a = vec![0u16; 128]; let mut b = vec![0u16; 256];
+    for v in a.iter_mut() { *v = f16b(rnd()); }
+    for (i, v) in b.iter_mut().enumerate() { *v = f16b(rnd() * if i % 3 == 0 { 0.01 } else { 1.0 }); }
+    let x = g.buffer_with(&a.iter().chain(b.iter()).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    let out = g.buffer(128 * 4 + 4096);
+    let args = g.buffer(64);
+    let cb = g.cmd(); let e = Enc::new(&cb);
+    e.pso(&g.pso("k_st_mma_prec")); e.buf(&x, 0, 0); e.buf(&out, 0, 1); e.buf(&args, 0, 2); e.dispatch((1, 1, 1), 256);
+    e.end(); cb.commit(); cb.waitUntilCompleted();
+    let c = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, 128) };
+    let (mut worst_rel, mut worst_abs) = (0f64, 0f64);
+    for i in 0..8 { for n in 0..16 {
+        let mut exact = 0f64; let mut mag = 0f64;
+        for k in 0..16 { let p = h2f_bits(a[i * 16 + k]) as f64 * h2f_bits(b[n * 16 + k]) as f64; exact += p; mag += p.abs(); }
+        let err = (c[i * 16 + n] as f64 - exact).abs();
+        worst_abs = worst_abs.max(err); worst_rel = worst_rel.max(err / mag);
+    } }
+    println!("mma precision: worst |err| {worst_abs:.3e}, worst |err| / sum|products| {worst_rel:.3e} (f32 accumulation ~1e-7)");
+}
+
+fn half_bits(x: f32) -> u16 {
+    // round-to-nearest f32 -> f16 (normal range only)
+    let b = x.to_bits();
+    let s = ((b >> 16) & 0x8000) as u16;
+    if x.abs() < 6.1e-5 { return s; }
+    let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let m = b & 0x7f_ffff;
+    let mut h = ((e as u32) << 10) | (m >> 13);
+    if m & 0x1000 != 0 && (m & 0x2fff) != 0 { h += 1; }
+    s | h as u16
+}
+fn h2f_bits(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = (((h >> 10) & 31) as i32, (h & 1023) as f32);
+    if e == 0 { s * m * 2f32.powi(-24) } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+}

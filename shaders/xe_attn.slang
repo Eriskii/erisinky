@@ -12,7 +12,7 @@
 #include "_xe.slang"
 
 groupshared float xa_ss[AQ * 64];
-groupshared half xa_sp[AQ * 64];
+groupshared half xa_sp[3 * 1024];        // P (AQ x 64); k_attn_h also stages its bias rows here (before P is written)
 groupshared float xa_sr[AQ];
 // Q tile (AQ rows x HD halves, loaded once) and the K or V chunk (up to 64 rows x HD) as uint4 (8 halves): coop loads from
 // device memory are ~4x slower than from threadgroup memory on Xe (tests/vk_backend.rs mma_throughput)
@@ -36,6 +36,83 @@ void xa_stage_q(half* q0, uint qstride, uint nq, uint tid) {
         xa_q[i] = j < nq ? *((uint4*) (q0 + (uint64_t) j * qstride + c * 8)) : uint4(0);
     }
 }
+// ---- relative bias of a whole step on the matrix engines (k_attn_h): R[j] . B[d] for the AQ rows and the 96 distances
+// dlo .. dlo + 95 a 32 x 64 tile can see (NREL = 16 = the multiply-add's K: 4 x 6 output tiles), written skewed into
+// xa_g[j][col] (d = D0 + j - col) so the softmax reads it like the scores. R and B are f32: both are split into fp16 hi + lo
+// (lo scaled by 2^11: below fp16's normal range the XMX flushes it) and G = Rh.Bh + (Rh.Bl + Rl.Bh) / 2^11 (~2^-21
+// relative, vs the per-score f32 dot it replaces, which was half of the attention's time). SLM is kept under a third of
+// the 128 KiB (three threadgroups per Xe core): the bias rows share xa_sp, the Q tile lives in registers.
+#define XA_GD 96
+groupshared float xa_g[AQ * AK];
+groupshared uint xa_qpos[AQ];            // k_attn_prefix_h: the rows' positions
+groupshared float xa_qsink[AQ];
+groupshared half xa_rh[2][AQ * NREL];    // [hi, lo][row * NREL + i]
+// the tile's relative-position projections (AQ rows at rr0, row stride rstride; rows >= nq zero) as hi / lo halves
+void xa_stage_r(float* rr0, uint rstride, uint nq, uint tid) {
+    for (uint i = tid; i < AQ * NREL; i += TG) {
+        const uint j = i / NREL;
+        const float v = j < nq ? rr0[j * rstride + i % NREL] : 0.0f;
+        const float hv = asfloat(asuint(v) & 0xFFFFE000u);
+        xa_rh[0][i] = half(hv); xa_rh[1][i] = half((v - hv) * 2048.0f);
+    }
+}
+// The kernels with 32-key steps (packed / spec) see 64 distances (4 blocks) and keep the table in the unused upper half of
+// xa_ss; the 64-key ones see 96 (6 blocks: k_attn_prefix_h only when its rows' positions spread <= 32) and use xa_g.
+// Row r sits at relative position rp(r): r (MODE 0), r / 3 (MODE 1: GQA-packed draft rows), xa_qpos[r] (MODE 2), and the
+// table entry of (r, col) is the bias at distance d = D0 + rp(r) - col.
+#define XA_ND(AKC) ((AKC) == 64 ? 6 : 4)
+// the bias rows of distances dlo .. dlo + 16 ND - 1 (0 at or past EXT) as hi / lo halves into xa_sp (staged with the K
+// chunk: no extra barrier; P is written after the table is built and read before the next step stages)
+void xa_stage_b<let AKC : int>(float* relb, int dlo, uint tid) {
+    const uint n = XA_ND(AKC) * 16 * NREL;
+    for (uint i = tid; i < n; i += TG) {
+        const int d = dlo + int(i / NREL);
+        const float v = d < EXT ? relb[d * NREL + i % NREL] : 0.0f;
+        const float hv = asfloat(asuint(v) & 0xFFFFE000u);
+        xa_sp[i] = half(hv); xa_sp[n + i] = half((v - hv) * 2048.0f);
+    }
+}
+// subgroup sgi's tiles of the table (tiles sgi, sgi + 16 of 4 ND: row block t / ND, distance block t % ND)
+[ForceInline]
+void xa_gtable<let AKC : int, let MODE : int>(uint sgi, uint lane, int D0, int dlo) {
+    const uint nd = XA_ND(AKC), n = nd * 16 * NREL;
+    [unroll] for (uint u = 0; u < 2; u++) {
+        const uint tile = sgi + 16 * u;
+        if (tile >= 4 * nd) continue;
+        const uint rb = tile / nd, db = tile % nd;
+        const XB bh = XB.Load<XCM>(__getAddress(xa_sp[db * 16 * NREL]), NREL);
+        const XB bl = XB.Load<XCM>(__getAddress(xa_sp[n + db * 16 * NREL]), NREL);
+        const XA rh = XA.Load<XRM>(__getAddress(xa_rh[0][rb * 8 * NREL]), NREL);
+        const XA rl = XA.Load<XRM>(__getAddress(xa_rh[1][rb * 8 * NREL]), NREL);
+        const XC g = xmma(rh, bh, XC(0.0)) + xmma(rl, bh, xmma(rh, bl, XC(0.0))) * (1.0f / 2048.0f);
+        // accumulator: lane = distance dlo + db * 16 + lane, element i = row rb * 8 + i
+        const int d = dlo + int(db * 16 + lane);
+        [unroll] for (uint i = 0; i < 8; i++) {
+            const uint r = rb * 8 + i;
+            const int rp = MODE == 0 ? int(r) : MODE == 1 ? int(r / 3) : int(xa_qpos[r]);
+            const int col = D0 + rp - d;
+            if (col >= 0 && col < AKC) {
+                if (AKC == 64) xa_g[r * 64 + col] = g[i];
+                else xa_ss[AQ * 32 + r * 32 + col] = g[i];
+            }
+        }
+    }
+}
+// the table entry of (r, col) (after the barrier that follows xa_gtable)
+[ForceInline]
+float xa_gbias<let AKC : int>(uint r, int col) { return AKC == 64 ? xa_g[r * 64 + col] : xa_ss[AQ * 32 + r * 32 + col]; }
+// S = Q.K^T into xa_ss (row stride AK) with this subgroup's Q block (query block sgi / 4, all HD) in registers
+#define XA_QREG(N) XA qr##N
+[ForceInline]
+void xa_qk_r(uint sgi, XA q0, XA q1, XA q2, XA q3, XA q4, XA q5, XA q6, XA q7) {
+    const uint mq = sgi / 4, nk = sgi % 4;
+    XC s = XC(0.0);
+#define XA_QKD(N) s = xmma(q##N, xb_load_tg_cm(__getAddress(xa_kv[(nk * 16) * (HD / 8) + (N * 16) / 8]), HD / 8), s);
+    XA_QKD(0) XA_QKD(1) XA_QKD(2) XA_QKD(3) XA_QKD(4) XA_QKD(5) XA_QKD(6) XA_QKD(7)
+#undef XA_QKD
+    s.Store<XRM>(__getAddress(xa_ss[(mq * 8) * AK + nk * 16]), AK);
+}
+
 // relative bias of row r (relative-position projections at rr, NREL floats) at distance d
 float xa_relbias(float* rr, float* relb, int d) {
     float* bp = relb + d * NREL;
@@ -100,10 +177,9 @@ void xa_softmax_row<let AKC : int>(uint j, float s[AKC / 16], float vs[AKC / 16]
 // ================================================================================================ k_attn_h (prefill)
 // TG = (32-query tile, head), grid (T/32, NH). Q (half), R, sinks straight from device memory.
 struct PC_attn_h { uint64_t _p0; uint8_t* PB; float* A; kv_t* KV; uint64_t _p4; AttnBArgs* a; };
-[shader("compute")]
-[WaveSize(16)]
-[numthreads(TG, 1, 1)]
-void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+// GT: the relative bias from the per-step table (xa_gtable); else a f32 dot per score (k_attn_h_dot, the reference)
+[ForceInline]
+void k_attn_h_impl<let GT : bool>(uniform PC_attn_h pc, uint3 gid, uint tid) {
     float* A = pc.A;
     AttnBArgs* a = pc.a;
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16;
@@ -121,7 +197,23 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
         S[jj] = 2980.9579870417283f;
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
-    xa_stage_q(qbase, NH * HD, nq, tid);
+    // GT: the Q tile goes to registers (staged once through xa_kv), else it stays in xa_q
+    XA q0, q1, q2, q3, q4, q5, q6, q7;
+    if (GT) {
+        for (uint i = tid; i < AQ * (HD / 8); i += TG) {
+            const uint j = i / (HD / 8), c = i % (HD / 8);
+            xa_kv[i] = j < nq ? *((uint4*) (qbase + (uint64_t) j * (NH * HD) + c * 8)) : uint4(0);
+        }
+        xa_stage_r(rbase, NH * NREL, nq, tid);
+        GroupMemoryBarrierWithGroupSync();
+        const uint mq = sgi / 4;
+#define XA_QLD(N) q##N = xa_load_tg(__getAddress(xa_kv[(mq * 8) * (HD / 8) + (N * 16) / 8]), HD / 8);
+        XA_QLD(0) XA_QLD(1) XA_QLD(2) XA_QLD(3) XA_QLD(4) XA_QLD(5) XA_QLD(6) XA_QLD(7)
+#undef XA_QLD
+        GroupMemoryBarrierWithGroupSync();
+    } else {
+        xa_stage_q(qbase, NH * HD, nq, tid);
+    }
     const uint pfirst = a.p0 + t0, plast = a.p0 + t0 + nq - 1;
     uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
     kstart = kstart / AK * AK;
@@ -129,12 +221,15 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
         const uint idx = (uint) ((int) kc - a.kpos0);
         kv_t* kc0 = kbase + idx * HD;
         kv_t* vc0 = vbase + idx * HD;
-        xa_stage_kv(kc0, AK, tid);
-        GroupMemoryBarrierWithGroupSync();
-        xa_qk<AK>(sgi);
         const int D0 = int(pfirst) - int(kc);            // dist(j, col) = D0 + j - col
         const int dlo = max(D0 - (AK - 1), 0);
         const bool bias = dlo < EXT;
+        xa_stage_kv(kc0, AK, tid);
+        if (GT && bias) xa_stage_b<AK>(relb, dlo, tid);
+        GroupMemoryBarrierWithGroupSync();
+        if (GT) xa_qk_r(sgi, q0, q1, q2, q3, q4, q5, q6, q7);
+        else xa_qk<AK>(sgi);
+        if (GT && bias) xa_gtable<AK, 0>(sgi, lane, D0, dlo);
         GroupMemoryBarrierWithGroupSync();
         const bool fast = nq == AQ && D0 >= AK - 1 && (a.window == 0 || D0 + AQ - 1 < (int) a.window) && (!bias || D0 + AQ - 1 < EXT);
         float ks[4], vs[4];
@@ -153,7 +248,7 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
                 const int col = int(lane + 16 * q);
                 s[q] = xa_ss[j * AK + col] * ks[q];
                 const int d = D0 + int(j) - col;
-                if (bias && d >= 0 && d < EXT) s[q] += xa_relbias(rr, relb, d);
+                if (bias && d >= 0 && d < EXT) s[q] += GT ? xa_gbias<AK>(j, col) : xa_relbias(rr, relb, d);
                 if (!fast && !(j < nq && d >= 0 && (a.window == 0 || d < (int) a.window))) s[q] = -INFINITY;
             }
             xa_softmax_row<AK>(j, s, vs, lane, M[jj], S[jj]);
@@ -179,13 +274,21 @@ void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupI
     }
 }
 
-// ====================================================================== k_packed_attn_h (batched prefill, paged K/V)
-// TG = (query tile from META qtiles: seq, t0, first position, rows; head), 32-key steps = one K/V page each.
-struct PC_packed_attn { uint64_t _p0; uint8_t* PB; float* A; kv_t* KV; uint64_t _p4; PackedAttnArgs* a; uint64_t _p6; uint* META; };
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
-void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+void k_attn_h(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_attn_h_impl<true>(pc, gid, tid); }
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_attn_h_dot(uniform PC_attn_h pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_attn_h_impl<false>(pc, gid, tid); }
+
+// ====================================================================== k_packed_attn_h (batched prefill, paged K/V)
+// TG = (query tile from META qtiles: seq, t0, first position, rows; head), 32-key steps = one K/V page each.
+struct PC_packed_attn { uint64_t _p0; uint8_t* PB; float* A; kv_t* KV; uint64_t _p4; PackedAttnArgs* a; uint64_t _p6; uint* META; };
+// GT: the relative bias from the per-step table; else a f32 dot per score (k_packed_attn_h_dot, the reference)
+[ForceInline]
+void k_packed_attn_h_impl<let GT : bool>(uniform PC_packed_attn pc, uint3 gid, uint tid) {
     float* A = pc.A;
     PackedAttnArgs* a = pc.a;
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16;
@@ -206,6 +309,7 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
     xa_stage_q(qbase, NH * HD, nq, tid);
+    if (GT) xa_stage_r(rbase, NH * NREL, nq, tid);
     uint kstart = (window > 0 && pfirst + 1u > window) ? (pfirst + 1u - window) : 0u;
     kstart = kstart / AKP * AKP;
     for (uint kc = kstart; kc <= plast; kc += AKP) {
@@ -213,12 +317,14 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
         const uint pid = pt[bidx];
         kv_t* kblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0);
         kv_t* vblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1);
-        xa_stage_kv(kblk, AKP, tid);
-        GroupMemoryBarrierWithGroupSync();
-        xa_qk<AKP>(sgi);
         const int D0 = int(pfirst) - int(kc);
         const int dlo = max(D0 - (AKP - 1), 0);
         const bool bias = dlo < EXT;
+        xa_stage_kv(kblk, AKP, tid);
+        if (GT && bias) xa_stage_b<AKP>(relb, dlo, tid);
+        GroupMemoryBarrierWithGroupSync();
+        xa_qk<AKP>(sgi);
+        if (GT && bias) xa_gtable<AKP, 0>(sgi, lane, D0, dlo);
         GroupMemoryBarrierWithGroupSync();
         float ks[2], vs[2];
         [unroll] for (uint q = 0; q < 2; q++) {
@@ -236,7 +342,7 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
                 const int col = int(lane + 16 * q);
                 sc[q] = xa_ss[j * AKP + col] * ks[q];
                 const int d0 = D0 + int(j) - col;
-                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_relbias(rr, relb, d0);
+                if (bias && d0 >= 0 && d0 < EXT) sc[q] += GT ? xa_gbias<AKP>(j, col) : xa_relbias(rr, relb, d0);
                 if (!(j < nq && d0 >= 0 && (window == 0 || d0 < (int) window))) sc[q] = -INFINITY;
             }
             xa_softmax_row<AKP>(j, sc, vs, lane, M[jj], S[jj]);
@@ -262,14 +368,22 @@ void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid
     }
 }
 
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_packed_attn_h(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_packed_attn_h_impl<true>(pc, gid, tid); }
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_packed_attn_h_dot(uniform PC_packed_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_packed_attn_h_impl<false>(pc, gid, tid); }
+
 // ================================================================ k_spec_attn_gqa_h (batched speculative verify)
 // TG = (sequence, KV group): the 3 heads of the group x W draft tokens packed into one tile of 3W <= 32 rows
 // (row r = token r / 3, head g * 3 + r % 3), 32-key paged steps. grid (B, NKV).
 struct PC_spec_attn { uint64_t _p0; uint8_t* PB; float* A; kv_t* KV; uint64_t _p4; SpecAttnGqaArgs* a; uint64_t _p6; uint* META; };
-[shader("compute")]
-[WaveSize(16)]
-[numthreads(TG, 1, 1)]
-void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+// GT: the relative bias from the per-step table; else a f32 dot per score (k_spec_attn_gqa_h_dot, the reference)
+[ForceInline]
+void k_spec_attn_gqa_h_impl<let GT : bool>(uniform PC_spec_attn pc, uint3 gid, uint tid) {
     float* A = pc.A;
     SpecAttnGqaArgs* a = pc.a;
     const uint lane = WaveGetLaneIndex(), sgi = tid / 16;
@@ -293,6 +407,7 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
     }
     float* relb = (float*) (pc.PB + a.relbias_w);
     xa_stage_q(qbase, HD, nrows, tid);
+    if (GT) xa_stage_r(rbase, NREL, nrows, tid);
     uint kstart = (window > 0 && pfirst + 1u > window) ? (pfirst + 1u - window) : 0u;
     kstart = kstart / AKP * AKP;
     for (uint kc = kstart; kc <= plast; kc += AKP) {
@@ -300,12 +415,14 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
         const uint pid = pt[bidx];
         kv_t* kblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 0);
         kv_t* vblk = pc.KV + paged_kv_base(pid, a.pool_cap, a.slot_idx, g, 1);
-        xa_stage_kv(kblk, AKP, tid);
-        GroupMemoryBarrierWithGroupSync();
-        xa_qk<AKP>(sgi);
         const int D0 = int(pfirst) - int(kc);
         const int dlo = max(D0 - (AKP - 1), 0);
         const bool bias = dlo < EXT;
+        xa_stage_kv(kblk, AKP, tid);
+        if (GT && bias) xa_stage_b<AKP>(relb, dlo, tid);
+        GroupMemoryBarrierWithGroupSync();
+        xa_qk<AKP>(sgi);
+        if (GT && bias) xa_gtable<AKP, 1>(sgi, lane, D0, dlo);
         GroupMemoryBarrierWithGroupSync();
         float ks[2], vs[2];
         [unroll] for (uint q = 0; q < 2; q++) {
@@ -324,7 +441,7 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
                 const int col = int(lane + 16 * q);
                 sc[q] = xa_ss[r * AKP + col] * ks[q];
                 const int d0 = D0 + int(j) - col;
-                if (bias && d0 >= 0 && d0 < EXT) sc[q] += xa_relbias(rr, relb, d0);
+                if (bias && d0 >= 0 && d0 < EXT) sc[q] += GT ? xa_gbias<AKP>(r, col) : xa_relbias(rr, relb, d0);
                 if (!(r < nrows && d0 >= 0 && (window == 0 || d0 < (int) window))) sc[q] = -INFINITY;
             }
             xa_softmax_row<AKP>(r, sc, vs, lane, M[jj], S[jj]);
@@ -351,12 +468,19 @@ void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid
     }
 }
 
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_spec_attn_gqa_h(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_spec_attn_gqa_h_impl<true>(pc, gid, tid); }
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_spec_attn_gqa_h_dot(uniform PC_spec_attn pc, uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { k_spec_attn_gqa_h_impl<false>(pc, gid, tid); }
+
 // ============================================================ k_attn_prefix_h (shared-prefix FlashDecoding partials)
 // TG = (32-row tile over B * 3 GQA rows, KV group): row gr = sequence gr / 3, head g * 3 + gr % 3, each at its own position.
 // Writes per (sequence, head) the partial (M - sink, S / e^8, O / e^8) over the prefix keys [0, pre_n) for the suffix pass.
 struct PC_prefix_attn { uint64_t _p0; uint8_t* PB; float* A; uint64_t _p3, _p4; PrefixAttnArgs* a; uint64_t _p6; uint* META; kv_t* PRE_KV; };
-groupshared uint xa_qpos[AQ];
-groupshared float xa_qsink[AQ];
 [shader("compute")]
 [WaveSize(16)]
 [numthreads(TG, 1, 1)]
@@ -389,7 +513,21 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
     float M[2], S[2];
     [unroll] for (uint jj = 0; jj < 2; jj++) { M[jj] = xa_qsink[sgi + 16 * jj]; S[jj] = 2980.9579870417283f; }
     float* relb = (float*) (pc.PB + a.relbias_w);
-    xa_stage_q(qbase, HD, nq, tid);
+    // the Q tile to registers (staged once through xa_kv; SLM stays under a third of the Xe core's) and R for the table
+    XA q0, q1, q2, q3, q4, q5, q6, q7;
+    for (uint i = tid; i < AQ * (HD / 8); i += TG) {
+        const uint j = i / (HD / 8), c = i % (HD / 8);
+        xa_kv[i] = j < nq ? *((uint4*) (qbase + (uint64_t) j * HD + c * 8)) : uint4(0);
+    }
+    xa_stage_r(rbase, NREL, nq, tid);
+    GroupMemoryBarrierWithGroupSync();
+    {
+        const uint mq = sgi / 4;
+#define XA_QLD(N) q##N = xa_load_tg(__getAddress(xa_kv[(mq * 8) * (HD / 8) + (N * 16) / 8]), HD / 8);
+        XA_QLD(0) XA_QLD(1) XA_QLD(2) XA_QLD(3) XA_QLD(4) XA_QLD(5) XA_QLD(6) XA_QLD(7)
+#undef XA_QLD
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint kstart = 0;
     if (a.window > 0 && min_qp + 1u > a.window) {
         const uint vis_p0 = min_qp + 1u - a.window;
@@ -398,12 +536,15 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
     for (uint kc = kstart; kc < a.pre_n; kc += AK) {
         kv_t* kc0 = kbase + (uint64_t) kc * HD;
         kv_t* vc0 = vbase + (uint64_t) kc * HD;
-        xa_stage_kv(kc0, AK, tid);
-        GroupMemoryBarrierWithGroupSync();
-        xa_qk<AK>(sgi);
         const int kp0 = int(a.pre_p0 + kc);
         const int dlo = max(int(min_qp) - (kp0 + AK - 1), 0);
         const bool bias = dlo < EXT;
+        const bool gt = bias && small_spread;      // the table covers every row's distances (else a dot per score)
+        xa_stage_kv(kc0, AK, tid);
+        if (gt) xa_stage_b<AK>(relb, dlo, tid);
+        GroupMemoryBarrierWithGroupSync();
+        xa_qk_r(sgi, q0, q1, q2, q3, q4, q5, q6, q7);
+        if (gt) xa_gtable<AK, 2>(sgi, lane, -kp0, dlo);
         GroupMemoryBarrierWithGroupSync();
         const bool full_chunk = kc + AK <= a.pre_n;
         const bool fast = same_pos && full_chunk && (a.window == 0 || int(min_qp) - kp0 < (int) a.window) && (!bias || int(min_qp) - kp0 < EXT);
@@ -423,7 +564,7 @@ void k_attn_prefix_h(uniform PC_prefix_attn pc, uint3 gid : SV_GroupID, uint tid
                 sc[q] = xa_ss[j * AK + col] * ks[q];
                 const int d = int(xa_qpos[j]) - (kp0 + col);
                 const bool v = fast || (j < nq && kc + uint(col) < a.pre_n && d >= 0 && (a.window == 0 || d < (int) a.window));
-                if (bias && v && d >= 0 && d < EXT) sc[q] += xa_relbias(rbase + min(j, nq - 1u) * NREL, relb, d);
+                if (bias && v && d >= 0 && d < EXT) sc[q] += gt ? xa_gbias<AK>(j, col) : xa_relbias(rbase + min(j, nq - 1u) * NREL, relb, d);
                 if (!v) sc[q] = -INFINITY;
             }
             xa_softmax_row<AK>(j, sc, vs, lane, M[jj], S[jj]);

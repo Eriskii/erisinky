@@ -210,3 +210,17 @@ void k_st_mma_20(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_Grou
 void k_st_mma_11(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<1, 1>(pc, tid, gid); }
 [shader("compute")] [WaveSize(16)] [numthreads(TG, 1, 1)]
 void k_st_mma_10(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) { st_mma_ratio<1, 0>(pc, tid, gid); }
+
+// MMA precision: C = A (8x16) . B (16x16) of fp16 inputs (pc.x: A row-major then B column-major), fp32 C (row-major) to pc.out
+[shader("compute")]
+[WaveSize(16)]
+[numthreads(TG, 1, 1)]
+void k_st_mma_prec(uniform PCMma pc, uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) {
+    for (uint i = tid; i < 128 + 256; i += TG) st_mb[i] = pc.x[i];
+    GroupMemoryBarrierWithGroupSync();
+    if (tid >= 16) return;
+    StMA a = StMA.Load<linalg.CoopMatMatrixLayout.RowMajor>(__getAddress(st_mb[0]), 16u);
+    StMBl b = StMBl.Load<linalg.CoopMatMatrixLayout.ColumnMajor>(__getAddress(st_mb[128]), 16u);
+    StMC c = linalg.coopMatMulAdd<float, false>(a, b, StMC(0.0));
+    for (uint i = 0; i < 8; i++) pc.out[i * 16 + tid] = c[i];     // accumulator: lane = column, element i = row i
+}
