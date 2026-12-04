@@ -78,11 +78,14 @@ struct GraphApi {
     roots: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> c_int,      // cuGraphGetRootNodes(graph, nodes, &n)
     dependents: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> c_int, // cuGraphNodeGetDependentNodes(node, nodes, &n)
     node_type: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int,                    // cuGraphNodeGetType(node, &type); 0 = kernel
-    set_params: unsafe extern "C" fn(*mut c_void, *mut c_void, *const KernelNodeParams) -> c_int, // cuGraphExecKernelNodeSetParams(exec, node, params)
+    set_params: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> c_int, // cuGraphExecKernelNodeSetParams / hipGraphExecKernelNodeSetParams
 }
 /// CUDA_KERNEL_NODE_PARAMS (the first version of the struct, which the symbol without a version suffix takes)
 #[repr(C)]
 struct KernelNodeParams { func: *mut c_void, grid: [c_uint; 3], block: [c_uint; 3], shared: c_uint, params: *mut *mut c_void, extra: *mut *mut c_void }
+/// hipKernelNodeParams (HIP has a different field order from CUDA_KERNEL_NODE_PARAMS)
+#[repr(C)]
+struct HipKernelNodeParams { block: [c_uint; 3], extra: *mut *mut c_void, func: *mut c_void, grid: [c_uint; 3], params: *mut *mut c_void, shared: c_uint }
 /// What a kernel node of a recorded graph was last given: its bind block, then (blocks in x, y) and (z, threads per block)
 type NodeParams = [u64; NBUF + 7];
 /// A recorded command buffer: its launches as a graph, its kernel nodes in launch order with their parameters, and
@@ -201,6 +204,7 @@ pub struct CudaDrv {
     graph_tick: Cell<u64>,
     /// one CPU+GPU addressable allocation style: true = managed (unified) memory works on this device
     managed: bool,
+    shadows: std::sync::Mutex<HashMap<u64, (*mut u8, usize, bool)>>,
     pub(crate) stats: Cell<DrvStats>,
     _libs: Vec<Lib>,
 }
@@ -359,7 +363,7 @@ impl CudaDrv {
             let f: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> c_int = unsafe { std::mem::transmute(p) };
             unsafe { f(&mut cc.0, &mut cc.1, dev); }
         }
-        let mut d = Self::finish(v, api, ordinal, name, stream, vec![cu, rtc])?;
+        let mut d = Self::finish(v, api, ordinal, true, name, stream, vec![cu, rtc])?;
         d.cc = (cc.0 as u32, cc.1 as u32);
         Ok(d)
     }
@@ -402,7 +406,13 @@ impl CudaDrv {
                 (Ok(c), Ok(r), Ok(w)) if std::env::var("INK_NO_MARKS").is_err() => unsafe { Some((std::mem::transmute(c), std::mem::transmute(r), std::mem::transmute(w))) },
                 _ => None,
             },
-            graph: None,
+            graph: (|| -> Result<GraphApi, String> { unsafe { Ok(GraphApi {
+                begin: std::mem::transmute(hip.sym("hipStreamBeginCapture")?), end: std::mem::transmute(hip.sym("hipStreamEndCapture")?),
+                inst: std::mem::transmute(hip.sym("hipGraphInstantiateWithFlags")?), launch: std::mem::transmute(hip.sym("hipGraphLaunch")?),
+                destroy: std::mem::transmute(hip.sym("hipGraphDestroy")?), exec_destroy: std::mem::transmute(hip.sym("hipGraphExecDestroy")?),
+                roots: std::mem::transmute(hip.sym("hipGraphGetRootNodes")?), dependents: std::mem::transmute(hip.sym("hipGraphNodeGetDependentNodes")?),
+                node_type: std::mem::transmute(hip.sym("hipGraphNodeGetType")?), set_params: std::mem::transmute(hip.sym("hipGraphExecKernelNodeSetParams")?),
+            }) } })().ok(),
             launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
             rtc_create: sym!(r, FnRtcCreate, "hiprtcCreateProgram"),
             rtc_compile: sym!(r, FnRtcCompile, "hiprtcCompileProgram"),
@@ -425,12 +435,17 @@ impl CudaDrv {
         let name = unsafe { CStr::from_ptr(nb.as_ptr()) }.to_string_lossy().to_string();
         let mut stream: *mut c_void = std::ptr::null_mut();
         check(v, "hipStreamCreateWithFlags", unsafe { stream_create(&mut stream, 1) });
+        let mut concurrent: c_int = 0;
+        if let Ok(p) = hip.sym("hipDeviceGetAttribute") {
+            let f: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int = unsafe { std::mem::transmute(p) };
+            unsafe { let _ = f(&mut concurrent, 13, dev); } // hipDeviceAttributeConcurrentManagedAccess
+        }
         let mut libs = vec![hip];
         if let Some(r) = rtc { libs.push(r); }
-        Self::finish(v, api, ordinal, name, stream, libs)
+        Self::finish(v, api, ordinal, concurrent != 0, name, stream, libs)
     }
 
-    fn finish(vendor: Vendor, api: Api, ordinal: c_int, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
+    fn finish(vendor: Vendor, api: Api, ordinal: c_int, has_managed: bool, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
             vendor, api, ordinal, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
             lazy: std::env::var("INK_KERNEL_WHOLE").is_err(), lazy_libs: Default::default(), lazy_fns: Default::default(),
@@ -441,12 +456,13 @@ impl CudaDrv {
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             marks: Vec::new(), mark_seq: Cell::new(0), done_mark: Cell::new(0),
-            graph_on: std::env::var("INK_GRAPH").map_or(true, |v| v != "0"), graphs: Default::default(), graph_seen: Default::default(), graph_tick: Cell::new(0),
-            managed: true, stats: Default::default(), _libs: libs, cc: (0, 0),
+            graph_on: std::env::var("INK_GRAPH").map_or(vendor != Vendor::Hip, |v| v != "0"), graphs: Default::default(), graph_seen: Default::default(), graph_tick: Cell::new(0),
+            managed: true, shadows: std::sync::Mutex::new(HashMap::new()), stats: Default::default(), _libs: libs, cc: (0, 0),
         };
-        // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
-        // so it is only a switch for the probe below)
-        d.managed = std::env::var("INK_NO_MANAGED").is_err();
+        d.managed = has_managed && std::env::var("INK_NO_MANAGED").is_err();
+        if !d.managed {
+            eprintln!("[inkling] managed memory not VRAM-resident on this device: using VRAM + lazy host shadow for shared buffers");
+        }
         let (ctx, _) = d.alloc(CTX_WORDS * 4, BufKind::Device);
         d.ctx = ctx;
         let (ring, _) = d.alloc(RING_BYTES, BufKind::Device);
@@ -497,7 +513,7 @@ impl CudaDrv {
     pub fn alloc(&self, len: usize, kind: BufKind) -> (u64, *mut u8) {
         let mut p: u64 = 0;
         match kind {
-            BufKind::Shared => {
+            BufKind::Shared if self.managed => {
                 // managed (unified) memory: one address for the CPU and the GPU; pages move to the side that uses them
                 let rc = unsafe { (self.api.alloc_managed)(&mut p, len, 1) };
                 if rc != 0 { panic!("cannot allocate {} MiB of CPU+GPU shared memory (error {rc}){}", len >> 20, hint(self.vendor, rc)); }
@@ -529,7 +545,44 @@ impl CudaDrv {
         }
     }
 
+    pub fn shadow_contents(&self, dev: u64, len: usize) -> *mut u8 {
+        let mut map = self.shadows.lock().unwrap();
+        if let Some((host, s_len, dirty)) = map.get_mut(&dev) {
+            if !*dirty {
+                self.d2h(dev, unsafe { std::slice::from_raw_parts_mut(*host, *s_len) });
+                *dirty = true;
+            }
+            return *host;
+        }
+        let b = vec![0u8; len].into_boxed_slice();
+        let host = Box::into_raw(b) as *mut u8;
+        self.d2h(dev, unsafe { std::slice::from_raw_parts_mut(host, len) });
+        map.insert(dev, (host, len, true));
+        host
+    }
+
+    pub fn flush_shadows(&self) {
+        let dirty_list: Vec<(u64, *mut u8, usize)> = {
+            let mut map = self.shadows.lock().unwrap();
+            if map.is_empty() { return; }
+            let mut out = Vec::new();
+            for (&dev, (host, len, dirty)) in map.iter_mut() {
+                if *dirty {
+                    *dirty = false;
+                    out.push((dev, *host, *len));
+                }
+            }
+            out
+        };
+        for (dev, host, len) in dirty_list {
+            self.h2d(dev, unsafe { std::slice::from_raw_parts(host, len) });
+        }
+    }
+
     pub fn free(&self, dev: u64, _host: *mut u8, _len: usize, _kind: BufKind) {
+        if let Some((host, len, _)) = self.shadows.lock().unwrap().remove(&dev) {
+            unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(host, len))); }
+        }
         self.forget(dev);
         unsafe { (self.api.free)(dev); }
     }
@@ -1042,6 +1095,7 @@ impl CudaDrv {
     /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
     /// Returns the mark of these launches for `wait_mark` (0: none).
     pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) -> u64 {
+        self.flush_shadows();
         if launches.is_empty() { return 0; }
         if self.graph_on { if let Some(mark) = self.submit_graph(launches, blob) { return mark; } }
         const MAX: u32 = super::GRID_YZ_MAX;
@@ -1225,9 +1279,16 @@ impl CudaDrv {
                     if p != e.cache[k] {
                         e.cache[k] = p;
                         let mut params: [*mut c_void; 1] = [p.as_mut_ptr() as *mut c_void];
-                        let kp = KernelNodeParams { func: f as *mut c_void, grid: [p[NBUF + 5] as u32, (p[NBUF + 5] >> 32) as u32, p[NBUF + 6] as u32],
-                                                    block: [(p[NBUF + 6] >> 32) as u32, 1, 1], shared: 0, params: params.as_mut_ptr(), extra: std::ptr::null_mut() };
-                        check(self.vendor, "graph node update", unsafe { (api.set_params)(e.exec, e.nodes[k], &kp) });
+                        let grid = [p[NBUF + 5] as u32, (p[NBUF + 5] >> 32) as u32, p[NBUF + 6] as u32];
+                        let block = [(p[NBUF + 6] >> 32) as u32, 1, 1];
+                        let rc = if self.vendor == Vendor::Hip {
+                            let kp = HipKernelNodeParams { block, extra: std::ptr::null_mut(), func: f as *mut c_void, grid, params: params.as_mut_ptr(), shared: 0 };
+                            unsafe { (api.set_params)(e.exec, e.nodes[k], &kp as *const _ as *const c_void) }
+                        } else {
+                            let kp = KernelNodeParams { func: f as *mut c_void, grid, block, shared: 0, params: params.as_mut_ptr(), extra: std::ptr::null_mut() };
+                            unsafe { (api.set_params)(e.exec, e.nodes[k], &kp as *const _ as *const c_void) }
+                        };
+                        check(self.vendor, "graph node update", rc);
                         st.graph_updates += 1;
                     }
                 }

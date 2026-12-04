@@ -553,6 +553,10 @@ INK_FN float4 ink_ld4f(const float * p) {
     float4 r;
     asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
     return r;
+#elif defined(INK_HIP)
+    typedef float ink_f4_16 __attribute__((ext_vector_type(4), aligned(16)));
+    ink_f4_16 v = *(const ink_f4_16 *) p;
+    return float4(v[0], v[1], v[2], v[3]);
 #else
     return float4(p[0], p[1], p[2], p[3]);
 #endif
@@ -562,9 +566,20 @@ INK_FN uint4 ink_ld4u(const uint * p) {
     uint4 r;
     asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
+#elif defined(INK_HIP)
+    typedef uint ink_u4_16 __attribute__((ext_vector_type(4), aligned(16)));
+    ink_u4_16 v = *(const ink_u4_16 *) p;
+    return uint4(v[0], v[1], v[2], v[3]);
 #else
     return uint4(p[0], p[1], p[2], p[3]);
 #endif
+}
+
+INK_FN float ink_mul_add_nofma(float a, float b, float c) {
+#if defined(INK_HIP)
+    #pragma clang fp contract(off)
+#endif
+    return a * b + c;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -726,13 +741,64 @@ template <class V, int M, int N, int P> struct ink_coop {
 //   INK_MM_VARIANT 0: the generic loop for every shape.  1 (default): this function for the hot shape.
 //   INK_MM_R: rows that advance together (1, 2, 4, 8 or 16).
 #ifndef INK_MM_VARIANT
+#if defined(INK_HIP)
+#define INK_MM_VARIANT 2
+#else
 #define INK_MM_VARIANT 1
+#endif
 #endif
 #ifndef INK_MM_R
 #define INK_MM_R 4
 #endif
 template <class TA, class TB, class V>
 INK_FN void ink_mm_sg_16x64x32(const TA * xp, int lk, const TB * wp, V * acc, uint p) {
+#if defined(INK_HIP)
+    if constexpr (sizeof(TA) == 2 && sizeof(TB) == 2 && sizeof(V) == 4) {
+        typedef _Float16 ink_h2 __attribute__((ext_vector_type(2)));
+        ink_h2 x2[16];
+        if (lk >= 32) {
+            const ink_h2 * xp2 = (const ink_h2 *) (const void *) xp;
+            #pragma unroll
+            for (int k = 0; k < 16; k++) x2[k] = xp2[k];
+        } else {
+            const _Float16 * xh = (const _Float16 *) (const void *) xp;
+            #pragma unroll
+            for (int k = 0; k < 16; k++) {
+                const int i0 = k * 2;
+                x2[k] = ink_h2{ i0 < lk ? xh[i0] : (_Float16) 0.0f, i0 + 1 < lk ? xh[i0 + 1] : (_Float16) 0.0f };
+            }
+        }
+        const ink_h2 * w0 = (const ink_h2 *) (const void *) (wp + (p & 1u) * (16u * 32u));
+        #pragma unroll 1
+        for (int hf = 0; hf < 2; hf++) {
+            const ink_h2 * wb2 = w0 + hf * (32 * 16);
+            V * a = acc + hf * 16;
+            #pragma unroll 1
+            for (int g = 0; g < 16; g += INK_MM_R) {
+                float s[INK_MM_R];
+                #pragma unroll
+                for (int j = 0; j < INK_MM_R; j++) s[j] = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    const ink_h2 xk = x2[k];
+                    #pragma unroll
+                    for (int j = 0; j < INK_MM_R; j++) {
+                        const ink_h2 wv = wb2[(g + j) * 16 + k];
+#if defined(__AMDGCN_FEATURE_DOT2_INSTS__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
+                        s[j] = __builtin_amdgcn_fdot2(xk, wv, s[j], false);
+#else
+                        s[j] = fmaf((float) xk[0], (float) wv[0], s[j]);
+                        s[j] = fmaf((float) xk[1], (float) wv[1], s[j]);
+#endif
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < INK_MM_R; j++) a[g + j] = V((float) a[g + j] + s[j]);
+            }
+        }
+        return;
+    }
+#endif
     float x[32];        // (inputs past the end of a short last k-step are zeros and are not read)
     #pragma unroll
     for (int k = 0; k < 32; k++) x[k] = k < lk ? (float) xp[k] : 0.0f;
@@ -884,7 +950,13 @@ INK_FN void ink_mm_g_32x96x16(const TA * rrow, bool have, const TB * b, long lon
     for (int i = 0; i < 12; i++) {
         float s = 0.0f;
         #pragma unroll
-        for (int k = 0; k < 16; k++) s += r[k] * (float) b0[i * bs1 + k];
+        for (int k = 0; k < 16; k++) {
+#if defined(INK_HIP)
+            s = fmaf(r[k], (float) b0[i * bs1 + k], s);
+#else
+            s += r[k] * (float) b0[i * bs1 + k];
+#endif
+        }
         acc[i] = V(have ? s : 0.0f);
     }
 }
@@ -968,8 +1040,13 @@ template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> st
                 have = m;
             }
             float s = 0.0f;
+#if defined(INK_HIP)
+            if (TR) for (int k = 0; k < kk; k++) s = fmaf(row[k], (float) r.at(k, n), s);
+            else    for (int k = 0; k < kk; k++) s = fmaf(row[k], (float) r.at(n, k), s);
+#else
             if (TR) for (int k = 0; k < kk; k++) s += row[k] * (float) r.at(k, n);
             else    for (int k = 0; k < kk; k++) s += row[k] * (float) r.at(n, k);
+#endif
             c.v[i] = MODE == 0 ? V(s) : V((float) c.v[i] + s);
         }
     }

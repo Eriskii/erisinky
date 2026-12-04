@@ -1793,7 +1793,7 @@ kernel void k_ikv4_to_wht_compress(device const uchar * SRC [[buffer(3)]], const
     const float yk = AUX[24576u + hk * 16u + nk];
     const float yv = AUX[24576u + hv * 16u + nv];
     // the cartridge's rotation back (transform, then signs), its K mean, and the value as the fp16 the CPU decoder stores
-    const float xk = wht128_tg(yk, tid, sg, lane, sh) * AUX[head * HD + tid] + AUX[16384u + head * HD + tid];
+    const float xk = ink_mul_add_nofma(wht128_tg(yk, tid, sg, lane, sh), AUX[head * HD + tid], AUX[16384u + head * HD + tid]);
     const float xv = wht128_tg(yv, tid, sg, lane, sh) * AUX[8192u + head * HD + tid];
     const float k_raw = float(half(xk));
     const float v = float(half(xv));
@@ -1852,7 +1852,7 @@ kernel void k_ikv4_swa_to_fp16(device const uchar * SRC [[buffer(3)]], constant 
     const uint dch = (uint) dcp[0] | ((uint) dcp[1] << 8);
     // (a mean with exponent bits all set counts as 0, as in the CPU decoder's table)
     const float dc = ((dch & 0x7c00u) == 0x7c00u) ? 0.0f : float(as_type<half>((ushort) dch));
-    const float xk = wht128_tg(yk, tid, sg, lane, sh) * AUX[a.sign_off + head * HD + tid] + dc;
+    const float xk = ink_mul_add_nofma(wht128_tg(yk, tid, sg, lane, sh), AUX[a.sign_off + head * HD + tid], dc);
     const float xv = wht128_tg(yv, tid, sg, lane, sh) * AUX[a.sign_off + a.n_swa * NKV * HD + head * HD + tid];
     const ulong ring = (ulong) ((a.ring0 + i) % a.cap) * HD + tid;
     DST[(ulong) a.kb + (ulong) g * a.cap * HD + ring] = half(xk);

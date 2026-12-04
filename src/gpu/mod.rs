@@ -124,13 +124,20 @@ pub type Buf = Arc<BufInner>;
 
 impl MTLBuffer for BufInner {
     fn contents(&self) -> NonNull<c_void> {
-        if self.host.is_null() { panic!("contents() on a device-only buffer ({} bytes): use Gpu::read / Gpu::write", self.len); }
+        if self.kind == BufKind::Device { panic!("contents() on a device-only buffer ({} bytes): use Gpu::read / Gpu::write", self.len); }
         // (INK_GPU_HOST=1 reports how often the host took a pointer into a shared buffer: on a GPU with memory of its
         //  own every such use can move pages between host and device, so a count per token points at code to change)
         CONTENTS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // the CPU is about to look at memory that queued kernels may still write
         self.sh.sync();
-        NonNull::new(self.host as *mut c_void).unwrap()
+        if !self.host.is_null() {
+            return NonNull::new(self.host as *mut c_void).unwrap();
+        }
+        match &self.sh.drv {
+            Drv::Cuda(d) => NonNull::new(d.shadow_contents(self.dev, self.len) as *mut c_void).unwrap(),
+            #[cfg(feature = "emu")]
+            _ => unreachable!(),
+        }
     }
     fn length(&self) -> usize { self.len }
 }
@@ -457,7 +464,7 @@ impl Gpu {
 
     pub fn buffer_with(&self, data: &[u8]) -> Buf {
         let b = self.buffer(data.len());
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.host, data.len()); }
+        self.write(&b, 0, data);
         b
     }
 
@@ -481,7 +488,7 @@ impl Gpu {
         assert!(off + dst.len() <= b.len);
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
+            Drv::Cuda(d) => { d.flush_shadows(); d.d2h(b.dev + off as u64, dst); }
             #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
         }
@@ -494,7 +501,7 @@ impl Gpu {
         for s in segs { assert!(s.0 + s.2 <= b.len); }
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) => { let v: Vec<(u64, *const u8, usize)> = segs.iter().map(|s| (b.dev + s.0 as u64, s.1, s.2)).collect(); d.h2d_many(&v); }
+            Drv::Cuda(d) => { d.flush_shadows(); let v: Vec<(u64, *const u8, usize)> = segs.iter().map(|s| (b.dev + s.0 as u64, s.1, s.2)).collect(); d.h2d_many(&v); }
             #[cfg(feature = "emu")]
             _ => for s in segs { unsafe { std::ptr::copy_nonoverlapping(s.1, b.host.add(s.0), s.2) } },
         }
@@ -505,7 +512,7 @@ impl Gpu {
     pub fn read_done(&self, b: &Buf, off: usize, dst: &mut [u8]) {
         assert!(off + dst.len() <= b.len);
         match &self.sh.drv {
-            Drv::Cuda(d) => d.d2h(b.dev + off as u64, dst),
+            Drv::Cuda(d) => { d.flush_shadows(); d.d2h(b.dev + off as u64, dst); }
             #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
         }
@@ -515,7 +522,7 @@ impl Gpu {
         assert!(soff + len <= src.len && doff + len <= dst.len);
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) => d.d2d(dst.dev + doff as u64, src.dev + soff as u64, len),
+            Drv::Cuda(d) => { d.flush_shadows(); d.d2d(dst.dev + doff as u64, src.dev + soff as u64, len); }
             #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(src.host.add(soff), dst.host.add(doff), len) },
         }
@@ -526,7 +533,7 @@ impl Gpu {
         assert!(off + src.len() <= b.len);
         self.sh.sync();
         match &self.sh.drv {
-            Drv::Cuda(d) => d.h2d(b.dev + off as u64, src),
+            Drv::Cuda(d) => { d.flush_shadows(); d.h2d(b.dev + off as u64, src); }
             #[cfg(feature = "emu")]
             _ => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), b.host.add(off), src.len()) },
         }
