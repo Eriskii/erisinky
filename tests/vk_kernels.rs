@@ -446,3 +446,73 @@ fn bench_small_t() {
         println!("{line}");
     }
 }
+
+/// dev: build the pipelines named in INK_COMPILE (comma-separated) and nothing else, e.g. to read Mesa's per-shader
+/// statistics with INTEL_DEBUG=cs MESA_SHADER_CACHE_DISABLE=true
+#[test]
+#[ignore]
+fn compile_only() {
+    let g = Gpu::new("", &[]);
+    for name in std::env::var("INK_COMPILE").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        let p = g.pso(name);
+        let cb = g.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&p);
+        let a = g.buffer(64 << 20);   // zeroed: all-zero arguments keep every kernel in bounds
+        e.buf(&a, 0, 0); e.buf(&a, 0, 1); e.buf(&a, 0, 2); e.buf(&a, 0, 3); e.buf(&a, 0, 4); e.bytes(&[0u32; 64], 5);
+        e.buf(&a, 0, 6); e.buf(&a, 0, 7);
+        e.dispatch((1, 1, 1), std::env::var("INK_COMPILE_TG").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        println!("built {name}");
+    }
+}
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PostTokArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, n: u32, comb: u32, yd_off: u32, inv_off: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
+
+/// the post-conv (+ MoE combine) kernels on T = 2048 rows of E = 2304: originals vs k_post_tok, with GB/s of their traffic
+#[test]
+#[ignore]
+fn bench_post_tok() {
+    let g = Gpu::new("", &[]);
+    let (t, e_) = (2048usize, 2304usize);
+    // arena (floats): y [t][E] | res [t][E] | out [t][E] | yd half [8t][E] | inv [8t] ; PB: conv weights [E][4]; CS [E][3]
+    let (y, res, out, yd) = (0, t * e_, 2 * t * e_, 3 * t * e_);
+    let inv = yd + 8 * t * e_ / 2;
+    let a = g.buffer((inv + 8 * t + 4096) * 4);
+    unsafe {
+        let p = a.contents().as_ptr() as *mut u32;
+        let mut rng = Rng(4);
+        for i in 0..8 * t { *p.add(inv + i) = ((rng.next() as usize) % (8 * t)) as u32; }
+    }
+    let pb = g.buffer(e_ * 4 * 4 + 4096);
+    let cs = g.buffer(e_ * 3 * 4 + 4096);
+    let time = |name: &str, args: &[u8], grid: (usize, usize, usize), tg: usize| -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..6 {
+            best = best.min(run(&g, |e| {
+                e.pso(&g.pso(name)); e.buf(&pb, 0, 1); e.buf(&a, 0, 2); e.buf(&cs, 0, 4); e.bytes_slice(args, 5);
+                e.dispatch(grid, tg);
+            }));
+        }
+        best
+    };
+    let as_bytes = |p: *const u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) }.to_vec();
+    let cv = ConvBArgs { y_off: y as u32, ldy: e_ as u32, res_off: res as u32, out_off: out as u32, cs_off: 0, convw_off: 0, has_res: 1, pad: 0 };
+    let tpc = time("k_postconv_b", &as_bytes(&cv as *const _ as *const u8, 32), (e_ / 256, t, 1), 256);
+    let pt = PostTokArgs { y_off: y as u32, ldy: e_ as u32, res_off: res as u32, out_off: out as u32, has_res: 1, n: t as u32, ..Default::default() };
+    let tpt = time("k_post_tok", &as_bytes(&pt as *const _ as *const u8, 48), (e_ / 256, t.div_ceil(32), 1), 64);
+    let ca = MoeCombArgs { yd_off: yd as u32, inv_off: inv as u32, sel_off: 0, out_off: y as u32 };
+    let tcb = time("k_moe_comb_h", &as_bytes(&ca as *const _ as *const u8, 16), (t, e_.div_ceil(1024), 1), 256);
+    let ptc = PostTokArgs { comb: 1, yd_off: yd as u32, inv_off: inv as u32, ..pt };
+    let tptc = time("k_post_tok", &as_bytes(&ptc as *const _ as *const u8, 48), (e_ / 256, t.div_ceil(32), 1), 64);
+    let row = (e_ * 4) as f64;
+    let gbs = |bytes: f64, s: f64| bytes / s / 1e9;
+    println!("postconv: k_postconv_b {:.0} us ({:.0} GB/s) | k_post_tok {:.0} us ({:.0} GB/s)", tpc * 1e6, gbs(3.0 * row * t as f64, tpc), tpt * 1e6, gbs(3.0 * row * t as f64, tpt));
+    println!("comb+postconv: {:.0} + {:.0} us | fused k_post_tok {:.0} us ({:.0} GB/s of yd + res + out)", tcb * 1e6, tpc * 1e6, tptc * 1e6,
+             gbs((4.0 + 2.0) * row * t as f64, tptc));
+}

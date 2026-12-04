@@ -211,6 +211,15 @@ fn q4i() -> bool {
     static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *Q.get_or_init(|| cfg!(not(target_os = "macos")) && std::env::var_os("INK_NO_Q4I").is_none())
 }
+/// Vulkan: the fused / token-loop versions of small prefill kernels (shaders/xe_fuse.slang); INK_NO_FUSE=1: the originals
+fn fuse() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| cfg!(not(target_os = "macos")) && std::env::var_os("INK_NO_FUSE").is_none())
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PostTokArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, n: u32, comb: u32, yd_off: u32, inv_off: u32, pad: u32 }
+/// tokens per threadgroup of k_post_tok
+const PT_TOK: usize = 32;
 /// per path: (dense projections, MoE gate/up); INK_NO_Q4I_DENSE / INK_NO_Q4I_MOE turn one off (bisecting)
 fn q4i_paths() -> (bool, bool) {
     static Q: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -3830,7 +3839,11 @@ impl Engine {
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
         let cv = ConvBArgs { y_off: sh(b.wo_y, E), ldy: es, res_off: sh(vo(cur), E), out_off: sh(vo(mid), E), cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                              convw_off: l.attn_post_conv, has_res: (!block_start) as u32, pad: 0 };
-        self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
+        if fuse() {
+            let pt = PostTokArgs { y_off: cv.y_off, ldy: es, res_off: cv.res_off, out_off: cv.out_off, cs_off: cv.cs_off, convw_off: cv.convw_off,
+                                   has_res: cv.has_res, n: nn_, ..Default::default() };
+            self.go(e, C_WOPOST, "k_post_tok", &pt, (E / 256, n.div_ceil(PT_TOK), 1), 64);
+        } else { self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256); }
         let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         if block_start { blocks.push(cur); }
@@ -3940,7 +3953,10 @@ impl Engine {
         self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
-        if self.hgemm {
+        // Vulkan: the combine runs inside the FFN post-conv (k_post_tok) unless a MoE LoRA adds to ffn_y in between
+        let comb_fused = fuse() && self.hgemm && !self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
+        if comb_fused {
+        } else if self.hgemm {
             self.go(e, C_COMB2, "k_moe_comb_h", &ca, (n, E.div_ceil(1024), 1), 256);
             if let Some(p) = self.persona.borrow().as_ref() {
                 if p.has_moe_lora() {
@@ -3953,7 +3969,11 @@ impl Engine {
         let out = va.alloc(&live);
         let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                              convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };
-        self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
+        if fuse() {
+            let pt = PostTokArgs { y_off: cv.y_off, ldy: es, res_off: cv.res_off, out_off: cv.out_off, cs_off: cv.cs_off, convw_off: cv.convw_off,
+                                   has_res: 1, n: nn_, comb: comb_fused as u32, yd_off: b.yd, inv_off: b.inv, pad: 0 };
+            self.go(e, if comb_fused { C_COMB2 } else { C_FFNPOST }, "k_post_tok", &pt, (E / 256, n.div_ceil(PT_TOK), 1), 64);
+        } else { self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256); }
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         out
