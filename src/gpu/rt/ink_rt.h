@@ -575,12 +575,18 @@ INK_FN uint4 ink_ld4u(const uint * p) {
 #endif
 }
 
-INK_FN float ink_mul_add_nofma(float a, float b, float c) {
+// a * b + c that must give the bits of the CPU's separate multiply and add (the cartridge kernels: their result is
+// compared with the CPU decoder bit for bit). hiprtc (clang) contracts the two into one fused instruction unless
+// told not to. NVRTC and the emulator get the plain expression, as the kernels had it before this helper existed:
+// the mount on NVIDIA is bit-identical to the CPU decoder with it.
 #if defined(INK_HIP)
+INK_FN float ink_mul_add_nofma(float a, float b, float c) {
     #pragma clang fp contract(off)
-#endif
     return a * b + c;
 }
+#else
+#define ink_mul_add_nofma(a, b, c) ((a) * (b) + (c))
+#endif
 
 // ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the
