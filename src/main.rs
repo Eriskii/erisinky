@@ -31,6 +31,7 @@ commands:
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
+  check-fork        verify that a forked sparse session (a checkpoint) continues bit-identically to its source
   bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
@@ -1609,6 +1610,7 @@ fn main() {
         "fast-read-probe" => run_fast_read_probe(&o),
         "check-verify" => run_check_verify(&o),
         "bench-verify" => run_bench_verify(&o),
+        "check-fork" => run_check_fork(&o),
         "check-spec" => {
             o.dspark_on = true;
             ensure_dspark_if_enabled(&mut o);
@@ -3220,6 +3222,82 @@ fn run_bench_verify(o: &Opts) {
 /// Verifies 100% bit-exact greedy parity between non-speculative baseline and official DSpark
 /// (`dspark-intuit-mtp.safetensors`) on BOTH Dense FP16 AND Sparse 256K (`Kv256kPool`),
 /// plus validates lossless stochastic sampling (`temp=1.0, top_p=0.95, top_k=64`) and real `E[L]`.
+/// `check-fork`: a fork of a sparse session (`Kv256kPool::fork_session`) is a checkpoint. A session that continues
+/// from it must compute what the session it was taken from computed: the same logits, bit for bit. Three cases, each
+/// at a position inside a page and at a page boundary:
+///   1. the source generates; a fork taken before that generates the same;
+///   2. the same again after the source was released (the checkpoint outlives its sibling);
+///   3. more prompt tokens are appended to the checkpoint and it generates; a session that never forked and got the
+///      same calls gives the same.
+/// This is what a server needs to keep a conversation's prompt and discard the tokens it generated.
+fn run_check_fork(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(8192));
+    let tk = Tokenizer::load(&eng.g);
+    let n_gen = if o.n_set { o.n } else { 24 };
+    let body = if o.prompt.len() >= 4000 { o.prompt.clone() } else { std::fs::read_to_string("ref/long_prompt.txt").expect("ref/long_prompt.txt (or -f FILE with a long text)") };
+    let mut ptoks = tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>", true);
+    ptoks.extend(tk.encode(&body, false));
+    ptoks.extend(tk.encode("<|end_message|>", true));
+    let extra = tk.encode("<|message_model|><|content_text|>Noted.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now say the same in one sentence.<|end_message|>", true);
+    assert!(ptoks.len() >= 1200 && ptoks.len() + extra.len() + n_gen + 64 < 8192, "the prompt must have 1,200 to about 8,000 tokens (it has {})", ptoks.len());
+    let cfg = kv256k::Kv256kConfig {
+        max_active_batch: 3, max_ctx: 8192, page_toks: 64, kv_bits: 4, top_k_pages: 8,
+        use_centroids: true, use_wht2_sketch: true, use_tiered_swa: true, swa_inner_fp16: false, use_dc_mean: false,
+        duo: kv256k::DuoHeadConfig::all_retrieval(), max_mem_bytes: 4usize << 30, sum_pool_pages: 256, hot_full_pages: 160, chunk_cap: 256,
+    };
+    // (three slots: the source, the checkpoint and a fork of the checkpoint are alive at once in case 1)
+    let mut pool = kv256k::Kv256kPool::try_new(&eng, cfg).expect("init sparse pool");
+    // greedy decode of n tokens from a session whose next input token is `first`: the tokens and a hash of all logits
+    fn gen(pool: &mut kv256k::Kv256kPool, sess: &mut kv256k::Kv256kSession, first: u32, n: usize) -> (Vec<u32>, u64) {
+        let (mut out, mut h, mut cur) = (Vec::new(), 0xcbf29ce484222325u64, first);
+        for _ in 0..n {
+            sess.next_tok = cur;
+            let lg = pool.step_single_logits(sess).expect("step");
+            for x in &lg { h = (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+            cur = lg.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+            out.push(cur);
+        }
+        (out, h)
+    }
+    let mut all_ok = true;
+    let n_edge = (ptoks.len() - 1) / 64 * 64 + 1;       // the prompt without its last token ends at a page boundary
+    for (name, n) in [("inside a page", ptoks.len()), ("at a page boundary", n_edge)] {
+        let p = &ptoks[..n];
+        let (bulk, last) = (&p[..n - 1], p[n - 1]);
+        let mut src = kv256k::Kv256kSession::new(0);
+        pool.prefill_append_chunked(&mut src, bulk, 256).expect("prefill");
+        let t0 = std::time::Instant::now();
+        let mut ckpt = pool.fork_session(&src, 1).expect("fork");
+        let fork_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let a = gen(&mut pool, &mut src, last, n_gen);                 // the source goes on
+        let mut f1 = pool.fork_session(&ckpt, 2).expect("fork 2");
+        let b = gen(&mut pool, &mut f1, last, n_gen);                  // case 1: a fork of the checkpoint
+        pool.reset_session(&mut f1);
+        pool.reset_session(&mut src);
+        let mut f2 = pool.fork_session(&ckpt, 3).expect("fork 3");
+        let c = gen(&mut pool, &mut f2, last, n_gen);                  // case 2: after the source is gone
+        pool.reset_session(&mut f2);
+        // case 3: the next turn on the checkpoint itself, against a session that never forked
+        pool.prefill_append_chunked(&mut ckpt, std::slice::from_ref(&last), 256).expect("append");
+        pool.prefill_append_chunked(&mut ckpt, &extra[..extra.len() - 1], 256).expect("append");
+        let d = gen(&mut pool, &mut ckpt, extra[extra.len() - 1], n_gen);
+        pool.reset_session(&mut ckpt);
+        let mut fresh = kv256k::Kv256kSession::new(4);
+        pool.prefill_append_chunked(&mut fresh, bulk, 256).expect("prefill");
+        pool.prefill_append_chunked(&mut fresh, std::slice::from_ref(&last), 256).expect("append");
+        pool.prefill_append_chunked(&mut fresh, &extra[..extra.len() - 1], 256).expect("append");
+        let e = gen(&mut pool, &mut fresh, extra[extra.len() - 1], n_gen);
+        pool.reset_session(&mut fresh);
+        let ok = a == b && a == c && d == e;
+        all_ok &= ok;
+        println!("  [{name}: {} prompt tokens, {n_gen} generated, fork {fork_ms:.1} ms] fork = source: {} | after the source is released: {} | next turn = a session that never forked: {} | logit hashes {:016x} {:016x}",
+                 n - 1, a == b, a == c, d == e, a.1, d.1);
+        if !ok { println!("    tokens: source {:?}\n            fork   {:?}\n            later  {:?}\n            turn   {:?}\n            fresh  {:?}", &a.0[..a.0.len().min(8)], &b.0[..b.0.len().min(8)], &c.0[..c.0.len().min(8)], &d.0[..d.0.len().min(8)], &e.0[..e.0.len().min(8)]); }
+    }
+    println!("{}", if all_ok { "=== CHECK-FORK PASSED: every continuation is bit-identical ===" } else { "=== CHECK-FORK FAILED ===" });
+    if !all_ok { std::process::exit(1); }
+}
+
 fn run_check_spec(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx.max(4096));
     let tk = Tokenizer::load(&eng.g);
