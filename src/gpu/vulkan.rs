@@ -85,6 +85,33 @@ struct Frame {
     fence: vk::Fence,
     queries: vk::QueryPool,
     arena: Vec<(RawChunk, usize)>,
+    prof_q: vk::QueryPool,          // INK_VK_PROF: a timestamp after every dispatch (null when off)
+    prof_names: Vec<String>,        // kernel of each of those timestamps
+}
+
+/// INK_VK_PROF=1: time every dispatch (a timestamp after each one, which also serializes them) and accumulate per-kernel
+/// GPU time; `prof_dump` prints and resets the table
+fn prof() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("INK_VK_PROF").is_some())
+}
+const PROF_CAP: u32 = 4096;
+static PROF: Mutex<Vec<(String, f64, u64)>> = Mutex::new(Vec::new());
+
+/// print the per-kernel GPU time gathered since the last call (INK_VK_PROF) under `label`, then reset it; `per` divides
+/// the times (e.g. by the tokens processed)
+pub fn prof_dump(label: &str, per: usize) {
+    if !prof() { return; }
+    Dev::get().reclaim();
+    let mut t = std::mem::take(&mut *lock(&PROF));
+    t.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let total: f64 = t.iter().map(|e| e.1).sum();
+    let per = per.max(1) as f64;
+    eprintln!("[prof] {label}: {:.3} ms GPU per unit (/{per}), {} kernels", total * 1e3 / per, t.len());
+    for (name, sec, n) in &t {
+        eprintln!("[prof] {:6.2}% {:9.3} ms/unit {:7.1} calls/unit {:8.1} us/call  {name}",
+                  100.0 * sec / total, sec * 1e3 / per, *n as f64 / per, sec * 1e6 / *n as f64);
+    }
 }
 
 /// INK_VK_TRACE=1: log every dispatch (kernel, threadgroup size, slot addresses, grid) to stderr
@@ -389,20 +416,29 @@ impl Dev {
             let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
             let queries = self.device.create_query_pool(&vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP).query_count(2), None).expect("query pool");
-            Frame { pool, cb, fence, queries, arena: Vec::new() }
+            let prof_q = if prof() {
+                self.device.create_query_pool(&vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP).query_count(PROF_CAP), None).expect("query pool")
+            } else { vk::QueryPool::null() };
+            Frame { pool, cb, fence, queries, arena: Vec::new(), prof_q, prof_names: Vec::new() }
         }
     }
 
     /// a frame (pooled or new) whose command buffer is recording: full barrier (orders it after all earlier submissions to
     /// the queue) and the start timestamp written
     fn begin_frame(&self) -> Frame {
-        let f = lock(&self.frames).pop().unwrap_or_else(|| self.new_frame());
+        let mut f = lock(&self.frames).pop().unwrap_or_else(|| self.new_frame());
         unsafe {
             self.device.begin_command_buffer(f.cb, &vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin command buffer");
             self.device.cmd_reset_query_pool(f.cb, f.queries, 0, 2);
             self.full_barrier(f.cb);
             self.device.cmd_write_timestamp2(f.cb, vk::PipelineStageFlags2::TOP_OF_PIPE, f.queries, 0);
+            if prof() {
+                self.device.cmd_reset_query_pool(f.cb, f.prof_q, 0, PROF_CAP);
+                self.device.cmd_write_timestamp2(f.cb, vk::PipelineStageFlags2::ALL_COMMANDS, f.prof_q, 0);
+                f.prof_names.clear();
+            }
         }
         f
     }
@@ -421,7 +457,27 @@ impl Dev {
         }
     }
 
+    /// INK_VK_PROF: add a finished frame's dispatch times to the table (an unsubmitted frame's queries are not ready)
+    fn prof_take(&self, f: &mut Frame) {
+        let n = f.prof_names.len();
+        if n == 0 || !self.timestamps { return; }
+        let mut ts = vec![0u64; n + 1];
+        let ok = unsafe { self.device.get_query_pool_results(f.prof_q, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok();
+        let names = std::mem::take(&mut f.prof_names);
+        if !ok { return; }
+        let s = self.timestamp_ns * 1e-9;
+        let mut tab = lock(&PROF);
+        for (i, name) in names.into_iter().enumerate() {
+            let dt = ts[i + 1].saturating_sub(ts[i]) as f64 * s;
+            match tab.iter_mut().find(|e| e.0 == name) {
+                Some(e) => { e.1 += dt; e.2 += 1; }
+                None => tab.push((name, dt, 1)),
+            }
+        }
+    }
+
     fn recycle(&self, mut f: Frame) {
+        if prof() { self.prof_take(&mut f); }
         let ok = unsafe {
             self.device.reset_command_pool(f.pool, vk::CommandPoolResetFlags::empty()).is_ok()
                 && self.device.reset_fences(&[f.fence]).is_ok()
@@ -978,6 +1034,15 @@ impl Enc {
         self.st.borrow().pso.as_ref().is_some_and(|p| noop(p.name()))
     }
 
+    /// INK_VK_PROF: timestamp after the dispatch just recorded
+    fn prof_mark(&self) {
+        let mut fr = lock(&self.cmd.frame);
+        let f = fr.as_mut().unwrap();
+        if f.prof_names.len() + 1 >= PROF_CAP as usize { return; }
+        f.prof_names.push(self.st.borrow().pso.as_ref().unwrap().name().to_string());
+        unsafe { self.cmd.dev.device.cmd_write_timestamp2(f.cb, vk::PipelineStageFlags2::COMPUTE_SHADER, f.prof_q, f.prof_names.len() as u32) };
+    }
+
     #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
         if trace() { eprintln!("[vk]   grid {grid:?}"); }
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 || self.dropped() { return; }
@@ -986,6 +1051,7 @@ impl Enc {
         let d = &self.cmd.dev.device;
         if grid.0 <= m[0] && grid.1 <= m[1] && grid.2 <= m[2] {
             unsafe { d.cmd_dispatch(self.cmd.cb(), grid.0 as u32, grid.1 as u32, grid.2 as u32) };
+            if prof() { self.prof_mark(); }
             return;
         }
         for z in (0..grid.2).step_by(m[2]) {
@@ -996,6 +1062,7 @@ impl Enc {
                 }
             }
         }
+        if prof() { self.prof_mark(); }
     }
 
     /// grid size read on the GPU from 3 uint32 at `off` bytes into `b` (written by an earlier kernel of the same encoder)
@@ -1004,6 +1071,7 @@ impl Enc {
         self.prepare(tg);
         let (wb, woff) = b.window(off);
         unsafe { self.cmd.dev.device.cmd_dispatch_indirect(self.cmd.cb(), wb, woff) };
+        if prof() { self.prof_mark(); }
     }
 
     #[inline] pub fn barrier(&self) {

@@ -766,8 +766,11 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    gpu::prof_dump("warm-up", 1);
     let first = sess.prefill(&toks);
+    gpu::prof_dump("prefill, per prompt token", toks.len());
     sess.generate(first, n, &mut sampler, |_| true);
+    gpu::prof_dump("decode, per token", n);
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",

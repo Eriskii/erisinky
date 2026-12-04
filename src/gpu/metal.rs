@@ -123,3 +123,6 @@ impl Enc {
     #[inline] pub fn barrier(&self) { self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers); }
     pub fn end(self) { self.e.endEncoding(); }
 }
+
+/// per-kernel GPU timing is a Vulkan dev knob (INK_VK_PROF); Metal has Instruments
+pub fn prof_dump(_label: &str, _per: usize) {}

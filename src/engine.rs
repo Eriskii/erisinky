@@ -822,7 +822,7 @@ impl Engine {
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: TENSOR_OPS && std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: !TENSOR_OPS || (std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err()),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: std::cell::Cell::new(std::env::var("INK_SKIP_CLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)), n_pass_override: std::cell::Cell::new(N_PASS),
@@ -834,8 +834,12 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
+        if !TENSOR_OPS && (std::env::var("INK_NO_HGEMM").is_ok() || std::env::var("INK_NO_TENSOR").is_ok()) {
+            eprintln!("[inkling] INK_NO_HGEMM / INK_NO_TENSOR: the f32-activation fallback kernels are Metal-only; keeping the fp16 path");
+        }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
+        assert!(ok || TENSOR_OPS, "this GPU's cooperative-matrix accumulator layout is not the Xe one shaders/xe_*.slang were written for");
         eng.release_batch();
         if !ok {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");

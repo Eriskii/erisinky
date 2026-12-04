@@ -52,13 +52,25 @@
               fileset = lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
+                ./build.rs
                 ./src
                 ./assets
+                ./shaders
+                ./tests
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
+            # Vulkan backend (non-Apple): build.rs compiles shaders/ with slangc; ws_edit links LP64 CBLAS + LAPACK
+            nativeBuildInputs = lib.optionals (!isDarwin) [ pkgs.shader-slang ];
+            buildInputs = lib.optionals (!isDarwin) [
+              pkgs.blas
+              pkgs.lapack
+              pkgs.vulkan-loader
+            ];
+            # the tests need a GPU
+            doCheck = false;
             meta = {
-              description = "Hand-fused inference engine for Inkling 2 Mini";
+              description = "Hand-fused inference engine for Inkling 2 Mini (Metal on Apple Silicon, Vulkan on Intel Xe2/Xe3)";
               license = lib.licenses.gpl3Plus;
               mainProgram = "inkling";
             };
@@ -90,8 +102,9 @@
             meta.mainProgram = "ref_logits";
           };
         }
-        # The engine is Metal-only for now; Linux joins once the Vulkan backend lands.
-        // lib.optionalAttrs isDarwin { default = inkling; }
+        // {
+          default = inkling;
+        }
       );
 
       devShells = forAllSystems (
