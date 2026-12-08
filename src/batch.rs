@@ -884,7 +884,7 @@ impl<'a> BatchEngine<'a> {
             }
             e.barrier();
             if use_q4_dn {
-                e.buf(&self.eng.w, 0, 0);
+                self.eng.bind_w(e, ip);
             }
         }
     }
@@ -1044,7 +1044,21 @@ impl<'a> BatchEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of batched decode, read through the weights window that holds it.
     fn decode_layer(
+        &self, e: &Enc, b_len: usize, max_pos: usize, min_suf: usize,
+        slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
+    ) -> usize {
+        let eng = self.eng;
+        if ip < eng.w_split { return self.decode_layer_in_window(e, b_len, max_pos, min_suf, slot, ip, cur, blocks, msg, va, pinned); }
+        eng.bind_w(e, ip);
+        let r = self.decode_layer_in_window(e, b_len, max_pos, min_suf, slot, ip, cur, blocks, msg, va, pinned);
+        e.buf(&eng.w, 0, 0);
+        r
+    }
+
+    fn decode_layer_in_window(
         &self, e: &Enc, b_len: usize, max_pos: usize, min_suf: usize,
         slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
         msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
@@ -1587,7 +1601,20 @@ impl<'a> BatchEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of a packed batch prefill, read through the weights window that holds it.
     fn packed_layer(
+        &self, e: &Enc, t: usize, pm: &PackedMetaOffs, slot: usize, ip: usize, cur: usize,
+        blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
+    ) -> usize {
+        let eng = self.eng;
+        if ip < eng.w_split { return self.packed_layer_in_window(e, t, pm, slot, ip, cur, blocks, msg, va, pinned); }
+        eng.bind_w(e, ip);
+        let r = self.packed_layer_in_window(e, t, pm, slot, ip, cur, blocks, msg, va, pinned);
+        e.buf(&eng.w, 0, 0);
+        r
+    }
+
+    fn packed_layer_in_window(
         &self, e: &Enc, t: usize, pm: &PackedMetaOffs, slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
     ) -> usize {
@@ -2705,7 +2732,21 @@ impl<'a> BatchEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of batched speculative verification, read through the weights window that holds it.
     fn packed_spec_layer(
+        &self, e: &Enc, t: usize, pm: &PackedMetaOffs, slot: usize, ip: usize, cur: usize,
+        blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
+        scratch: &BatchSpecScratch, w: usize,
+    ) -> usize {
+        let eng = self.eng;
+        if ip < eng.w_split { return self.packed_spec_layer_in_window(e, t, pm, slot, ip, cur, blocks, msg, va, pinned, scratch, w); }
+        eng.bind_w(e, ip);
+        let r = self.packed_spec_layer_in_window(e, t, pm, slot, ip, cur, blocks, msg, va, pinned, scratch, w);
+        e.buf(&eng.w, 0, 0);
+        r
+    }
+
+    fn packed_spec_layer_in_window(
         &self, e: &Enc, t: usize, pm: &PackedMetaOffs, slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize],
         scratch: &BatchSpecScratch, w: usize,

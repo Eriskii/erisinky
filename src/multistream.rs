@@ -569,6 +569,7 @@ struct TensorInfo {
 
 impl MsAdapter {
     pub fn load(eng: &Engine, path: &str) -> Result<MsAdapter, String> {
+        eng.require_single_window("multi-stream adapters");
         let t0 = Instant::now();
         let raw = std::fs::read(path).map_err(|e| format!("read adapter {path}: {e}"))?;
         if raw.len() < 12 || &raw[0..8] != b"IMSA0001" {

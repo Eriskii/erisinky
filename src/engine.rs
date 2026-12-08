@@ -1023,7 +1023,7 @@ impl Engine {
                         pad0: 0, pad1: 0, pad2: 0,
                     };
                     e.pso(&self.gpu.pso("k_dn_alphaedit_z"));
-                    e.buf(&self.w, 0, 0);
+                    self.bind_w(&e, ip);
                     e.buf(v_safe_buf.as_ref().unwrap(), 0, 1);
                     e.buf(ae_z_buf.as_ref().unwrap(), 0, 2);
                     e.bytes(&za, 5);
@@ -1047,7 +1047,7 @@ impl Engine {
                 ae_eta_bits,
             };
             e.pso(&self.gpu.pso("k_repack_dn_to_q4"));
-            e.buf(&self.w, 0, 0);
+            self.bind_w(&e, ip);
             e.buf(dst_buf, 0, 1);
             e.buf(imat_buf.as_ref().unwrap_or(&self.ctr), 0, 2);
             e.buf(gain_buf.as_ref().unwrap_or(&self.ctr), 0, 3);
@@ -2383,6 +2383,7 @@ impl Engine {
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
     pub fn kbench(&self, name: &str, nr: usize, nsg: usize) -> f64 {
+        self.require_single_window("kernel benchmarks");
         #[repr(C)] #[derive(Clone, Copy)]
         struct BenchArgs { w_lo: u32, w_hi: u32, row_bytes: u32, nrows: u32, k: u32, x_off: u32, out_off: u32, pad: u32 }
         let rows = 8 * E; // 8 experts' worth of gate_up rows
@@ -2416,6 +2417,7 @@ impl Engine {
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
     pub fn kbench_down(&self, name: &str, rows_per_tg: usize, tg_threads: usize, only_type: u32) -> f64 {
+        self.require_single_window("kernel benchmarks");
         let ar = self.ar;
         // synthetic act + selection
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
@@ -2501,6 +2503,7 @@ impl Engine {
 
     /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
     pub fn kbench_moe(&self, which: &str, grid: (usize, usize), tgs: usize) -> f64 {
+        self.require_single_window("kernel benchmarks");
         let ar = self.ar;
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
         let mut best = 0.0f64;
@@ -2582,6 +2585,7 @@ impl Engine {
     /// dev: after a prefill of `t` tokens, re-run only the MoE GEMM kernels of every layer on the buffers of the last layer
     /// (real routing, gathered inputs already in place): (gate/up TFLOPs, down TFLOPs)
     pub fn kbench_moe_pf(&self, t: usize) -> (f64, f64) {
+        self.require_single_window("kernel benchmarks");
         let b = self.ba.get();
         let mut res = [0.0f64; 2];
         for which in 0..2 {
@@ -2640,6 +2644,7 @@ impl Engine {
     }
     /// precision-mode probe: TFLOPs of a tile-op variant and its error against the exact-accumulation variant (layer 0 wq, realistic x)
     pub fn kbench_mode(&self, name: &str, t: usize) -> (f64, f64, f64) {
+        self.require_single_window("kernel benchmarks");
         self.ensure_batch(self.chunk);
         let b = self.ba.get();
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
@@ -2706,6 +2711,7 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
+        self.require_single_window("kernel benchmarks");
         use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
                  self.gpu.dev.name(),
@@ -2837,6 +2843,25 @@ impl Engine {
     }
     pub(crate) fn act_buf(&self) -> std::cell::Ref<'_, Buf> {
         self.act.borrow()
+    }
+
+    /// The weights buffer holding layer `ip`'s tensors: window B for layers >= `w_split`, else `w`
+    /// (window A, which also holds the global tensors). See `plan_weight_windows`.
+    pub(crate) fn wbuf(&self, ip: usize) -> &Buf {
+        if ip >= self.w_split { self.w_b.as_ref().unwrap() } else { &self.w }
+    }
+
+    /// Bind layer `ip`'s weights window at buffer(0). Rebind `self.w` before touching global tensors.
+    pub(crate) fn bind_w(&self, e: &Enc, ip: usize) { e.buf(self.wbuf(ip), 0, 0); }
+
+    /// For modes that read layer weights through `self.w` alone: refuse to run when the weights are
+    /// split into two windows, rather than read layers >= `w_split` through the wrong buffer.
+    pub fn require_single_window(&self, mode: &str) {
+        if self.w_b.is_some() {
+            panic!("{mode} does not support split weights yet: this model file ({:.2} GiB) is bigger than the largest \
+                    Metal buffer on this Mac ({:.2} GiB). Use `run`, `chat`, `bench` or `batch`, or a Mac with more memory.",
+                   self.g.map_len as f64 / GIB, self.gpu.max_buffer_len() as f64 / GIB);
+        }
     }
 
     fn bind(&self, e: &Enc) {
@@ -3179,7 +3204,7 @@ impl Engine {
     fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         if ip < self.w_split { return self.layer_in_window(cx, pos, slot, ip, cur, blocks, msg, va, pinned); }
-        cx.e.buf(self.w_b.as_ref().unwrap(), 0, 0);
+        self.bind_w(&cx.e, ip);
         let r = self.layer_in_window(cx, pos, slot, ip, cur, blocks, msg, va, pinned);
         cx.e.buf(&self.w, 0, 0);
         r
@@ -3637,7 +3662,7 @@ impl Engine {
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         if ip < self.w_split { return self.layer_b_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, ts); }
-        e.buf(self.w_b.as_ref().unwrap(), 0, 0);
+        self.bind_w(e, ip);
         let r = self.layer_b_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, ts);
         e.buf(&self.w, 0, 0);
         r
@@ -4308,7 +4333,20 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of dense speculative verification, read through the weights window that holds it.
     fn layer_verify_dense(
+        &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
+        blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
+        pinned: &[usize], vb: &DenseVerifyBuf,
+    ) -> usize {
+        if ip < self.w_split { return self.layer_verify_dense_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, vb); }
+        self.bind_w(e, ip);
+        let r = self.layer_verify_dense_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, vb);
+        e.buf(&self.w, 0, 0);
+        r
+    }
+
+    fn layer_verify_dense_in_window(
         &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
         pinned: &[usize], vb: &DenseVerifyBuf,
@@ -4503,7 +4541,7 @@ impl Engine {
             e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
             e.barrier();
             if use_q4_dn {
-                e.buf(&self.w, 0, 0);
+                self.bind_w(e, ip);
             }
         }
 

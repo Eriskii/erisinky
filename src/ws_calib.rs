@@ -393,6 +393,7 @@ fn coordinate_distill_pb_scalars(
 
 /// Run full LoopCD-calibrated weight-space calibration (v2) across Tiers 1B, 2A, 3B, 4A, 4B, and 5!
 pub fn run_calibrate_loopcd(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, out_dir: &Path) -> Result<(), String> {
+    eng.require_single_window("weight-space calibration");
     let t_all = Instant::now();
     let seg_len = 512usize;
     let lcd_teacher_cfg = LoopCdCfg {
@@ -1238,6 +1239,7 @@ pub fn run_calibrate_loopcd(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, out_d
 /// to find the true `95–130+ tok/s` clean architecture (selective visit-skip, MoE-skip, 2P-Slot02,
 /// 2.17-pass global-only, and pass-differential MoE pruning)!
 pub fn run_probe_fast(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    eng.require_single_window("weight-space calibration");
     use crate::engine::{slot_of, LOOP_START};
     let t0 = Instant::now();
     let seg_len = 256usize;
@@ -1526,6 +1528,7 @@ fn build_reasoning_segments_calib(tk: &Tokenizer, seg_len: usize) -> (Vec<Vec<u3
 /// on prose + Rust + multi-turn EOS chat, then distills `Coda pb` IN-DISTRIBUTION under `WHTdnQ4 + Stage MoE`
 /// against 3-pass `LoopCD-Adaptive`, and calibrates `DSpark` (`fuse_alpha`, `step_temp`, `delta_h_bias`) directly to `WS2P-P0`!
 pub fn run_calibrate_ws2p_p0(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, out_dir: &Path) -> Result<(), String> {
+    eng.require_single_window("weight-space calibration");
     let t_all = Instant::now();
     let seg_len = 512usize;
     let lcd_teacher_cfg = LoopCdCfg {
