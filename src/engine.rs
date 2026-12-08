@@ -424,14 +424,15 @@ struct WeightWindows { split: usize, a_len: usize, b_start: usize }
 /// When the mapped file is bigger than the largest Metal buffer, find a layer `split` so that
 /// window A (file start .. `a_len`: global tensors and layers < split) and window B (`b_start` .. end:
 /// layers >= split) each fit in one buffer. Both windows wrap the same mmap, so no memory is copied.
-/// Returns `None` when one buffer is enough. Panics if no split works.
+/// Returns `None` when one buffer is enough (unless `INK_W_SPLIT` forces a split). Panics if no split works.
 fn plan_weight_windows(g: &Gguf, max_len: usize) -> Option<WeightWindows> {
     let page = 16384usize;
     let max_len = max_len / page * page;
-    if g.map_len <= max_len { return None; }
-    let span = |t: &crate::gguf::Tensor| (t.file_off as usize, (t.file_off + t.nbytes) as usize);
-    // INK_W_SPLIT=N forces the split at layer N (for testing: the output must not depend on it)
+    // INK_W_SPLIT=N forces the split at layer N, even when one buffer would do
+    // (for testing: the output must not depend on it)
     let forced: Option<usize> = std::env::var("INK_W_SPLIT").ok().and_then(|v| v.parse().ok());
+    if g.map_len <= max_len && forced.is_none() { return None; }
+    let span = |t: &crate::gguf::Tensor| (t.file_off as usize, (t.file_off + t.nbytes) as usize);
     for split in forced.map_or(1..N_PHYS, |s| s..s + 1) {
         let in_b = |t: &crate::gguf::Tensor| tensor_layer(&t.name).is_some_and(|l| l >= split);
         let a_end = g.tensors.values().filter(|t| !in_b(t)).map(|t| span(t).1).max().unwrap_or(0);
