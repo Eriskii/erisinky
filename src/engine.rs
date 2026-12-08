@@ -413,7 +413,56 @@ pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pu
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
     let rb = t.row_bytes();
-    QW { off: t.file_off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+    QW { off: t.file_off - weight_base(g, name), row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+}
+
+const GIB: f64 = 1073741824.0;
+
+#[derive(Clone, Copy)]
+struct WeightWindows { split: usize, a_len: usize, b_start: usize }
+
+/// When the mapped file is bigger than the largest Metal buffer, find a layer `split` so that
+/// window A (file start .. `a_len`: global tensors and layers < split) and window B (`b_start` .. end:
+/// layers >= split) each fit in one buffer. Both windows wrap the same mmap, so no memory is copied.
+/// Returns `None` when one buffer is enough (unless `INK_W_SPLIT` forces a split). Panics if no split works.
+fn plan_weight_windows(g: &Gguf, max_len: usize) -> Option<WeightWindows> {
+    let page = 16384usize;
+    let max_len = max_len / page * page;
+    // INK_W_SPLIT=N forces the split at layer N, even when one buffer would do
+    // (for testing: the output must not depend on it)
+    let forced: Option<usize> = std::env::var("INK_W_SPLIT").ok().and_then(|v| v.parse().ok());
+    if g.map_len <= max_len && forced.is_none() { return None; }
+    let span = |t: &crate::gguf::Tensor| (t.file_off as usize, (t.file_off + t.nbytes) as usize);
+    for split in forced.map_or(1..N_PHYS, |s| s..s + 1) {
+        let in_b = |t: &crate::gguf::Tensor| tensor_layer(&t.name).is_some_and(|l| l >= split);
+        let a_end = g.tensors.values().filter(|t| !in_b(t)).map(|t| span(t).1).max().unwrap_or(0);
+        let b_first = g.tensors.values().filter(|t| in_b(t)).map(|t| span(t).0).min().unwrap_or(g.map_len);
+        let a_len = a_end.div_ceil(page) * page;
+        let b_start = b_first / page * page;
+        if a_len <= max_len && g.map_len - b_start <= max_len {
+            // every tensor must lie entirely inside the window it is read through
+            for t in g.tensors.values() {
+                let (s, e) = span(t);
+                if in_b(t) { assert!(s >= b_start && e <= g.map_len, "tensor {} outside window B", t.name); }
+                else { assert!(e <= a_len, "tensor {} outside window A", t.name); }
+            }
+            return Some(WeightWindows { split, a_len, b_start });
+        }
+    }
+    panic!("weights ({:.2} GiB) cannot be split into two windows of at most {:.2} GiB", g.map_len as f64 / GIB, max_len as f64 / GIB);
+}
+
+/// The layer index of a `blk.N.*` tensor, `None` for global tensors.
+fn tensor_layer(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
+/// File offset of the weights window a tensor is read through: 0 for window A, `base` for window B.
+fn weight_base(g: &Gguf, name: &str) -> u64 {
+    match (g.rebase.get(), tensor_layer(name)) {
+        (Some((split, base)), Some(layer)) if layer >= split => base,
+        _ => 0,
+    }
 }
 
 pub struct Layer {
@@ -595,6 +644,9 @@ pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// Split weights (file bigger than one Metal buffer): `w` is window A (globals and layers
+    /// below `w_split`), `w_b` is window B (layers `w_split..`). Without a split, `w_split == N_PHYS`.
+    pub(crate) w_b: Option<Buf>, pub(crate) w_split: usize,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -681,7 +733,12 @@ impl Engine {
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
-        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let gpu = Gpu::new(&src, KERNELS);
+        // Before any qw(): decide whether the weights need two windows, so layer offsets get rebased.
+        let windows = plan_weight_windows(&g, gpu.max_buffer_len());
+        if let Some(wp) = windows { g.rebase.set(Some((wp.split, wp.b_start as u64))); }
+        let arch =match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
         assert_eq!(g.u(&a("embedding_length")) as usize, E);
@@ -763,10 +820,17 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
-        let gpu = Gpu::new(&src, KERNELS);
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
+        let (w, w_b, w_split) = match windows {
+            None => (gpu.buffer_nocopy(g.map, g.map_len), None, N_PHYS),
+            Some(wp) => {
+                eprintln!("weights: {:.2} GiB > max buffer {:.2} GiB, split in two windows: A = 0..{:.2} GiB (layers < {}), B = {:.2}..{:.2} GiB",
+                    g.map_len as f64 / GIB, gpu.max_buffer_len() as f64 / GIB, wp.a_len as f64 / GIB, wp.split,
+                    wp.b_start as f64 / GIB, g.map_len as f64 / GIB);
+                let b = gpu.buffer_nocopy(unsafe { g.map.add(wp.b_start) }, g.map_len - wp.b_start);
+                (gpu.buffer_nocopy(g.map, wp.a_len), Some(b), wp.split)
+            }
+        };
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
@@ -815,7 +879,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, w_b, w_split, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
@@ -960,7 +1024,7 @@ impl Engine {
                         pad0: 0, pad1: 0, pad2: 0,
                     };
                     e.pso(&self.gpu.pso("k_dn_alphaedit_z"));
-                    e.buf(&self.w, 0, 0);
+                    self.bind_w(&e, ip);
                     e.buf(v_safe_buf.as_ref().unwrap(), 0, 1);
                     e.buf(ae_z_buf.as_ref().unwrap(), 0, 2);
                     e.bytes(&za, 5);
@@ -984,7 +1048,7 @@ impl Engine {
                 ae_eta_bits,
             };
             e.pso(&self.gpu.pso("k_repack_dn_to_q4"));
-            e.buf(&self.w, 0, 0);
+            self.bind_w(&e, ip);
             e.buf(dst_buf, 0, 1);
             e.buf(imat_buf.as_ref().unwrap_or(&self.ctr), 0, 2);
             e.buf(gain_buf.as_ref().unwrap_or(&self.ctr), 0, 3);
@@ -2320,6 +2384,7 @@ impl Engine {
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
     pub fn kbench(&self, name: &str, nr: usize, nsg: usize) -> f64 {
+        self.require_single_window("kernel benchmarks");
         #[repr(C)] #[derive(Clone, Copy)]
         struct BenchArgs { w_lo: u32, w_hi: u32, row_bytes: u32, nrows: u32, k: u32, x_off: u32, out_off: u32, pad: u32 }
         let rows = 8 * E; // 8 experts' worth of gate_up rows
@@ -2353,6 +2418,7 @@ impl Engine {
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
     pub fn kbench_down(&self, name: &str, rows_per_tg: usize, tg_threads: usize, only_type: u32) -> f64 {
+        self.require_single_window("kernel benchmarks");
         let ar = self.ar;
         // synthetic act + selection
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
@@ -2438,6 +2504,7 @@ impl Engine {
 
     /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
     pub fn kbench_moe(&self, which: &str, grid: (usize, usize), tgs: usize) -> f64 {
+        self.require_single_window("kernel benchmarks");
         let ar = self.ar;
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
         let mut best = 0.0f64;
@@ -2519,6 +2586,7 @@ impl Engine {
     /// dev: after a prefill of `t` tokens, re-run only the MoE GEMM kernels of every layer on the buffers of the last layer
     /// (real routing, gathered inputs already in place): (gate/up TFLOPs, down TFLOPs)
     pub fn kbench_moe_pf(&self, t: usize) -> (f64, f64) {
+        self.require_single_window("kernel benchmarks");
         let b = self.ba.get();
         let mut res = [0.0f64; 2];
         for which in 0..2 {
@@ -2577,6 +2645,7 @@ impl Engine {
     }
     /// precision-mode probe: TFLOPs of a tile-op variant and its error against the exact-accumulation variant (layer 0 wq, realistic x)
     pub fn kbench_mode(&self, name: &str, t: usize) -> (f64, f64, f64) {
+        self.require_single_window("kernel benchmarks");
         self.ensure_batch(self.chunk);
         let b = self.ba.get();
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
@@ -2643,6 +2712,7 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
+        self.require_single_window("kernel benchmarks");
         use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
                  self.gpu.dev.name(),
@@ -2774,6 +2844,25 @@ impl Engine {
     }
     pub(crate) fn act_buf(&self) -> std::cell::Ref<'_, Buf> {
         self.act.borrow()
+    }
+
+    /// The weights buffer holding layer `ip`'s tensors: window B for layers >= `w_split`, else `w`
+    /// (window A, which also holds the global tensors). See `plan_weight_windows`.
+    pub(crate) fn wbuf(&self, ip: usize) -> &Buf {
+        if ip >= self.w_split { self.w_b.as_ref().unwrap() } else { &self.w }
+    }
+
+    /// Bind layer `ip`'s weights window at buffer(0). Rebind `self.w` before touching global tensors.
+    pub(crate) fn bind_w(&self, e: &Enc, ip: usize) { e.buf(self.wbuf(ip), 0, 0); }
+
+    /// For modes that read layer weights through `self.w` alone: refuse to run when the weights are
+    /// split into two windows, rather than read layers >= `w_split` through the wrong buffer.
+    pub fn require_single_window(&self, mode: &str) {
+        if self.w_b.is_some() {
+            panic!("{mode} does not support split weights yet: this model file ({:.2} GiB) is bigger than the largest \
+                    Metal buffer on this Mac ({:.2} GiB). Use `run`, `chat`, `bench` or `batch`, or a Mac with more memory.",
+                   self.g.map_len as f64 / GIB, self.gpu.max_buffer_len() as f64 / GIB);
+        }
     }
 
     fn bind(&self, e: &Enc) {
@@ -3112,7 +3201,17 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of a decode step, read through the weights window that holds it (see `plan_weight_windows`).
     fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+             msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
+        if ip < self.w_split { return self.layer_in_window(cx, pos, slot, ip, cur, blocks, msg, va, pinned); }
+        self.bind_w(&cx.e, ip);
+        let r = self.layer_in_window(cx, pos, slot, ip, cur, blocks, msg, va, pinned);
+        cx.e.buf(&self.w, 0, 0);
+        r
+    }
+
+    fn layer_in_window(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
@@ -3560,7 +3659,17 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of a prefill chunk, read through the weights window that holds it (see `plan_weight_windows`).
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
+        if ip < self.w_split { return self.layer_b_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, ts); }
+        self.bind_w(e, ip);
+        let r = self.layer_b_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, ts);
+        e.buf(&self.w, 0, 0);
+        r
+    }
+
+    fn layer_b_in_window(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
@@ -4225,7 +4334,20 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// One layer of dense speculative verification, read through the weights window that holds it.
     fn layer_verify_dense(
+        &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
+        blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
+        pinned: &[usize], vb: &DenseVerifyBuf,
+    ) -> usize {
+        if ip < self.w_split { return self.layer_verify_dense_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, vb); }
+        self.bind_w(e, ip);
+        let r = self.layer_verify_dense_in_window(e, p0, t, slot, ip, cur, blocks, msg, va, pinned, vb);
+        e.buf(&self.w, 0, 0);
+        r
+    }
+
+    fn layer_verify_dense_in_window(
         &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
         pinned: &[usize], vb: &DenseVerifyBuf,
@@ -4420,7 +4542,7 @@ impl Engine {
             e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 12) * 4, 64);
             e.barrier();
             if use_q4_dn {
-                e.buf(&self.w, 0, 0);
+                self.bind_w(e, ip);
             }
         }
 

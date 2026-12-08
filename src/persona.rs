@@ -298,6 +298,7 @@ impl PersonaAdapter {
     }
 
     pub fn load(eng: &Engine, path: &str) -> Result<Self, String> {
+        eng.require_single_window("persona adapters");
         let t0 = Instant::now();
         let raw = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
         if raw.len() < 12 || &raw[0..8] != b"ILOR0001" {

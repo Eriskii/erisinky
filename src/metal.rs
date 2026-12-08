@@ -70,6 +70,9 @@ impl Gpu {
         b
     }
 
+    /// The largest single buffer this device allows (13.3 GiB on a 24 GB M4 Pro).
+    pub fn max_buffer_len(&self) -> usize { self.dev.maxBufferLength() as usize }
+
     /// Wrap existing page-aligned memory (e.g. an mmapped model file) without copying.
     pub fn buffer_nocopy(&self, ptr: *mut u8, len: usize) -> Buf {
         unsafe {

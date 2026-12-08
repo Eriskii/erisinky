@@ -371,6 +371,7 @@ fn interior_page_range(off: u64, len: u64, page: usize, map_len: usize) -> Optio
 /// Call `madvise(..., MADV_DONTNEED)` on the mmapped GGUF ranges of all offloaded expert tensors (`gu` & `dn`).
 /// Returns the total byte span advised.
 pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 {
+    eng.require_single_window("the disk expert offloader");
     let page = os_page_size();
     let mut advised = 0u64;
     for (ip, &off) in offload_mask.iter().enumerate() {
@@ -397,6 +398,7 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
 /// Measure process physical footprint (`proc_pid_rusage`) AND exact mmap residency (`mincore`) split into
 /// pinned (dense + resident layers) vs offloaded expert tensors.
 pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
+    eng.require_single_window("the disk expert offloader");
     let phys_footprint_mib = unsafe {
         let mut ri: libc::rusage_info_v4 = std::mem::zeroed();
         let rc = libc::proc_pid_rusage(
@@ -748,6 +750,7 @@ pub struct DiskExpertLoader {
 
 impl DiskExpertLoader {
     pub fn compute_specs(eng: &Engine) -> ([LayerDiskSpec; N_PHYS], usize) {
+        eng.require_single_window("the disk expert offloader");
         let mut specs = [LayerDiskSpec {
             gu_file_off: 0,
             gu_expert_bytes: 0,
@@ -2802,6 +2805,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     assert!(eng.hgemm, "disk expert offloader requires the M5 fp16 tensor path (hgemm)");
+    eng.require_single_window("the disk expert offloader");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],

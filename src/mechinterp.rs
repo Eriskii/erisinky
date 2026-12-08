@@ -881,6 +881,7 @@ pub fn run_diag_mechinterp(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, only_4
 /// 3. Score-Degradation X-Ray (`3P Exact` vs `WS3P-Mass` vs `WS2P-P0` on Code-Logic vs ThinkExit vs Mid-Thought)
 /// 4. Live Causal Intervention Sweep (`0.00 ms` `exp_bias` dampening of localized overthinking experts vs prompt effort!)
 pub fn run_diag_think_compress(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    eng.require_single_window("mechinterp diagnostics");
     let t0 = Instant::now();
     println!("\n=========================================================================================================");
     println!("  DEEP MECHINTERP: THINKING COMPRESSION, EFFORT CIRCUIT & SCORE LOCALIZATION (`think-compress`)");
@@ -1524,6 +1525,7 @@ pub fn run_diag_think_compress(eng: &Engine, tk: &Tokenizer) -> Result<(), Strin
 /// Fast (~60s) Causal Mid-Network `L17` (Loop Exit -> Coda Entry!) Residual Effort Steering
 /// & Pure `d_eff` Effort-Expert `exp_bias` Sweep (`--subtest steer-coda`)!
 pub fn run_diag_steer_coda(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    eng.require_single_window("mechinterp diagnostics");
     let t0 = Instant::now();
     println!("\n=========================================================================================================");
     println!("  CAUSAL MECHINTERP: MID-NETWORK `L17` CODA-ENTRY EFFORT STEERING + PURE `d_eff` EFFORT-EXPERT `exp_bias`");
@@ -2050,6 +2052,7 @@ pub fn run_diag_dense_think(eng: &Engine, tk: &Tokenizer) -> Result<(), String> 
 /// thinking, saves `think_nocopy_l17.f32`, `think_nocopy_perp_l17.f32`, and `think_eff_exp_bias.f32` (`24x128` F32),
 /// and runs a loop-safe causal sweep on our 24/24 champion `WS3P-Mass`!
 pub fn run_diag_nocopy(eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+    eng.require_single_window("mechinterp diagnostics");
     let t0 = Instant::now();
     println!("\n=========================================================================================================");
     println!("  TARGETED ANTI-COPY / ANTI-DOUBLE-DRAFT (`v_nocopy_l17`) + `PureEffBias` LOOP-SAFE SWEEP ON `WS3P-Mass`");

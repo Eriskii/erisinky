@@ -1980,6 +1980,7 @@ fn pearson_corr(a: &[f32], b: &[f32]) -> f64 {
 // ============================================================================= 8. Experiment 4: GPU Kernel Verify & Benchmark
 
 fn run_experiment_4_gpu_verify_and_bench(eng: &Engine, master: &MasterBlock, lut: &[f32]) {
+    eng.require_single_window("the KV-sharing probe");
     println!("\n================================================================================");
     println!("EXPERIMENT 4: Fused GPU `k_attn_master_diff_b` Verification & B=64 Latency Bench");
     println!("================================================================================");

@@ -72,6 +72,9 @@ pub struct Gguf {
     pub file_len: usize,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
+    /// Split weights: `Some((split, base))` when the file is too big for one Metal buffer.
+    /// Tensors of layers >= `split` are read through a second buffer that starts at file offset `base`.
+    pub rebase: std::cell::Cell<Option<(usize, u64)>>,
 }
 
 unsafe impl Send for Gguf {}
@@ -161,7 +164,7 @@ impl Gguf {
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);
             tensors.insert(t.name.clone(), t);
         }
-        Ok(Gguf { file, map, map_len, file_len, kv, tensors })
+        Ok(Gguf { file, map, map_len, file_len, kv, tensors, rebase: std::cell::Cell::new(None) })
     }
 
     pub fn u(&self, k: &str) -> u64 {
