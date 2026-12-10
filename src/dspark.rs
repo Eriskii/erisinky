@@ -18,7 +18,8 @@ use crate::spec::{
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -39,6 +40,7 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_quant_bf16_q4",
     "k_ds_quant_fold_blk32_q4",
     "k_ds_quant_q6k_q4",
+    "k_ds_quant_q8_q4",
     "k_ds_gather_shortlist",
     "k_ds_copy_verify_toks",
     "k_ds_copy_tree_toks",
@@ -57,6 +59,8 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_base_logits_q6k",
     "k_ds_base_logits_q6k_4",
     "k_ds_base_logits_q6k_tc",
+    "k_ds_base_logits_q8",
+    "k_ds_base_logits_q8_4",
     "k_ds_markov_context",
     "k_ds_markov_gate_step",
     "k_ds_markov_gate_tree",
@@ -97,21 +101,21 @@ const DSPARK_KERNELS: &[&str] = &[
 
 // ----------------------------------------------------------------------------- Minimal Zero-Dep SafeTensors Reader
 #[derive(Clone, Debug)]
-struct StTensorInfo {
-    dtype: String,
-    shape: Vec<usize>,
+pub(crate) struct StTensorInfo {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
     start: usize,
     end: usize,
 }
 
-struct SafeTensorsFile {
+pub(crate) struct SafeTensorsFile {
     file: File,
     data_start: u64,
     tensors: HashMap<String, StTensorInfo>,
 }
 
 impl SafeTensorsFile {
-    fn open(path: &str) -> Result<Self, String> {
+    pub(crate) fn open(path: &str) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open safetensors {path}: {e}"))?;
         let mut len_buf = [0u8; 8];
         file.read_exact(&mut len_buf).map_err(|e| format!("read header len: {e}"))?;
@@ -126,7 +130,7 @@ impl SafeTensorsFile {
         Ok(Self { file, data_start: 8 + header_len as u64, tensors })
     }
 
-    fn read_bytes(&mut self, name: &str) -> Result<(StTensorInfo, Vec<u8>), String> {
+    pub(crate) fn read_bytes(&mut self, name: &str) -> Result<(StTensorInfo, Vec<u8>), String> {
         let info = self.tensors.get(name).ok_or_else(|| format!("missing safetensors key `{name}`"))?.clone();
         let len = info.end.checked_sub(info.start).ok_or_else(|| format!("bad offsets for `{name}`"))?;
         let mut buf = vec![0u8; len];
@@ -278,6 +282,35 @@ fn parse_safetensors_header(s: &str) -> Result<HashMap<String, StTensorInfo>, St
 #[inline]
 fn bf16_to_f32(u: u16) -> f32 { f32::from_bits((u as u32) << 16) }
 
+/// `(cos, sin)` per pair of the draft's NeoX RoPE (`k_ds_qk_norm_rope`: theta 1e6, pair `(i, i + HD/2)`) for an
+/// angle of `shift` positions.
+pub(crate) fn ds_rope_table(shift: i64) -> Vec<(f32, f32)> {
+    (0..HD / 2)
+        .map(|i| {
+            let ang = shift as f64 * 1.0e6f64.powf(-((2 * i) as f64) / HD as f64);
+            (ang.cos() as f32, ang.sin() as f32)
+        })
+        .collect()
+}
+
+/// One fp16 head row rotated by a `ds_rope_table`, as the kernel rotates it.
+pub(crate) fn ds_rope_rotate(row: &[u16], out: &mut [u16], rot: &[(f32, f32)]) {
+    let half = HD / 2;
+    for (j, &(c, s)) in rot.iter().enumerate() {
+        let (x1, x2) = (f16_to_f32(row[j]), f16_to_f32(row[j + half]));
+        out[j] = crate::kv_share::f32_to_f16(x1 * c - x2 * s);
+        out[j + half] = crate::kv_share::f32_to_f16(x2 * c + x1 * s);
+    }
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let e = ((h >> 10) & 31) as i32;
+    let m = (h & 1023) as f32;
+    if e == 0 { sg * m * 2f32.powi(-24) } else { sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+}
+
 #[inline]
 fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -400,6 +433,15 @@ struct DsShortlist {
     fold_bias: Buf,
 }
 
+/// What one sequence owns in the drafter besides the weights: its context K/V rings, its `f_rnn` row and how far it
+/// has ingested. The drafter holds one; `DSpark::swap_seq` trades it for another.
+pub struct DsSeq {
+    kv: Vec<Buf>,
+    frnn: Vec<u8>,
+    first_ingested_pos: usize,
+    ingested_pos: usize,
+}
+
 pub struct DSpark {
     psos: HashMap<String, Pso>,
     pub use_q8: bool,
@@ -465,6 +507,10 @@ pub struct DSpark {
     pub total_vram_bytes: usize,
     pub first_ingested_pos: usize,
     pub ingested_pos: usize,
+    /// `[4][ctx_chunk_cap][E]` f16 staging for `ingest_context_kv_host`, made on first use.
+    paste_stage: Option<Buf>,
+    /// `Some` while harvesting training shards (`crate::harvest`): every ingest and committed verify row is logged.
+    pub harvest: Option<Box<crate::harvest::Harvest>>,
 }
 
 impl DSpark {
@@ -655,6 +701,8 @@ impl DSpark {
 
             let cb = eng.gpu.cmd();
             let e = Enc::new(&cb);
+            let out_is_q8 = eng.output.ty == crate::gguf::T_Q8_0;
+            let k_bl = if out_is_q8 { "k_ds_base_logits_q8" } else { "k_ds_base_logits_q6k" };
             for blk in 0..(DS_RANK / 32) {
                 for sub in 0..4 {
                     let col0 = blk * 32 + sub * 8;
@@ -668,7 +716,7 @@ impl DSpark {
                         x_off: (col0 * E) as u32,
                         out_f32: 1,
                     };
-                    e.pso(&psos["k_ds_base_logits_q6k"]);
+                    e.pso(&psos[k_bl]);
                     e.buf(&eng.w, 0, 0);
                     e.buf(&cols_buf, 0, 1);
                     e.buf(&fold_tmp, sub * 8 * nv * 4, 2);
@@ -696,14 +744,14 @@ impl DSpark {
                 x_off: (DS_RANK * E) as u32,
                 out_f32: 1,
             };
-            e.pso(&psos["k_ds_base_logits_q6k"]);
+            e.pso(&psos[k_bl]);
             e.buf(&eng.w, 0, 0);
             e.buf(&cols_buf, 0, 1);
             e.buf(&fold_bias, 0, 2);
             e.bytes(&lb, 5);
             e.dispatch((nv.div_ceil(4), 1, 1), 128);
             if let Some((ref lqs, ref lsc)) = lm_q4 {
-                e.pso(&psos["k_ds_quant_q6k_q4"]);
+                e.pso(&psos[if out_is_q8 { "k_ds_quant_q8_q4" } else { "k_ds_quant_q6k_q4" }]);
                 e.buf(&eng.w, 0, 0);
                 e.buf(lqs, 0, 1);
                 e.buf(lsc, 0, 2);
@@ -776,12 +824,151 @@ impl DSpark {
             total_vram_bytes: total_vram,
             first_ingested_pos: usize::MAX,
             ingested_pos: 0,
+            paste_stage: None,
+            harvest: None,
         })
     }
 
     pub fn reset(&mut self) {
         self.first_ingested_pos = usize::MAX;
         self.ingested_pos = 0;
+    }
+
+    /// A fresh drafter context for another sequence: one context K/V ring per layer, sized as the drafter's own.
+    pub fn new_seq(&self, eng: &Engine) -> DsSeq {
+        DsSeq {
+            kv: self.layers.iter().map(|l| eng.gpu.buffer(l.kv_cache.length())).collect(),
+            frnn: vec![0; E * 2],
+            first_ingested_pos: usize::MAX,
+            ingested_pos: 0,
+        }
+    }
+
+    /// Trade the drafter's sequence state with `s`: the rings by pointer, the `f_rnn` row (`E` halves) by copy, the
+    /// ingest positions. Nothing may be in flight on the GPU.
+    pub fn swap_seq(&mut self, s: &mut DsSeq) {
+        assert_eq!(s.kv.len(), self.layers.len(), "swap_seq: not this drafter's DsSeq");
+        for (l, kv) in self.layers.iter_mut().zip(&mut s.kv) {
+            assert_eq!(kv.length(), l.kv_cache.length(), "swap_seq: ring size");
+            std::mem::swap(&mut l.kv_cache, kv);
+        }
+        let mine = self.frnn();
+        self.set_frnn(&s.frnn);
+        s.frnn = mine;
+        std::mem::swap(&mut self.first_ingested_pos, &mut s.first_ingested_pos);
+        std::mem::swap(&mut self.ingested_pos, &mut s.ingested_pos);
+    }
+
+    /// Make `dst` (a `new_seq` not in use) equal to `src`'s drafter context, or to the drafter's own when `src` is
+    /// `None` (its live rings, `f_rnn` row and ingest positions). The rings are copied whole by `b`, on the GPU: the
+    /// caller ends `b`, commits and waits before `dst` is used or the source changes. Returns the bytes `b` copies.
+    pub fn copy_seq(&self, src: Option<&DsSeq>, dst: &mut DsSeq, b: &ProtocolObject<dyn MTLBlitCommandEncoder>) -> usize {
+        assert_eq!(dst.kv.len(), self.layers.len(), "copy_seq: not this drafter's DsSeq");
+        let mut bytes = 0;
+        for (i, (l, to)) in self.layers.iter().zip(&dst.kv).enumerate() {
+            let from = src.map_or(&l.kv_cache, |s| &s.kv[i]);
+            assert_eq!(from.length(), to.length(), "copy_seq: ring size");
+            unsafe { b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(from, 0, to, 0, to.length()) };
+            bytes += to.length();
+        }
+        (dst.frnn, dst.first_ingested_pos, dst.ingested_pos) = match src {
+            Some(s) => (s.frnn.clone(), s.first_ingested_pos, s.ingested_pos),
+            None => (self.frnn(), self.first_ingested_pos, self.ingested_pos),
+        };
+        bytes
+    }
+
+    /// Draft-side state for an exact rewind: each context K/V ring that later positions can overwrite (a ring
+    /// smaller than `eng_ctx`, the engine's context length; the others stay empty), then the `f_rnn` row.
+    pub fn save_ctx(&self, eng_ctx: usize) -> Vec<Vec<u8>> {
+        let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() };
+        let mut out: Vec<Vec<u8>> =
+            self.layers.iter().map(|l| if l.ctx_cap < eng_ctx { g(&l.kv_cache) } else { Vec::new() }).collect();
+        let frnn = unsafe {
+            std::slice::from_raw_parts((self.act_h.contents().as_ptr() as *const u8).add(self.off_frnn * 2), E * 2)
+        };
+        out.push(frnn.to_vec());
+        out
+    }
+
+    /// Write back what `save_ctx` returned.
+    pub fn restore_ctx(&mut self, s: &[Vec<u8>]) {
+        assert_eq!(s.len(), self.layers.len() + 1, "restore_ctx: not a save_ctx result");
+        for (l, bytes) in self.layers.iter().zip(s) {
+            if !bytes.is_empty() {
+                assert_eq!(bytes.len(), l.kv_cache.length());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), l.kv_cache.contents().as_ptr() as *mut u8, bytes.len())
+                }
+            }
+        }
+        let frnn = &s[self.layers.len()];
+        assert_eq!(frnn.len(), E * 2);
+        unsafe {
+            let dst = (self.act_h.contents().as_ptr() as *mut u8).add(self.off_frnn * 2);
+            std::ptr::copy_nonoverlapping(frnn.as_ptr(), dst, frnn.len());
+        }
+    }
+
+    /// The `f_rnn` row (`E` halves, as bytes): the draft state from the last ingested token.
+    pub fn frnn(&self) -> Vec<u8> {
+        let src = unsafe { (self.act_h.contents().as_ptr() as *const u8).add(self.off_frnn * 2) };
+        unsafe { std::slice::from_raw_parts(src, E * 2) }.to_vec()
+    }
+
+    pub fn set_frnn(&mut self, frnn: &[u8]) {
+        assert_eq!(frnn.len(), E * 2);
+        unsafe {
+            let dst = (self.act_h.contents().as_ptr() as *mut u8).add(self.off_frnn * 2);
+            std::ptr::copy_nonoverlapping(frnn.as_ptr(), dst, frnn.len());
+        }
+    }
+
+    /// Each draft layer's context ring size in positions (the entry of `pos` sits at `pos % cap`).
+    pub fn ctx_caps(&self) -> Vec<usize> {
+        self.layers.iter().map(|l| l.ctx_cap).collect()
+    }
+
+    /// Context K/V of positions `[pos0, pos0 + n)` of `layer` (`n <= cap`), as `[2][NKV][n][HD]` halves.
+    pub fn read_ctx_rows(&self, layer: usize, pos0: usize, n: usize) -> Vec<u16> {
+        let l = &self.layers[layer];
+        assert!(n <= l.ctx_cap);
+        let src = l.kv_cache.contents().as_ptr() as *const u16;
+        let mut out = vec![0u16; 2 * NKV * n * HD];
+        for kv in 0..2 {
+            for h in 0..NKV {
+                for i in 0..n {
+                    let s = ((kv * NKV + h) * l.ctx_cap + (pos0 + i) % l.ctx_cap) * HD;
+                    let d = ((kv * NKV + h) * n + i) * HD;
+                    unsafe { std::ptr::copy_nonoverlapping(src.add(s), out.as_mut_ptr().add(d), HD) };
+                }
+            }
+        }
+        out
+    }
+
+    /// Write rows from `read_ctx_rows` at positions `[pos0, pos0 + n)`, `shift` positions from where they were read.
+    /// V is position-free. K was stored rotated by its position (`k_ds_qk_norm_rope`: NeoX pairs `(i, i + 64)`,
+    /// theta 1e6), so it is rotated on by `shift`.
+    pub fn write_ctx_rows_shifted(&mut self, layer: usize, pos0: usize, n: usize, rows: &[u16], shift: i64) {
+        let l = &self.layers[layer];
+        assert!(n <= l.ctx_cap && rows.len() == 2 * NKV * n * HD);
+        let rot = ds_rope_table(shift);
+        let dst = l.kv_cache.contents().as_ptr() as *mut u16;
+        for kv in 0..2 {
+            for h in 0..NKV {
+                for i in 0..n {
+                    let s = ((kv * NKV + h) * n + i) * HD;
+                    let d = ((kv * NKV + h) * l.ctx_cap + (pos0 + i) % l.ctx_cap) * HD;
+                    let out = unsafe { std::slice::from_raw_parts_mut(dst.add(d), HD) };
+                    if kv == 1 || shift == 0 {
+                        out.copy_from_slice(&rows[s..s + HD]);
+                    } else {
+                        ds_rope_rotate(&rows[s..s + HD], out, &rot);
+                    }
+                }
+            }
+        }
     }
 
     /// Build a 100% mathematically lossless draft-only vocabulary shortlist from an explicit list of token IDs.
@@ -907,7 +1094,7 @@ impl DSpark {
                 x_off: 0,
                 out_f32: 1,
             };
-            e.pso(&self.psos["k_ds_base_logits_q6k"]);
+            e.pso(&self.psos[if eng.output.ty == crate::gguf::T_Q8_0 { "k_ds_base_logits_q8" } else { "k_ds_base_logits_q6k" }]);
             e.buf(&eng.w, 0, 0);
             e.buf(&x_buf, 0, 1);
             e.buf(&delta_buf, 0, 2);
@@ -1006,6 +1193,9 @@ impl DSpark {
     ) {
         if n_toks == 0 { return; }
         assert!(n_toks <= self.ctx_chunk_cap, "encode_ingest_context_kv_chunk exceeds ctx_chunk_cap");
+        if let Some(h) = self.harvest.as_deref_mut() {
+            h.taps(taps, tap_stride, row_off..row_off + n_toks, p0);
+        }
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
             self.first_ingested_pos = p0;
         }
@@ -1078,6 +1268,9 @@ impl DSpark {
         let n_toks = path.len();
         if n_toks == 0 { return; }
         assert!(n_toks <= 8 && n_toks <= self.ctx_chunk_cap, "tree path exceeds 8 nodes");
+        if let Some(h) = self.harvest.as_deref_mut() {
+            h.taps(taps, tap_stride, path.iter().copied(), p0);
+        }
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
             self.first_ingested_pos = p0;
         }
@@ -1163,6 +1356,103 @@ impl DSpark {
             cb.waitUntilCompleted();
             done += chunk;
         }
+    }
+
+    /// `ingest_context_kv` of taps held in host memory (`[4][n_toks][E]` f16, a pasted block's), without `f_rnn`:
+    /// each chunk is copied into one reused chunk-sized staging buffer, so no block-sized buffer is made per call.
+    pub fn ingest_context_kv_host(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, p0: usize) {
+        self.ingest_context_kv_host_rows(eng, taps, n_toks, 0..n_toks, p0);
+    }
+
+    /// `ingest_context_kv_host` of rows `rows` of a block's `[4][n_toks][E]` taps, at positions `p0..`.
+    pub fn ingest_context_kv_host_rows(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, rows: std::ops::Range<usize>, p0: usize) {
+        self.ingest_host_rows(eng, taps, n_toks, rows, p0, false);
+    }
+
+    /// `ingest_context_kv_host_rows`, `f_rnn` from the last row when `frnn`.
+    fn ingest_host_rows(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, rows: std::ops::Range<usize>, p0: usize, frnn: bool) {
+        assert_eq!(taps.len(), 4 * n_toks * E, "ingest_context_kv_host: taps are [4][n_toks][E]");
+        assert!(rows.end <= n_toks, "ingest_context_kv_host_rows: rows past the block");
+        let (a, n_rows) = (rows.start, rows.len());
+        let cap = self.ctx_chunk_cap;
+        let stage = self.paste_stage.get_or_insert_with(|| eng.gpu.buffer(4 * cap * E * 2)).clone();
+        let dst = stage.contents().as_ptr() as *mut u16;
+        let mut done = 0usize;
+        while done < n_rows {
+            let t = (n_rows - done).min(cap);
+            // `[4][t][E]`: the tap stride is the chunk's own length, as `prefill_dense_append_with_dspark_taps` stages.
+            for tap in 0..4 {
+                unsafe { std::ptr::copy_nonoverlapping(taps.as_ptr().add((tap * n_toks + a + done) * E), dst.add(tap * t * E), t * E) };
+            }
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.encode_ingest_context_kv_chunk(&e, &stage, t, 0, t, p0 + done, frnn && done + t == n_rows);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            done += t;
+        }
+    }
+
+    /// `--dump-draft` of `harvest-dspark`: what this drafter drafts at each of `anchors` (ascending, in `1..=l`) from a
+    /// shard's own inputs, as the trainer's model sees them: context K/V from `taps[0..p0)` (`[4][l][E]` f16), `f_rnn`
+    /// from `p0 - 1`, anchor `toks[p0]`, `k` steps, each fed the drafter's own previous draft. Rows are ingested in
+    /// order and a draft never writes the context rings, so one pass serves every anchor. The drafter's sequence state
+    /// is overwritten (`reset` first). Per anchor and step: the drafted id, then its top 64 (ids, post-softcap logits)
+    /// from the stochastic path's merge of the top 8 per group (compare by id; the greedy path keeps no logits). With
+    /// `top_p` at 1e-6 the sampler keeps only the top entry, so the draft is the argmax, as the greedy path drafts.
+    pub fn replay_drafts(&mut self, eng: &Engine, taps: &[u16], l: usize, toks: &[u32], anchors: &[usize], k: usize) -> Vec<(Vec<u32>, Vec<u32>, Vec<f32>)> {
+        assert!((1..=DS_MAX_SPEC).contains(&k), "replay_drafts: k in 1..={DS_MAX_SPEC}");
+        assert!(anchors.windows(2).all(|w| w[0] < w[1]) && anchors.first().map_or(true, |&a| a >= 1) && anchors.last().map_or(true, |&a| a <= l));
+        let harvest = self.harvest.take();
+        let top_p = std::mem::replace(&mut self.draft_top_p, 0.0);
+        self.reset();
+        let mut rng = 1u64;
+        let mut out = Vec::with_capacity(anchors.len());
+        let mut at = 0usize;
+        for &p0 in anchors {
+            self.ingest_host_rows(eng, taps, l, at..p0, at, true);
+            at = p0;
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.encode_draft(eng, &e, p0, toks[p0], k, 1.0, 1e-6, 64, &mut rng);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let (mut ids, mut tids, mut tvals) = (vec![0u32; k], vec![0u32; k * 64], vec![0f32; k * 64]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.draft_out_buf.contents().as_ptr() as *const u32, ids.as_mut_ptr(), k);
+                std::ptr::copy_nonoverlapping(self.topk_i.contents().as_ptr() as *const u32, tids.as_mut_ptr(), k * 64);
+                std::ptr::copy_nonoverlapping(self.topk_v.contents().as_ptr() as *const f32, tvals.as_mut_ptr(), k * 64);
+            }
+            out.push((ids, tids, tvals));
+        }
+        self.draft_top_p = top_p;
+        self.harvest = harvest;
+        out
+    }
+
+    /// Per position of `pos` (the last `ctx_cap` of them, all a ring keeps): an FNV-1a hash of its context K/V rows,
+    /// every layer, K and V, each group. For checks. GPU idle.
+    pub fn ctx_kv_row_hashes(&self, pos: std::ops::Range<usize>) -> Vec<u64> {
+        let cap = self.layers.iter().map(|l| l.ctx_cap).min().unwrap_or(0);
+        (pos.start.max(pos.end.saturating_sub(cap))..pos.end)
+            .map(|p| {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for l in &self.layers {
+                    let src = unsafe { std::slice::from_raw_parts(l.kv_cache.contents().as_ptr() as *const u8, l.kv_cache.length()) };
+                    for kv in 0..2 {
+                        for g in 0..NKV {
+                            let o = ((kv * NKV + g) * l.ctx_cap + p % l.ctx_cap) * HD * 2;
+                            for &b in &src[o..o + HD * 2] {
+                                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                            }
+                        }
+                    }
+                }
+                h
+            })
+            .collect()
     }
 
     /// Shared DSpark 3-layer transformer block + `base_logits[n_slices]` + `ctx_rnn[n_slices]` encoder.
@@ -1365,7 +1655,14 @@ impl DSpark {
                 x_off: hidden1_off as u32,
                 out_f32: 0,
             };
-            if n_slices <= 4 {
+            if eng.output.ty == crate::gguf::T_Q8_0 {
+                e.pso(&self.psos[if n_slices <= 4 { "k_ds_base_logits_q8_4" } else { "k_ds_base_logits_q8" }]);
+                e.buf(&eng.w, 0, 0);
+                e.buf(&self.act_h, 0, 1);
+                e.buf(&self.base_logits, 0, 2);
+                e.bytes(&ba, 5);
+                e.dispatch((nv.div_ceil(4), 1, 1), 128);
+            } else if n_slices <= 4 {
                 e.pso(&self.psos["k_ds_base_logits_q6k_4"]);
                 e.buf(&eng.w, 0, 0);
                 e.buf(&self.act_h, 0, 1);
@@ -1753,6 +2050,7 @@ pub struct AdaptiveK {
     pub ema_acc: f64,
     pub ema_trials: f64,
     pub ver_scale: f64,
+    pub b1_ms_ema: f64,
     pub steps: usize,
 }
 
@@ -1766,15 +2064,17 @@ impl AdaptiveK {
             ema_acc: 4.0 * alpha_0,
             ema_trials: 4.0,
             ver_scale: 1.0,
+            b1_ms_ema: 0.0,
             steps: 0,
         }
     }
 
     #[inline]
     fn prior_ver_ms(&self, t: usize) -> f64 {
-        // Exact piecewise measured M5 Pro verify curves (capturing the <4> -> <8> kernel cliff at T=5!)
-        const SPARSE_MS: [f64; 9] = [0.0, 22.0, 27.3, 31.3, 34.5, 43.2, 47.2, 50.0, 52.8];
-        const DENSE_MS: [f64; 9] = [0.0, 20.0, 23.5, 27.6, 31.2, 39.0, 42.5, 45.0, 47.0];
+        // Post-64433da measured fused verify curves (M5 Max 3L reference; `ver_scale` adapts linearly
+        // across chips, quants, and 3L/4L/5L loop counts without the obsolete T=4->5 MoE cliff).
+        const SPARSE_MS: [f64; 9] = [0.0, 16.5, 19.1, 21.9, 24.4, 26.9, 29.5, 32.0, 34.5];
+        const DENSE_MS: [f64; 9] = [0.0, 14.0, 16.1, 18.8, 21.1, 23.0, 25.0, 26.9, 28.8];
         let idx = t.clamp(1, 8);
         if self.is_sparse { SPARSE_MS[idx] } else { DENSE_MS[idx] }
     }
@@ -1782,11 +2082,11 @@ impl AdaptiveK {
     #[inline]
     fn est_draft_ms(&self, k: usize) -> f64 {
         if self.is_sparse {
-            let per_k = if self.greedy { 0.22 } else { 0.24 };
-            2.65 + per_k * (k as f64)
+            let per_k = if self.greedy { 0.23 } else { 0.26 };
+            (if self.greedy { 2.10 } else { 2.35 }) + per_k * (k as f64)
         } else {
-            let per_k = if self.greedy { 0.18 } else { 0.20 };
-            2.20 + per_k * (k as f64)
+            let per_k = if self.greedy { 0.19 } else { 0.20 };
+            (if self.greedy { 1.80 } else { 2.20 }) + per_k * (k as f64)
         }
     }
 
@@ -1812,7 +2112,8 @@ impl AdaptiveK {
     }
 
     /// Dense-aware variant: returns `0` (direct `B=1` `encode_step_with_taps` burst + periodic probe)
-    /// when `steps >= 3` and open-ended prose acceptance drops below the Dense MoE `K=1` break-even.
+    /// when `steps >= 3` and open-ended prose acceptance drops below the Dense `B=1` break-even.
+    /// Uses live observed `B=1` latency when available, otherwise scales the `11.2 ms` reference by `ver_scale`.
     pub fn choose_k_or_zero(&self, max_k: usize) -> usize {
         let k_spec = self.choose_k(max_k);
         if self.is_sparse || self.steps < 3 {
@@ -1821,8 +2122,21 @@ impl AdaptiveK {
         let a = self.alpha_ema.clamp(0.15, 0.96);
         let e_len = (1.0 - a.powi((k_spec + 1) as i32)) / (1.0 - a);
         let spec_tps = e_len / (self.ver_scale * self.prior_ver_ms(k_spec + 1) + self.est_draft_ms(k_spec));
-        let b1_tps = 1.0 / 15.6;
-        if spec_tps < b1_tps * 0.96 { 0 } else { k_spec }
+        let b1_ms = if self.b1_ms_ema > 1.0 { self.b1_ms_ema } else { self.ver_scale * 11.2 };
+        // Account for amortized ~2% burst-end DSpark tap-ingest overhead so K=0 only triggers on a strict net win.
+        let b1_tps = 1.0 / (b1_ms * 1.02);
+        if spec_tps < b1_tps * 0.98 { 0 } else { k_spec }
+    }
+
+    /// Record a live `B=1` direct decode step latency (`K=0` fast path) for self-calibrating break-even.
+    pub fn observe_b1(&mut self, b1_ms: f64) {
+        if b1_ms > 1.0 && b1_ms < 200.0 {
+            self.b1_ms_ema = if self.b1_ms_ema > 1.0 {
+                0.85 * self.b1_ms_ema + 0.15 * b1_ms
+            } else {
+                b1_ms
+            };
+        }
     }
 
     /// Update smoothed acceptance survival using exact unbiased geometric MLE sufficient statistics
@@ -1843,6 +2157,355 @@ impl AdaptiveK {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum L17Event {
+    #[default]
+    None,
+    DropTo3L,
+    SpikeTo4L,
+    WhiteboardSwap,
+    GracefulFinish,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct L17CtrlCfg {
+    pub drop_delta: f32,
+    pub spike_delta: f32,
+    pub basin_cos: f32,
+    pub min_wave_toks: usize,
+    pub max_wave_toks: usize,
+    pub wave_allowed: bool,
+    pub hb_interval: usize,
+    pub hb_toks: usize,
+}
+
+pub struct L17CtrlState {
+    pub ema_delta: f32,
+    pub ema_fast: [f32; 288],
+    pub ema_slow: [f32; 288],
+    pub ema_inited: bool,
+    pub stay_toks: usize,
+    pub wave_think_toks: usize,
+    pub low_cert_streak: usize,
+    pub gray_stall_toks: usize,
+    pub gray_or_stall_3l: usize,
+    pub basin_lock_toks: usize,
+    pub in_heartbeat: bool,
+    pub in_think: bool,
+    pub dyn_ring: [bool; 64],
+    pub dyn_ring_pos: usize,
+    pub dyn_think_seen: usize,
+    pub dyn_scale: f32,
+    pub last_basin_cos: f32,
+    pub last_lm_frac: f32,
+    pub diag_bucket: usize,
+    pub n_drops: usize,
+    pub n_spikes: usize,
+    pub n_hb_ret: usize,
+    pub n_hb_pro: usize,
+}
+
+impl Default for L17CtrlState {
+    fn default() -> Self {
+        Self {
+            ema_delta: 0.0,
+            ema_fast: [0.0; 288],
+            ema_slow: [0.0; 288],
+            ema_inited: false,
+            stay_toks: 0,
+            wave_think_toks: 0,
+            low_cert_streak: 0,
+            gray_stall_toks: 0,
+            gray_or_stall_3l: 0,
+            basin_lock_toks: 0,
+            in_heartbeat: false,
+            in_think: false,
+            dyn_ring: [false; 64],
+            dyn_ring_pos: 0,
+            dyn_think_seen: 0,
+            dyn_scale: 0.0,
+            last_basin_cos: 0.0,
+            last_lm_frac: 0.0,
+            diag_bucket: 0,
+            n_drops: 0,
+            n_spikes: 0,
+            n_hb_ret: 0,
+            n_hb_pro: 0,
+        }
+    }
+}
+
+impl L17CtrlState {
+    pub fn reset_wave(&mut self) {
+        let (nd, ns, nhr, nhp) = (self.n_drops, self.n_spikes, self.n_hb_ret, self.n_hb_pro);
+        *self = Self::default();
+        self.n_drops = nd;
+        self.n_spikes = ns;
+        self.n_hb_ret = nhr;
+        self.n_hb_pro = nhp;
+    }
+    pub fn on_depth_switch(&mut self) {
+        self.stay_toks = 0;
+        self.ema_delta = 0.0;
+    }
+    pub fn on_fresh_tool(&mut self) {
+        self.low_cert_streak = 0;
+        self.gray_stall_toks = 0;
+        self.gray_or_stall_3l = 0;
+        self.in_heartbeat = false;
+    }
+}
+
+/// Whether a think-steer config steers at all (coda or dyn_think).
+pub fn think_steer_on(cfg: &crate::engine::ThinkSteerCfg) -> bool {
+    (cfg.scale.abs() > 1e-6 || (cfg.dyn_mode && cfg.extend_scale.abs() > 1e-6)) && cfg.think_id != 0
+}
+
+/// dyn_think's low-margin mark of a token: its verify row's top-2 logits are within 2.
+pub fn low_margin(row: &TopKLogits) -> bool {
+    row.k >= 2 && (row.vals[0] - row.vals[1]) < 2.0
+}
+
+/// The dyn_think state `generate_spec_dense_varloop` carries (the `L17CtrlState` fields `in_think`, `dyn_*`). One
+/// implementation of its updates, used by that loop and by the multi-sequence decode (`api::step_many`).
+#[derive(Clone, Copy)]
+pub struct DynThink {
+    pub in_think: bool,
+    pub ring: [bool; 64],
+    pub ring_pos: usize,
+    pub seen: usize,
+    pub scale: f32,
+}
+
+impl DynThink {
+    /// The state at the start of a generation from `anchor`: `lst`'s, or empty without one.
+    pub fn start(lst: Option<&L17CtrlState>, cfg: &crate::engine::ThinkSteerCfg, anchor: u32) -> Self {
+        match lst {
+            Some(l) => Self {
+                in_think: l.in_think || (cfg.think_id != 0 && anchor == cfg.think_id),
+                ring: l.dyn_ring,
+                ring_pos: l.dyn_ring_pos,
+                seen: l.dyn_think_seen,
+                scale: l.dyn_scale,
+            },
+            None => Self {
+                in_think: think_steer_on(cfg) && anchor == cfg.think_id,
+                ring: [false; 64],
+                ring_pos: 0,
+                seen: 0,
+                scale: 0.0,
+            },
+        }
+    }
+
+    pub fn store(&self, lst: &mut L17CtrlState) {
+        lst.in_think = self.in_think;
+        lst.dyn_ring = self.ring;
+        lst.dyn_ring_pos = self.ring_pos;
+        lst.dyn_think_seen = self.seen;
+        lst.dyn_scale = self.scale;
+    }
+
+    /// One emitted token. `l17`: an `L17CtrlState` is carried, so the markers and the ring are tracked without
+    /// steering, and the ring outside dyn mode.
+    pub fn observe(&mut self, cfg: &crate::engine::ThinkSteerCfg, l17: bool, tok: u32, low_m: bool) {
+        if !think_steer_on(cfg) && !l17 {
+            return;
+        }
+        if cfg.think_id != 0 && tok == cfg.think_id {
+            *self = Self { in_think: true, ring: [false; 64], ring_pos: 0, seen: 0, scale: 0.0 };
+        } else if (cfg.end_msg_id != 0 && tok == cfg.end_msg_id) || (cfg.text_id != 0 && tok == cfg.text_id) {
+            self.in_think = false;
+            self.scale = 0.0;
+        } else if self.in_think && (cfg.dyn_mode || l17) {
+            self.ring[self.ring_pos] = low_m;
+            self.ring_pos = (self.ring_pos + 1) & 63;
+            self.seen += 1;
+        }
+    }
+
+    /// After a step's tokens: dyn mode sets the scale from the share of low-margin tokens in the last 64.
+    pub fn retune(&mut self, cfg: &crate::engine::ThinkSteerCfg) {
+        if think_steer_on(cfg) && cfg.dyn_mode && self.in_think && self.seen >= 192 {
+            let low_cnt = self.ring.iter().filter(|&&b| b).count();
+            let lm_frac = low_cnt as f32 / 64.0;
+            self.scale = if lm_frac < 0.04 {
+                cfg.scale
+            } else if lm_frac > 0.14 {
+                cfg.extend_scale
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// The scale of the next verify; `go`: the generation goes on (the next verify is not past a stop).
+    pub fn steer(&self, cfg: &crate::engine::ThinkSteerCfg, go: bool) -> f32 {
+        if !(self.in_think && go) {
+            0.0
+        } else if cfg.dyn_mode {
+            self.scale
+        } else {
+            cfg.scale
+        }
+    }
+}
+
+/// Sessions riding along main's `generate_spec_dense_varloop` (`api::Inkling::step_ride`). Every verify block holds
+/// main's rows first (anchor and drafts, so its taps and top-64 rows sit where the single verify puts them), then one
+/// row per active rider (those under no hook first, then each hook's together): the rider's next token at its own position, under its own adapter hook or none (main's rows
+/// under none; the engine holds no hook). Each rider accepts its one token per step as `step_many` does (greedy its top id; sampled from its row's
+/// top 64 with its own RNG), with dyn_think per rider; its row is committed with main's next commit. A rider stops
+/// after `keep` returns false or at its `max` tokens (the anchor counted); from then on main's blocks go without it,
+/// and with no rider left they are main's single verify.
+pub struct Ride<'a> {
+    seqs: Vec<&'a crate::engine::SeqState>,
+    hooks: Vec<Option<&'a crate::persona::PersonaHook>>,
+    max: Vec<usize>,
+    /// Per rider: the next position to verify (its token is in place there).
+    pos: Vec<usize>,
+    /// Per rider: tokens emitted, the anchor first; `out[r][..fed[r]]` are fed.
+    pub out: Vec<Vec<u32>>,
+    pub fed: Vec<usize>,
+    done: Vec<bool>,
+    /// The riders of the block on the GPU or just read, in block order after main's `w` rows (committed next).
+    rows: Vec<usize>,
+    w: usize,
+    pub rngs: Vec<u64>,
+    /// Think steering on: each rider's dyn_think state.
+    pub think: Option<(crate::engine::ThinkSteerCfg, Vec<DynThink>)>,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    keep: &'a mut dyn FnMut(usize, u32) -> bool,
+}
+
+impl<'a> Ride<'a> {
+    /// Riders `starts[r]` = (first position, anchor, most tokens counting the anchor), each cache holding `p0 + max + 1`
+    /// positions with its verify buffers. The anchors are emitted here (`keep`), as `generate` emits its own first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        seqs: Vec<&'a crate::engine::SeqState>,
+        hooks: Vec<Option<&'a crate::persona::PersonaHook>>,
+        starts: &[(usize, u32, usize)],
+        rngs: Vec<u64>,
+        think: Option<(crate::engine::ThinkSteerCfg, Vec<DynThink>)>,
+        temp: f32,
+        top_p: f32,
+        top_k: usize,
+        keep: &'a mut dyn FnMut(usize, u32) -> bool,
+    ) -> Self {
+        let n = seqs.len();
+        assert!(n == hooks.len() && n == starts.len() && n == rngs.len(), "ride: one hook, start and RNG per rider");
+        for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
+            st.set_tokens(p0, &[a]);
+        }
+        let done = starts.iter().enumerate().map(|(r, &(_, a, m))| !keep(r, a) || m <= 1).collect();
+        Ride {
+            seqs,
+            hooks,
+            max: starts.iter().map(|s| s.2).collect(),
+            pos: starts.iter().map(|s| s.0).collect(),
+            out: starts.iter().map(|s| vec![s.1]).collect(),
+            fed: vec![0; n],
+            done,
+            rows: Vec::new(),
+            w: 0,
+            rngs,
+            think,
+            temp,
+            top_p,
+            top_k,
+            keep,
+        }
+    }
+
+    /// Main's dense verify of `t` rows at `p0` (the engine's sequence) with every active rider's row after them; with
+    /// none, exactly main's single verify.
+    fn encode_verify(&mut self, eng: &Engine, e: &Enc, p0: usize, t: usize) {
+        assert!(self.rows.is_empty(), "ride: the last block's riders are committed before the next verify");
+        // riders under no hook first, in main's group (main runs under none), then each hook's riders together in the
+        // order the hooks first appear: one row group per hook, whose hook stages the multi verify runs once
+        let active: Vec<usize> = (0..self.seqs.len()).filter(|&r| !self.done[r]).collect();
+        let same = |q: usize, h: &crate::persona::PersonaHook| self.hooks[q].is_some_and(|g| std::ptr::eq(g, h));
+        let mut rows: Vec<usize> = active.iter().copied().filter(|&r| self.hooks[r].is_none()).collect();
+        for &r in &active {
+            let Some(h) = self.hooks[r] else { continue };
+            if !rows.iter().any(|&q| same(q, h)) {
+                rows.extend(active.iter().copied().filter(|&q| same(q, h)));
+            }
+        }
+        self.rows = rows;
+        self.w = t;
+        if self.rows.is_empty() {
+            return eng.encode_verify_tokens_dense(e, p0, t, true);
+        }
+        if let Some((cfg, dts)) = &self.think {
+            // main's rows keep the scale its loop set
+            let mut sc = eng.think_steer_scales.get();
+            for (a, &r) in self.rows.iter().enumerate() {
+                sc[t + a] = dts[r].steer(cfg, true);
+            }
+            eng.think_steer_scales.set(sc);
+        }
+        let mut jobs = vec![(&eng.seq, p0, t)];
+        jobs.extend(self.rows.iter().map(|&r| (self.seqs[r], self.pos[r], 1)));
+        // main under no adapter: `step_ride` refuses while the engine holds one
+        let mut hooks = vec![None];
+        hooks.extend(self.rows.iter().map(|&r| self.hooks[r]));
+        eng.encode_verify_tokens_dense_multi_hooks(e, &jobs, &hooks, true);
+    }
+
+    /// After the block's wait: each rider's token from its row, its next position's token set, its stop checked.
+    fn accept(&mut self, eng: &Engine) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let top = eng.read_verify_topk(self.w + self.rows.len());
+        let softcap = eng.effective_decode_softcap();
+        let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
+        for (a, &r) in self.rows.iter().enumerate() {
+            let row = &top[self.w + a];
+            let tok = if self.temp <= 0.0 {
+                row.ids[0]
+            } else {
+                let o = verify_draft_topk_with_policy_masked(
+                    std::slice::from_ref(row), &no_draft, self.temp, self.top_p, self.top_k, softcap, AcceptPolicy::exact(), 0, &mut self.rngs[r],
+                );
+                o.next_token
+            };
+            self.seqs[r].set_tokens(self.pos[r] + 1, &[tok]);
+            self.out[r].push(tok);
+            if let Some((cfg, dts)) = self.think.as_mut() {
+                dts[r].observe(cfg, true, tok, low_margin(row));
+            }
+            if !(self.keep)(r, tok) || self.out[r].len() >= self.max[r] {
+                self.done[r] = true;
+            }
+            if let Some((cfg, dts)) = self.think.as_mut() {
+                dts[r].retune(cfg);
+            }
+        }
+    }
+
+    /// Commit the last block's rider rows (each its one verified row), beside main's commit.
+    fn encode_commit(&mut self, eng: &Engine, e: &Enc) {
+        for r in std::mem::take(&mut self.rows) {
+            eng.encode_commit_verify_dense_seq(e, self.seqs[r], self.pos[r], 1);
+            self.pos[r] += 1;
+            self.fed[r] += 1;
+        }
+    }
+}
+
+/// Main's verify of `t` rows at `p0`: its single verify, or with riders the ride's block.
+fn encode_verify_main(eng: &Engine, e: &Enc, p0: usize, t: usize, ride: Option<&mut Ride>) {
+    match ride {
+        Some(r) => r.encode_verify(eng, e, p0, t),
+        None => eng.encode_verify_tokens_dense(e, p0, t, true),
+    }
+}
+
 // ----------------------------------------------------------------------------- Lossless Speculative Decoding Drivers
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
@@ -1860,6 +2523,14 @@ pub struct SpecStats {
     pub end_pos: usize,
     /// Final emitted token sitting uncommitted right at `end_pos` (ready to be passed as `pending` on the next turn).
     pub pending_tok: Option<u32>,
+    /// Number of uncertain tokens escalated from `min_l` to `max_l` (under `emargin` Floodgates mode).
+    pub escalated_steps: usize,
+    /// Zero-cost logit-margin & entropy uncertainty telemetry from DSpark's `cur_top64`.
+    pub low_margin_toks: usize,
+    pub margin_toks: usize,
+    pub sum_entropy: f64,
+    pub probe_escalated: bool,
+    pub l17_event: L17Event,
 }
 
 impl SpecStats {
@@ -1889,20 +2560,47 @@ pub fn prefill_dense_append_with_dspark(
     top_k: usize,
     rng: &mut u64,
 ) -> Option<u32> {
+    prefill_dense_append_with_dspark_taps(eng, dspark, p0, ptoks, logits_end, temp, top_p, top_k, rng, None)
+}
+
+/// Same as `prefill_dense_append_with_dspark`, optionally copying the 4 captured target taps
+/// (`[4][ptoks.len()][E]` in f16) into `taps_out` so a Zero-RoPE `.ikv` block can later be
+/// pasted at a new position with exact DSpark RoPE context KV re-ingestion!
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_dense_append_with_dspark_taps(
+    eng: &Engine,
+    dspark: &mut DSpark,
+    p0: usize,
+    ptoks: &[u32],
+    logits_end: bool,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+    mut taps_out: Option<&mut Vec<u16>>,
+) -> Option<u32> {
     if ptoks.is_empty() {
         return None;
     }
-    let end = p0 + ptoks.len();
+    let total = ptoks.len();
+    let end = p0 + total;
     eng.reserve(end + 64, p0 > 0);
     let chunk_cap = eng.chunk.min(256);
     eng.ensure_batch(chunk_cap);
     eng.set_tokens(p0, ptoks);
+    if let Some(h) = dspark.harvest.as_deref_mut() {
+        h.depth(p0..end, eng.n_pass_override.get().clamp(1, eng.max_passes));
+    }
     let taps_buf = eng.gpu.buffer(4 * chunk_cap * E * 2);
+    if let Some(ref mut out) = taps_out {
+        out.clear();
+        out.resize(4 * total * E, 0u16);
+    }
 
     let mut cur = 0usize;
-    while cur < ptoks.len() {
-        let t = (ptoks.len() - cur).min(chunk_cap);
-        let is_last = cur + t == ptoks.len();
+    while cur < total {
+        let t = (total - cur).min(chunk_cap);
+        let is_last = cur + t == total;
         let cb = eng.gpu.cmd();
         eng.encode_prefill_with_taps(
             &cb,
@@ -1914,6 +2612,18 @@ pub fn prefill_dense_append_with_dspark(
         );
         cb.commit();
         cb.waitUntilCompleted();
+        if let Some(ref mut out) = taps_out {
+            let src = taps_buf.contents().as_ptr() as *const u16;
+            for tap in 0..4usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(tap * t * E),
+                        out.as_mut_ptr().add((tap * total + cur) * E),
+                        t * E,
+                    );
+                }
+            }
+        }
         dspark.ingest_context_kv(eng, &taps_buf, t, 0, t, p0 + cur, logits_end && is_last);
         cur += t;
     }
@@ -1953,6 +2663,33 @@ pub fn prefill_dense_with_dspark(
 pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     eng: &Engine,
     dspark: &mut DSpark,
+    sam: Option<&mut DualSamDrafter>,
+    p0: usize,
+    anchor_tok: u32,
+    max_new_toks: usize,
+    n_spec: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+    on_token: F,
+) -> (Vec<u32>, SpecStats) {
+    generate_spec_dense_varloop(
+        eng, dspark, sam, p0, anchor_tok, max_new_toks, n_spec,
+        temp, top_p, top_k, rng, None, None, None, None, on_token,
+    )
+}
+
+/// VarLoop-aware Dense speculative generation:
+/// - `emargin_cfg = Some((min_l, max_l, margin_thr))`: verifies batches at `min_l` and escalates only uncertain tokens to `max_l`.
+/// - `probe_cfg = Some((early_toks, max_probe_toks, max_low_margin_frac))`: fast shallow probe that sets `stats.probe_escalated = true`
+///   and stops early whenever uncertainty spikes or generation exceeds `max_probe_toks` (zero KV poisoning!).
+/// - `ride = Some(..)`: riders take one row each in every verify block after main's (`Ride`); fixed `n_spec` only, no
+///   `emargin_cfg` or `probe_cfg` (the paths that leave the fused verify). `None`: the single path, unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
+    eng: &Engine,
+    dspark: &mut DSpark,
     mut sam: Option<&mut DualSamDrafter>,
     mut p0: usize,
     mut anchor_tok: u32,
@@ -1962,8 +2699,16 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     top_p: f32,
     top_k: usize,
     rng: &mut u64,
+    emargin_cfg: Option<(usize, usize, f32)>,
+    probe_cfg: Option<(usize, usize, f32)>,
+    mut l17_ctrl: Option<(L17CtrlCfg, &mut L17CtrlState)>,
+    mut ride: Option<&mut Ride>,
     mut on_token: F,
 ) -> (Vec<u32>, SpecStats) {
+    assert!(ride.is_none() || (n_spec > 0 && emargin_cfg.is_none() && probe_cfg.is_none()), "ride: fixed K, no emargin or probe");
+    if let Some((min_l, _, _)) = emargin_cfg {
+        eng.set_loops(min_l);
+    }
     let t_wall = Instant::now();
     let mut out = vec![anchor_tok];
     let mut stats = SpecStats { end_pos: p0, pending_tok: Some(anchor_tok), ..Default::default() };
@@ -1976,14 +2721,15 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
     let auto_k = n_spec == 0;
     let fixed_k = n_spec.clamp(1, DS_MAX_SPEC);
     let ts_cfg = eng.think_steer_cfg.get();
-    let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
-    let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
-    let set_ts = |in_th: bool| {
+    let ts_on = think_steer_on(&ts_cfg);
+    let has_l17 = l17_ctrl.is_some();
+    let mut dt = DynThink::start(l17_ctrl.as_ref().map(|(_, lst)| &**lst), &ts_cfg, anchor_tok);
+    let set_ts = |dt: &DynThink, go: bool| {
         if ts_on {
-            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+            eng.think_steer_scales.set([dt.steer(&ts_cfg, go); 8]);
         }
     };
-    set_ts(in_think);
+    set_ts(&dt, true);
     let mut adapt = AdaptiveK::new(false, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
     eng.reserve(p0 + max_new_toks + 16, true);
@@ -2007,7 +2753,20 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
         batch.clear();
         batch.push(anchor_tok);
         batch.extend_from_slice(&prop.tokens);
-        let (top64, v_ms) = eng.verify_tokens_dense(p0, &batch, true);
+        let (top64, v_ms) = match ride.as_deref_mut() {
+            None => eng.verify_tokens_dense(p0, &batch, true),
+            Some(r) => {
+                eng.set_tokens(p0, &batch);
+                let cb = eng.gpu.cmd();
+                let e = Enc::new(&cb);
+                r.encode_verify(eng, &e, p0, batch.len());
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                r.accept(eng);
+                (eng.read_verify_topk(batch.len()), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+            }
+        };
         stats.verify_ms += v_ms;
         (prop, true, top64, v_ms)
     } else {
@@ -2016,10 +2775,13 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
         let e0 = Enc::new(&cb0);
         dspark.encode_draft(eng, &e0, p0, anchor_tok, k0, temp, top_p, top_k, rng);
         dspark.encode_copy_verify_toks(&e0, eng.toks_buf(), p0, anchor_tok, k0);
-        eng.encode_verify_tokens_dense(&e0, p0, k0 + 1, true);
+        encode_verify_main(eng, &e0, p0, k0 + 1, ride.as_deref_mut());
         e0.end();
         cb0.commit();
         cb0.waitUntilCompleted();
+        if let Some(r) = ride.as_deref_mut() {
+            r.accept(eng);
+        }
         let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
         let est_d = adapt.est_draft_ms(k0).min(gpu_ms * 0.35);
         let est_v = (gpu_ms - est_d).max(1.0);
@@ -2036,25 +2798,345 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
 
+        // Optional Floodgates `min_l -> max_l` uncertainty check using the free GPU-verified top-64 logits!
+        let esc_idx = if let Some((_, _, mthr)) = emargin_cfg {
+            (0..n_commit_full).find(|&i| {
+                let tk64 = &cur_top64[i];
+                tk64.k >= 2 && (tk64.vals[0] - tk64.vals[1]) < mthr
+            })
+        } else {
+            None
+        };
+
+        if let (Some((min_l, max_l, _)), Some(ei)) = (emargin_cfg, esc_idx) {
+            // 1. Emit & commit the confident prefix `0..ei` at `min_l`, mirroring Pass (min_l-1) -> max_l.
+            let mut stop = false;
+            if ei > 0 {
+                let mut emit_pre = 0usize;
+                let mut last_pre = anchor_tok;
+                for &tok in &cur_prop.tokens[..ei] {
+                    out.push(tok);
+                    emit_pre += 1;
+                    last_pre = tok;
+                    if ts_on {
+                        if tok == ts_cfg.think_id { dt.in_think = true; }
+                        else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { dt.in_think = false; }
+                    }
+                    if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
+                    if !on_token(tok) || out.len() >= max_new_toks {
+                        stop = true;
+                        break;
+                    }
+                }
+                if let Some(h) = dspark.harvest.as_deref_mut() {
+                    h.rows(p0, &cur_top64[..emit_pre], eng.effective_decode_softcap(), min_l);
+                }
+                let cb_pre = eng.gpu.cmd();
+                let e_pre = Enc::new(&cb_pre);
+                eng.encode_commit_verify_dense(&e_pre, p0, emit_pre);
+                let taps_buf = eng.verify_taps_buf();
+                dspark.encode_ingest_context_kv_chunk(&e_pre, &taps_buf, 8, 0, emit_pre, p0, true);
+                e_pre.end();
+                cb_pre.commit();
+                cb_pre.waitUntilCompleted();
+                stats.ingest_ms += (cb_pre.GPUEndTime() - cb_pre.GPUStartTime()) * 1e3;
+                eng.mirror_pass_kv_cs_range(p0, emit_pre, min_l - 1, max_l, true);
+                p0 += emit_pre;
+                anchor_tok = last_pre;
+                stats.tokens_accepted += emit_pre;
+                stats.tokens_emitted += emit_pre;
+                stats.end_pos = p0;
+                stats.pending_tok = Some(anchor_tok);
+                if stop { break; }
+            } else {
+                eng.mirror_pass_kv_cs_range(p0, 0, min_l - 1, max_l, true);
+            }
+
+            // 2. Escalate the single uncertain token at `p0` to `max_l` (5L)!
+            eng.set_loops(max_l);
+            let (top64_hi, v_hi_ms) = eng.verify_tokens_dense(p0, &[anchor_tok], true);
+            stats.verify_ms += v_hi_ms;
+            if let Some(h) = dspark.harvest.as_deref_mut() {
+                h.rows(p0, &top64_hi[..1], eng.effective_decode_softcap(), max_l);
+            }
+            let tok_hi = if temp <= 0.0 {
+                top64_hi[0].ids[0]
+            } else {
+                let mut tk = top64_hi[0].clone();
+                tk.k = top_k.clamp(1, 64);
+                let dist = filtered_target_dist(&tk, temp, top_p, tk.k, eng.effective_decode_softcap());
+                sample_dist(&dist, rng)
+            };
+            out.push(tok_hi);
+            if ts_on {
+                if tok_hi == ts_cfg.think_id { dt.in_think = true; }
+                else if tok_hi == ts_cfg.end_msg_id || tok_hi == ts_cfg.text_id { dt.in_think = false; }
+            }
+            if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok_hi); }
+            if !on_token(tok_hi) || out.len() >= max_new_toks {
+                stop = true;
+            }
+            set_ts(&dt, !stop);
+            stats.escalated_steps += 1;
+            stats.steps += 1;
+            stats.tokens_drafted += k_act;
+            stats.tokens_emitted += 1;
+
+            let next_p0 = p0 + 1;
+            let next_anchor = tok_hi;
+            let (next_sam_prop, next_gpu_k) = if stop {
+                (None, None)
+            } else {
+                let rem_next = max_new_toks - out.len();
+                let max_k = if auto_k { DS_MAX_SPEC } else { fixed_k };
+                if let Some(prop) = try_sam(&sam, max_k, rem_next) {
+                    stats.sam_hits += 1;
+                    (Some(prop), None)
+                } else {
+                    let k_next = if auto_k { adapt.choose_k(rem_next.min(DS_MAX_SPEC)) } else { fixed_k.min(rem_next) };
+                    (None, Some(k_next.max(1).min(rem_next)))
+                }
+            };
+
+            // Switch back to fast `min_l` (4L) before encoding next verify batch!
+            eng.set_loops(min_l);
+            if let Some(ref prop) = next_sam_prop {
+                batch.clear();
+                batch.push(next_anchor);
+                batch.extend_from_slice(&prop.tokens);
+                eng.set_tokens(next_p0, &batch);
+            }
+            let cb_hi = eng.gpu.cmd();
+            let e_hi = Enc::new(&cb_hi);
+            eng.encode_commit_verify_dense(&e_hi, p0, 1);
+            let taps_buf = eng.verify_taps_buf();
+            dspark.encode_ingest_context_kv_chunk(&e_hi, &taps_buf, 8, 0, 1, p0, true);
+            if let Some(ref prop) = next_sam_prop {
+                e_hi.barrier();
+                eng.encode_verify_tokens_dense(&e_hi, next_p0, prop.tokens.len() + 1, true);
+            } else if let Some(nk) = next_gpu_k {
+                e_hi.barrier();
+                dspark.encode_draft(eng, &e_hi, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
+                dspark.encode_copy_verify_toks(&e_hi, eng.toks_buf(), next_p0, next_anchor, nk);
+                eng.encode_verify_tokens_dense(&e_hi, next_p0, nk + 1, true);
+            }
+            e_hi.end();
+            cb_hi.commit();
+            cb_hi.waitUntilCompleted();
+            let fused_ms = (cb_hi.GPUEndTime() - cb_hi.GPUStartTime()) * 1e3;
+
+            p0 = next_p0;
+            anchor_tok = next_anchor;
+            stats.end_pos = p0;
+            stats.pending_tok = Some(anchor_tok);
+            if stop {
+                stats.ingest_ms += fused_ms;
+                break;
+            }
+            if let Some(prop) = next_sam_prop {
+                stats.verify_ms += fused_ms;
+                cur_ver_ms = fused_ms;
+                cur_top64 = eng.read_verify_topk(prop.tokens.len() + 1);
+                cur_prop = prop;
+                cur_used_sam = true;
+            } else if let Some(nk) = next_gpu_k {
+                let est_d = adapt.est_draft_ms(nk).min(fused_ms * 0.35);
+                let est_v = (fused_ms - est_d).max(1.0);
+                stats.draft_ms += est_d;
+                stats.verify_ms += est_v;
+                cur_ver_ms = est_v;
+                cur_prop = dspark.read_draft_result(nk, temp, top_p, top_k);
+                cur_top64 = eng.read_verify_topk(nk + 1);
+                cur_used_sam = false;
+            }
+            continue;
+        }
+
         // Emit accepted tokens in exact order, stopping cleanly before committing past EOS / cancel / max_new_toks!
         let mut emit_count = 0usize;
         let mut last_emitted = outcome.next_token;
         let mut stop = false;
-        for &tok in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)) {
+        for (slot_i, &tok) in cur_prop.tokens[..n_draft_acc].iter().chain(std::iter::once(&outcome.next_token)).enumerate() {
+            let mut tok_low_m = false;
+            if slot_i < cur_top64.len() && cur_top64[slot_i].k >= 2 {
+                stats.margin_toks += 1;
+                let tk = cur_top64[slot_i].k.min(cur_top64[slot_i].vals.len());
+                let max_v = cur_top64[slot_i].vals[0];
+                let mut z = 0.0f64;
+                for j in 0..tk {
+                    z += ((cur_top64[slot_i].vals[j] - max_v) as f64).exp();
+                }
+                if z > 0.0 {
+                    let mut h = 0.0f64;
+                    for j in 0..tk {
+                        let p = ((cur_top64[slot_i].vals[j] - max_v) as f64).exp() / z;
+                        if p > 1e-12 {
+                            h -= p * p.ln();
+                        }
+                    }
+                    stats.sum_entropy += h;
+                }
+                if low_margin(&cur_top64[slot_i]) {
+                    stats.low_margin_toks += 1;
+                    tok_low_m = true;
+                }
+            }
             out.push(tok);
             emit_count += 1;
             last_emitted = tok;
-            if ts_on {
-                if tok == ts_cfg.think_id { in_think = true; }
-                else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
-            }
+            dt.observe(&ts_cfg, has_l17, tok, tok_low_m);
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
                 stop = true;
                 break;
             }
         }
-        set_ts(in_think && !stop);
+        dt.retune(&ts_cfg);
+        if let Some((early_toks, max_probe_toks, m_frac)) = probe_cfg {
+            let lm_frac = if stats.margin_toks > 0 { stats.low_margin_toks as f32 / stats.margin_toks as f32 } else { 0.0 };
+            if !stop && stats.margin_toks >= early_toks && lm_frac > m_frac * 1.35 {
+                stats.probe_escalated = true;
+                stop = true;
+            } else if !stop && out.len() >= max_probe_toks {
+                stats.probe_escalated = true;
+                stop = true;
+            } else if stop && !stats.probe_escalated && stats.margin_toks >= 24 && lm_frac > m_frac {
+                stats.probe_escalated = true;
+            }
+        }
+        if let Some((_, ref mut lst)) = l17_ctrl {
+            dt.store(lst);
+        }
+        if !stop {
+            if let Some((lcfg, ref mut lst)) = l17_ctrl {
+                if dt.in_think && emit_count > 0 {
+                    let mut fin_u = [0.0f32; 288];
+                    if let Some(raw_d) = eng.read_l17_metrics(n_draft_acc.min(7), &mut fin_u) {
+                        if !lst.ema_inited {
+                            lst.ema_delta = raw_d;
+                            lst.ema_fast = fin_u;
+                            lst.ema_slow = fin_u;
+                            lst.ema_inited = true;
+                        } else {
+                            lst.ema_delta = if lst.ema_delta == 0.0 { raw_d } else { 0.88 * lst.ema_delta + 0.12 * raw_d };
+                            for j in 0..288 {
+                                lst.ema_fast[j] = 0.92 * lst.ema_fast[j] + 0.08 * fin_u[j];
+                                lst.ema_slow[j] = 0.996 * lst.ema_slow[j] + 0.004 * fin_u[j];
+                            }
+                        }
+                        let (mut dot, mut nf, mut ns) = (0.0f64, 0.0f64, 0.0f64);
+                        for j in 0..288 {
+                            let a = lst.ema_fast[j] as f64;
+                            let b = lst.ema_slow[j] as f64;
+                            dot += a * b;
+                            nf += a * a;
+                            ns += b * b;
+                        }
+                        let bcos = (dot / (nf.sqrt() * ns.sqrt()).max(1e-12)) as f32;
+                        lst.last_basin_cos = bcos;
+                        lst.stay_toks += emit_count;
+                        lst.wave_think_toks += emit_count;
+                        let lm_frac = if dt.seen >= 64 {
+                            dt.ring.iter().filter(|&&b| b).count() as f32 / 64.0
+                        } else {
+                            0.10
+                        };
+                        lst.last_lm_frac = lm_frac;
+                        let cur_passes = eng.n_pass_override.get().clamp(1, eng.max_passes);
+                        let is_uncertain = lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta);
+                        if is_uncertain {
+                            lst.low_cert_streak += emit_count;
+                        } else {
+                            lst.low_cert_streak = lst.low_cert_streak.saturating_sub(emit_count * 2);
+                        }
+                        if cur_passes >= 4 && !lst.in_heartbeat && lm_frac >= 0.08 && bcos >= lcfg.basin_cos {
+                            lst.gray_stall_toks += emit_count;
+                        } else if lm_frac < 0.06 || bcos < lcfg.basin_cos - 0.01 {
+                            lst.gray_stall_toks = lst.gray_stall_toks.saturating_sub(emit_count * 2);
+                        }
+                        if cur_passes == 3 {
+                            if lm_frac >= 0.08 || bcos >= 0.980 {
+                                lst.gray_or_stall_3l += emit_count;
+                            } else if lm_frac < 0.06 && bcos < 0.975 {
+                                lst.gray_or_stall_3l = lst.gray_or_stall_3l.saturating_sub(emit_count);
+                            }
+                        }
+                        if lst.wave_think_toks >= 1024 {
+                            if bcos >= 0.990 {
+                                lst.basin_lock_toks += emit_count;
+                            } else if bcos < 0.985 {
+                                lst.basin_lock_toks = lst.basin_lock_toks.saturating_sub(emit_count / 2 + 1);
+                            }
+                        }
+                        let diag_on = std::env::var_os("ERISINKY_L17_DIAG").is_some();
+                        if diag_on && lst.wave_think_toks / 256 > lst.diag_bucket {
+                            lst.diag_bucket = lst.wave_think_toks / 256;
+                            eprintln!(
+                                "[l17-diag] L={} hb={} wtok={} stay={} lm={:.3} d={:.4} ema_d={:.4} bcos={:.4} lcs={} gs={} bl={} g3={}",
+                                cur_passes, lst.in_heartbeat as u8, lst.wave_think_toks, lst.stay_toks, lm_frac, raw_d, lst.ema_delta, bcos, lst.low_cert_streak, lst.gray_stall_toks, lst.basin_lock_toks, lst.gray_or_stall_3l
+                            );
+                        }
+                        // Priority 1: Pure L17-geometry Whiteboard Swap (no blind token-count wall on healthy runs!)
+                        if lcfg.wave_allowed && lst.wave_think_toks >= lcfg.min_wave_toks {
+                            let stall_hi = cur_passes >= 4 && !lst.in_heartbeat && lst.low_cert_streak >= 384 && bcos >= lcfg.basin_cos;
+                            let stall_gray = cur_passes >= 4 && !lst.in_heartbeat && lst.gray_stall_toks >= 640 && bcos >= lcfg.basin_cos;
+                            let stall_basin = lst.basin_lock_toks >= 2048 && bcos >= 0.988;
+                            let emerg_cap = lcfg.max_wave_toks > 0 && lst.wave_think_toks >= lcfg.max_wave_toks && bcos >= 0.975;
+                            if stall_hi || stall_gray || stall_basin || emerg_cap {
+                                stats.l17_event = L17Event::WhiteboardSwap;
+                                stop = true;
+                            }
+                        } else if !lcfg.wave_allowed && lst.wave_think_toks >= lcfg.min_wave_toks && lst.basin_lock_toks >= 3072 && bcos >= 0.990 {
+                            // Final-wave L17 basin-lock graceful synthesis: emit complete valid code instead of crashing into 32K truncation!
+                            stats.l17_event = L17Event::GracefulFinish;
+                            stop = true;
+                        }
+                        // Priority 2: Resolve brief 4L Heartbeat Check-In (stay at 4L if 4L disagrees/uncertain, else free zero-mirror DropTo3L!)
+                        if !stop && cur_passes >= 4 && lst.in_heartbeat && lst.stay_toks >= lcfg.hb_toks.max(32) {
+                            let need_4l = lm_frac >= 0.10
+                                || (lcfg.drop_delta > 0.0 && lst.ema_delta >= lcfg.drop_delta)
+                                || (bcos >= lcfg.basin_cos && lm_frac >= 0.08);
+                            lst.in_heartbeat = false;
+                            if need_4l {
+                                lst.n_hb_pro += 1;
+                            } else {
+                                lst.n_hb_ret += 1;
+                                lst.gray_or_stall_3l = 0;
+                                stats.l17_event = L17Event::DropTo3L;
+                                stop = true;
+                            }
+                        }
+                        // Priority 3: At full 4L (at ANY token count), converged -> zero-mirror Drop to 3L!
+                        if !stop && cur_passes >= 4 && !lst.in_heartbeat && lst.stay_toks >= 192 && dt.seen >= 192 {
+                            if lm_frac < 0.06 && (lcfg.drop_delta <= 0.0 || lst.ema_delta < lcfg.drop_delta) {
+                                lst.n_drops += 1;
+                                lst.gray_or_stall_3l = 0;
+                                stats.l17_event = L17Event::DropTo3L;
+                                stop = true;
+                            }
+                        }
+                        // Priority 4: At 3L -> fast uncertainty spike to full 4L, OR gray-zone/basin Heartbeat Check-In!
+                        if !stop && cur_passes == 3 {
+                            if lst.stay_toks >= 128 && dt.seen >= 128 && (lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta)) {
+                                lst.in_heartbeat = false;
+                                lst.n_spikes += 1;
+                                stats.l17_event = L17Event::SpikeTo4L;
+                                stop = true;
+                            } else if lcfg.hb_interval > 0
+                                && lst.stay_toks >= lcfg.hb_interval
+                                && dt.seen >= 192
+                                && (lm_frac >= 0.08 || bcos >= 0.980 || lst.gray_or_stall_3l >= 256)
+                            {
+                                lst.in_heartbeat = true;
+                                stats.l17_event = L17Event::SpikeTo4L;
+                                stop = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_ts(&dt, !stop);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
@@ -2068,10 +3150,14 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                 (Some(prop), None, false)
             } else if auto_k {
                 let k_next = adapt.choose_k_or_zero(rem_next.min(DS_MAX_SPEC));
-                if k_next == 0 {
+                let cur_passes = eng.n_pass_override.get().clamp(1, eng.max_passes);
+                // On 4L/5L VarLoop, target verify is 33-67% deeper than 3L so DSpark K>=2 beats B=1 K=0;
+                // also keep K>=2 during `probe_cfg` so `cur_top64` margin telemetry stays continuous.
+                if k_next == 0 && emargin_cfg.is_none() && probe_cfg.is_none() && cur_passes <= 3 {
                     (None, None, true)
                 } else {
-                    (None, Some(k_next), false)
+                    let min_k = if cur_passes >= 4 || probe_cfg.is_some() { 2 } else { 1 };
+                    (None, Some(k_next.max(min_k).min(rem_next)), false)
                 }
             } else {
                 (None, Some(fixed_k.min(rem_next)), false)
@@ -2085,24 +3171,36 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
             batch.extend_from_slice(&prop.tokens);
             eng.set_tokens(next_p0, &batch);
         }
+        if let Some(h) = dspark.harvest.as_deref_mut() {
+            h.rows(p0, &cur_top64[..emit_count], eng.effective_decode_softcap(), eng.n_pass_override.get().clamp(1, eng.max_passes));
+        }
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         eng.encode_commit_verify_dense(&e, p0, emit_count);
+        if let Some(r) = ride.as_deref_mut() {
+            r.encode_commit(eng, &e);
+        }
         let taps_buf = eng.verify_taps_buf();
         dspark.encode_ingest_context_kv_chunk(&e, &taps_buf, 8, 0, emit_count, p0, true);
         if let Some(ref prop) = next_sam_prop {
             e.barrier();
-            eng.encode_verify_tokens_dense(&e, next_p0, prop.tokens.len() + 1, true);
+            encode_verify_main(eng, &e, next_p0, prop.tokens.len() + 1, ride.as_deref_mut());
         } else if let Some(nk) = next_gpu_k {
             e.barrier();
             dspark.encode_draft(eng, &e, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
             dspark.encode_copy_verify_toks(&e, eng.toks_buf(), next_p0, next_anchor, nk);
-            eng.encode_verify_tokens_dense(&e, next_p0, nk + 1, true);
+            encode_verify_main(eng, &e, next_p0, nk + 1, ride.as_deref_mut());
         }
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
         let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        if let Some(r) = ride.as_deref_mut() {
+            r.accept(eng);
+        }
+        if let Some((min_l, max_l, _)) = emargin_cfg {
+            eng.mirror_pass_kv_cs_range(p0, emit_count, min_l - 1, max_l, false);
+        }
 
         stats.steps += 1;
         stats.tokens_drafted += k_act;
@@ -2148,7 +3246,9 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                         submitted += 1;
                     }
                     cbi.waitUntilCompleted();
-                    stats.verify_ms += (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
+                    let b1_ms = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
+                    stats.verify_ms += b1_ms;
+                    adapt.observe_b1(b1_ms);
                     k0_len += 1;
                     p0 = pos_i + 1;
                     if stop {
@@ -2182,8 +3282,13 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                     eng.encode_step_with_taps(&cb0, p0, true, false, Some((&dspark.taps_k0, k0_len, 64)));
                     cb0.commit();
                     cb0.waitUntilCompleted();
-                    stats.verify_ms += (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
+                    let b1_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
+                    stats.verify_ms += b1_ms;
+                    adapt.observe_b1(b1_ms);
                     let mut tk = eng.read_ver_topk0();
+                    if let Some(h) = dspark.harvest.as_deref_mut() {
+                        h.rows(p0, std::slice::from_ref(&tk), eng.effective_decode_softcap(), eng.n_pass_override.get().clamp(1, eng.max_passes));
+                    }
                     tk.k = eff_k;
                     let dist = filtered_target_dist(&tk, temp, top_p, eff_k, eng.effective_decode_softcap());
                     let next_tok = sample_dist(&dist, rng);
@@ -2218,6 +3323,11 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                 let cbi = eng.gpu.cmd();
                 let ei = Enc::new(&cbi);
                 if k0_len > 0 {
+                    if let Some(h) = dspark.harvest.as_deref_mut() {
+                        if temp <= 0.0 {
+                            h.depth(k0_p0..k0_p0 + k0_len, eng.n_pass_override.get().clamp(1, eng.max_passes));
+                        }
+                    }
                     dspark.encode_ingest_context_kv_chunk(&ei, &k0_buf, 64, 0, k0_len, k0_p0, true);
                 }
                 if let Some(ref prop) = sam_hit {
@@ -2235,7 +3345,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                 let ms_i = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
                 if let Some(prop) = sam_hit {
                     stats.verify_ms += ms_i;
-                    cur_ver_ms = ms_i;
+                    cur_ver_ms = if k0_len > 0 { 0.0 } else { ms_i };
                     cur_top64 = eng.read_verify_topk(prop.tokens.len() + 1);
                     cur_prop = prop;
                     cur_used_sam = true;
@@ -2244,7 +3354,8 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
                     let est_v = (ms_i - est_d).max(1.0);
                     stats.draft_ms += est_d;
                     stats.verify_ms += est_v;
-                    cur_ver_ms = est_v;
+                    // Do NOT charge the fused K=0 burst ingest time onto `ver_scale` (still updates `alpha_ema`!).
+                    cur_ver_ms = 0.0;
                     cur_prop = dspark.read_draft_result(pk, temp, top_p, top_k);
                     cur_top64 = eng.read_verify_topk(pk + 1);
                     cur_used_sam = false;
@@ -2309,12 +3420,13 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
     let ts_cfg = eng.think_steer_cfg.get();
     let ts_on = ts_cfg.scale.abs() > 1e-6 && ts_cfg.think_id != 0;
     let mut in_think = ts_on && anchor_tok == ts_cfg.think_id;
-    let set_ts = |in_th: bool| {
+    let dyn_scale = ts_cfg.scale;
+    let set_ts = |in_th: bool, d_sc: f32| {
         if ts_on {
-            eng.think_steer_scales.set(if in_th { [ts_cfg.scale; 8] } else { [0.0; 8] });
+            eng.think_steer_scales.set(if in_th { [d_sc; 8] } else { [0.0; 8] });
         }
     };
-    set_ts(in_think);
+    set_ts(in_think, dyn_scale);
 
     let try_sam = |sam: &Option<&mut DualSamDrafter>, max_k: usize, rem: usize| -> Option<DraftProposal> {
         let s = sam.as_deref()?;
@@ -2382,7 +3494,7 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
                 break;
             }
         }
-        set_ts(in_think && !stop);
+        set_ts(in_think && !stop, dyn_scale);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
@@ -3590,9 +4702,325 @@ pub fn generate_batch_spec_independent(
     )
 }
 
+/// Prefill `ptoks` into sequence `st` (swapped into the engine for it) and, with a drafter, into its stream `b`; returns
+/// the first generated token (at position `ptoks.len()`). The sequence's cache is sized for the whole run (`max_new`
+/// tokens and a verify block past the prompt), so the decode loop never grows a buffer under an unretained command buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_seq_with_bds(
+    eng: &mut Engine,
+    st: &mut crate::engine::SeqState,
+    mut draft: Option<(&DSpark, &mut BatchDSpark)>,
+    b: usize,
+    ptoks: &[u32],
+    max_new: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+) -> u32 {
+    assert!(!ptoks.is_empty());
+    std::mem::swap(&mut eng.seq, st);
+    let eng_r: &Engine = eng;
+    let total = ptoks.len();
+    eng_r.reset();
+    eng_r.reserve(total + max_new + DS_BLOCK + 16, false);
+    let chunk_cap = eng_r.chunk.min(256);
+    eng_r.ensure_batch(chunk_cap.max(64));
+    eng_r.set_tokens(0, ptoks);
+    let taps = eng_r.gpu.buffer(4 * chunk_cap * E * 2);
+    let mut cur = 0usize;
+    while cur < total {
+        let t = (total - cur).min(chunk_cap);
+        let last = cur + t == total;
+        let cb = eng_r.gpu.cmd();
+        eng_r.encode_prefill_with_taps(&cb, cur, t, last, last && temp <= 0.0, draft.as_ref().map(|_| (&taps, t)));
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some((ds, bds)) = draft.as_mut() {
+            let rows: Vec<(usize, usize, usize)> = (0..t).map(|j| (j, b, cur + j)).collect();
+            let frnn: &[(usize, usize)] = if last { &[(t - 1, b)] } else { &[] };
+            bds.ingest_rows(eng_r, ds, &taps, t, &rows, frnn);
+        }
+        cur += t;
+    }
+    let first = if temp <= 0.0 { eng_r.token_at(total) } else { sample_full_logits(eng_r.logits(), eng_r.softcap, temp, top_p, top_k, rng) };
+    std::mem::swap(&mut eng.seq, st);
+    first
+}
+
+/// Several sequences decoding together on one engine: each step one dense verify block holds every active sequence's
+/// anchor and `spec_k` drafts (`B * (spec_k + 1) <= 8` rows), then one command buffer commits each sequence, ingests the
+/// accepted taps into the drafter and drafts the next step for all. Without a drafter: `generate_multiseq_plain`.
+/// `starts[b]` = (prompt length, first token) of sequence `b` from `prefill_seq_with_bds`. Returns each sequence's tokens
+/// (first token included, up to `max_new`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_multiseq_spec(
+    eng: &Engine,
+    mut draft: Option<(&DSpark, &mut BatchDSpark)>,
+    seqs: &[crate::engine::SeqState],
+    starts: &[(usize, u32)],
+    max_new: usize,
+    spec_k: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: u64,
+    eos: u32,
+    stop_on_eos: bool,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    if draft.is_none() {
+        return generate_multiseq_plain(eng, seqs, starts, max_new, temp, top_p, top_k, seed, eos, stop_on_eos);
+    }
+    let b_len = seqs.len();
+    let k = if draft.is_some() { spec_k.clamp(1, DS_MAX_SPEC) } else { 0 };
+    let w = k + 1;
+    assert!(b_len == starts.len() && b_len * w <= 8, "multi-sequence dense verify holds 8 rows: {b_len} x {w}");
+    eng.ensure_batch(64);
+    let policy = draft.as_ref().map_or(AcceptPolicy::exact(), |d| d.0.accept_policy);
+    let no_drafts = |n: usize| (0..n).map(|_| DraftProposal { tokens: Vec::new(), dists: None }).collect::<Vec<_>>();
+    if let Some((_, bds)) = draft.as_mut() { bds.init_rng(seed.wrapping_add(0x517CC1B727220A95), b_len); }
+    let mut ver_rngs: Vec<u64> = (0..b_len)
+        .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
+        .collect();
+    let softcap = eng.effective_decode_softcap();
+    let mut out: Vec<Vec<u32>> = starts.iter().map(|&(_, f)| vec![f]).collect();
+    let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
+    let mut next: Vec<u32> = starts.iter().map(|s| s.1).collect();
+    let mut stats = BatchSpecStats { batch_size: b_len, spec_k: k, gen_tokens: b_len, ..Default::default() };
+
+    let t_gen = Instant::now();
+    let mut active: Vec<usize> = (0..b_len).filter(|&b| out[b].len() < max_new && !(stop_on_eos && next[b] == eos)).collect();
+    let mut proposals = match draft.as_mut() {
+        Some((ds, bds)) if !active.is_empty() => {
+            let p0s: Vec<usize> = active.iter().map(|&b| pos[b]).collect();
+            let anchors: Vec<u32> = active.iter().map(|&b| next[b]).collect();
+            let (p, d_ms) = bds.draft_batch(eng, ds, &active, &p0s, &anchors, k, temp, top_p, top_k);
+            stats.draft_ms += d_ms;
+            p
+        }
+        _ => no_drafts(active.len()),
+    };
+    let mut cand = Vec::with_capacity(w);
+    while !active.is_empty() {
+        let cur_b = active.len();
+        // 1. Each sequence's block: anchor + drafts at its positions, verified together (taps in the first one's buffer)
+        for (a, &si) in active.iter().enumerate() {
+            cand.clear();
+            cand.push(next[si]);
+            cand.extend_from_slice(&proposals[a].tokens[..k]);
+            seqs[si].set_tokens(pos[si], &cand);
+        }
+        let jobs: Vec<(&crate::engine::SeqState, usize, usize)> = active.iter().map(|&si| (&seqs[si], pos[si], w)).collect();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        eng.encode_verify_tokens_dense_multi(&e, &jobs, draft.is_some());
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        stats.verify_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        stats.steps += 1;
+        stats.active_stream_steps += cur_b;
+        let top = eng.read_verify_topk(cur_b * w);
+
+        // 2. Per-sequence acceptance (greedy: longest draft prefix equal to the target argmax; else exact rejection sampling)
+        //    through the single-stream path's own acceptance
+        let mut commits: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b);
+        let mut ingest: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b * w);
+        let mut frnn: Vec<(usize, usize)> = Vec::with_capacity(cur_b);
+        let mut next_active: Vec<usize> = Vec::with_capacity(cur_b);
+        for (a, &si) in active.iter().enumerate() {
+            let rows = &top[a * w..(a + 1) * w];
+            let o = verify_draft_topk_with_policy_masked(rows, &proposals[a], temp, top_p, top_k, softcap, policy, 0, &mut ver_rngs[si]);
+            let (n_acc, next_tok) = (o.n_acc, o.next_token);
+            stats.drafted_tokens += k;
+            stats.accepted_tokens += n_acc - 1;
+            let rem = max_new.saturating_sub(out[si].len());
+            let mut emitted = 0usize;
+            let mut hit_eos = false;
+            for j in 0..(n_acc - 1) {
+                if emitted >= rem { break; }
+                let tk = proposals[a].tokens[j];
+                out[si].push(tk);
+                emitted += 1;
+                if stop_on_eos && tk == eos { hit_eos = true; break; }
+            }
+            if !hit_eos && emitted < rem {
+                out[si].push(next_tok);
+                emitted += 1;
+                if stop_on_eos && next_tok == eos { hit_eos = true; }
+            }
+            stats.gen_tokens += emitted;
+            if hit_eos || out[si].len() >= max_new { continue; }
+            // rows committed: the anchor and the accepted drafts; the bonus token is the next anchor
+            let n_commit = emitted;
+            commits.push((si, pos[si], n_commit));
+            for j in 0..n_commit { ingest.push((a * w + j, si, pos[si] + j)); }
+            frnn.push((a * w + n_commit - 1, si));
+            pos[si] += n_commit;
+            next[si] = next_tok;
+            next_active.push(si);
+        }
+
+        // 3. One command buffer: commit each sequence, ingest the accepted taps, draft the next step
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        for &(si, p0, n) in &commits { eng.encode_commit_verify_dense_seq(&e, &seqs[si], p0, n); }
+        let p0s: Vec<usize> = next_active.iter().map(|&b| pos[b]).collect();
+        let anchors: Vec<u32> = next_active.iter().map(|&b| next[b]).collect();
+        if let Some((ds, bds)) = draft.as_mut() {
+            if !ingest.is_empty() { bds.encode_ingest_chunk(&e, ds, &seqs[active[0]].taps(), 8, &ingest, &frnn); }
+            if !next_active.is_empty() { bds.encode_draft_batch(&e, eng, ds, &next_active, &p0s, &anchors, k, temp, top_p, top_k); }
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        match draft.as_mut() {
+            Some((ds, bds)) if !next_active.is_empty() => {
+                stats.draft_ms += ms;
+                proposals = bds.read_draft_proposals(eng, ds, next_active.len(), k, temp, top_p, top_k);
+            }
+            _ => {
+                stats.commit_ms += ms;
+                proposals = no_drafts(next_active.len());
+            }
+        }
+        active = next_active;
+    }
+    stats.gen_time_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+    (out, stats)
+}
+
+/// `generate_multiseq_spec` without a drafter: each sequence verifies its anchor alone (one row per sequence, `B <= 8`).
+/// One command buffer per step verifies every active sequence, commits its row and, greedy, copies the row's top token
+/// into the sequence's next position on the GPU, so the next step needs nothing from the CPU and two steps stay in
+/// flight, as the single decode does (one commit and one wait per step). Sampled, the step waits and the CPU samples
+/// each row's top-64 as the single-stream acceptance does.
+#[allow(clippy::too_many_arguments)]
+fn generate_multiseq_plain(
+    eng: &Engine,
+    seqs: &[crate::engine::SeqState],
+    starts: &[(usize, u32)],
+    max_new: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: u64,
+    eos: u32,
+    stop_on_eos: bool,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    let b_len = seqs.len();
+    assert!(b_len == starts.len() && (1..=8).contains(&b_len), "multi-sequence dense verify holds 8 rows: {b_len}");
+    eng.ensure_batch(64);
+    let greedy = temp <= 0.0;
+    let depth = if greedy { 2 } else { 1 };
+    let softcap = eng.effective_decode_softcap();
+    let mut ver_rngs: Vec<u64> = (0..b_len)
+        .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
+        .collect();
+    let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
+    let mut out: Vec<Vec<u32>> = starts.iter().map(|&(_, f)| vec![f]).collect();
+    // next position to verify per sequence and its tokens emitted or in flight, both advanced when a step is encoded
+    let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
+    let mut queued: Vec<usize> = vec![1; b_len];
+    let mut done: Vec<bool> = (0..b_len).map(|b| max_new <= 1 || (stop_on_eos && out[b][0] == eos)).collect();
+    for b in 0..b_len { seqs[b].set_tokens(pos[b], &[out[b][0]]); }
+    let mut stats = BatchSpecStats { batch_size: b_len, spec_k: 0, gen_tokens: b_len, ..Default::default() };
+
+    let t_gen = Instant::now();
+    let mut inflight: std::collections::VecDeque<(Vec<(usize, usize)>, crate::metal::CmdBuf)> = Default::default();
+    loop {
+        while inflight.len() < depth {
+            let rows: Vec<(usize, usize)> = (0..b_len).filter(|&b| !done[b] && queued[b] < max_new).map(|b| (b, pos[b])).collect();
+            if rows.is_empty() { break; }
+            let jobs: Vec<(&crate::engine::SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (&seqs[b], p, 1)).collect();
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
+            for (a, &(b, p)) in rows.iter().enumerate() {
+                eng.encode_commit_verify_dense_seq(&e, &seqs[b], p, 1);
+                if greedy { eng.encode_verify_top1_to_seq(&e, a, &seqs[b], p + 1); }
+            }
+            e.end();
+            cb.commit();
+            for &(b, _) in &rows { pos[b] += 1; queued[b] += 1; }
+            inflight.push_back((rows, cb));
+        }
+        let Some((rows, cb)) = inflight.pop_front() else { break };
+        cb.waitUntilCompleted();
+        stats.verify_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        stats.steps += 1;
+        stats.active_stream_steps += rows.len();
+        // sampled: one step in flight, so the block's top-64 rows are still this step's
+        let top = if greedy { Vec::new() } else { eng.read_verify_topk(rows.len()) };
+        for (a, &(b, p)) in rows.iter().enumerate() {
+            // a step encoded before the sequence's end of stream was seen
+            if done[b] { continue; }
+            let tok = if greedy {
+                seqs[b].token_at(p + 1)
+            } else {
+                let o = verify_draft_topk_with_policy_masked(&top[a..a + 1], &no_draft, temp, top_p, top_k, softcap, AcceptPolicy::exact(), 0, &mut ver_rngs[b]);
+                seqs[b].set_tokens(p + 1, &[o.next_token]);
+                o.next_token
+            };
+            out[b].push(tok);
+            stats.gen_tokens += 1;
+            if (stop_on_eos && tok == eos) || out[b].len() >= max_new { done[b] = true; }
+        }
+    }
+    stats.gen_time_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+    (out, stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dyn_think: a think marker restarts the ring; from 192 tokens the scale follows the low-margin share of the
+    /// last 64 (under 4%: contract, over 14%: extend, else none); an end marker leaves think; a stop steers nothing.
+    #[test]
+    fn dyn_think_scale_follows_the_ring() {
+        let cfg = crate::engine::ThinkSteerCfg { scale: 2.5, think_id: 7, end_msg_id: 8, text_id: 9, dyn_mode: true, extend_scale: -2.0 };
+        let mut dt = DynThink::start(Some(&L17CtrlState::default()), &cfg, 7);
+        assert!(dt.in_think && dt.steer(&cfg, true) == 0.0);
+        for i in 0..192 {
+            dt.observe(&cfg, true, 100, false);
+            dt.retune(&cfg);
+            assert_eq!(dt.steer(&cfg, true), if i < 191 { 0.0 } else { 2.5 }, "token {i}");
+        }
+        for _ in 0..9 {
+            dt.observe(&cfg, true, 100, true);
+            dt.retune(&cfg);
+        }
+        assert_eq!((dt.seen, dt.steer(&cfg, true), dt.steer(&cfg, false)), (201, -2.0, 0.0));
+        dt.observe(&cfg, true, 7, false);
+        assert_eq!((dt.seen, dt.ring_pos, dt.steer(&cfg, true)), (0, 0, 0.0));
+        dt.observe(&cfg, true, 8, false);
+        assert!(!dt.in_think);
+        let mut lst = L17CtrlState::default();
+        dt.store(&mut lst);
+        assert!(!lst.in_think && lst.dyn_think_seen == 0);
+    }
+
+    /// A K row stored at position `p`, rotated on by `d`, equals the row stored at `p + d` (fp16 rounding aside).
+    #[test]
+    fn ds_rope_shift_matches_rotation_at_new_position() {
+        let raw: Vec<u16> = (0..HD).map(|i| crate::kv_share::f32_to_f16(((i * 37 % 19) as f32 - 9.0) / 7.0)).collect();
+        let at = |p: i64| {
+            let mut o = vec![0u16; HD];
+            ds_rope_rotate(&raw, &mut o, &ds_rope_table(p));
+            o
+        };
+        for (p, d) in [(0i64, 5i64), (12_000, -1_500), (700, 300), (9_000, 0)] {
+            let mut shifted = vec![0u16; HD];
+            ds_rope_rotate(&at(p), &mut shifted, &ds_rope_table(d));
+            let want = at(p + d);
+            for j in 0..HD {
+                let (a, b) = (f16_to_f32(shifted[j]), f16_to_f32(want[j]));
+                assert!((a - b).abs() < 4e-3, "p {p} d {d} j {j}: {a} vs {b}");
+            }
+        }
+    }
 
     #[test]
     fn test_safetensors_header_parser() {

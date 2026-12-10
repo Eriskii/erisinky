@@ -28,10 +28,16 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
+  bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check; --n-pass N --ws5p)
+  bench-sessions    sessions of inkling::api on one engine: round-robin switch+generate vs step_many, parity vs each alone (-b 3; --prompts FILE; --policy; --no-spec)
+  bench-fork        fork_session of inkling::api: a fork and its source vs no fork, a fork batched with its source, fork cost (--prompts FILE; --policy; --no-spec; -n)
+  bench-persona     step_many_with: sessions under an .ilora persona or none in one verify block vs each one's T=1 chain, speed (--adapter PATH; --prompts FILE; --policy; --no-spec; -n)
+  bench-ride        step_ride: main on DSpark with 0..3 forked riders at one row each per verify block; parity vs generate / T=1 chains, main's speed vs alone (--long N; --adapter PATH; --prompts FILE; --policy; --spec-k; -n)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
-  bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
+  harvest-dspark    DSpark training shards: each --prompts line generated under --policy (-n, --spec-k), one safetensors per sequence in --out DIR (--harvest-k 4; --stride 1; --dump-draft; --check: same tokens with the log off; --greedy default, --temp T)
+  bench-spec       benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -70,12 +76,15 @@ options:
   --dn-q4-wht       enable QuaRot block-32 Walsh-Hadamard rotation on moe_down Q4_0 + online act WHT32
   --ws-patch FILE   opt-in LoopCD-calibrated weight-space .ipatch sidecar (default off = lossless)
   --n-pass N        override recurrent loop passes 1..3 (default 3; use 2 with ws_2pass_loopcd.ipatch)
+  --ws5p            bench/bench-multiseq: production per-pass expert pruning (policy `ws5p`; with --n-pass 4: `4L+ws5p`)
   --loop-cd MODE    opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
   --loop-cd-omega F LoopCD contrast strength omega / omega_max (default 0.5)
   --loop-cd-alpha F LoopCD Adaptive Plausibility Constraint threshold alpha in [0,1) (default 0.0; 0.1 = APC)
   --loop-cd-pass N  LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
   --loop-cd-no-coda skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
-  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
+  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve); .ilora persona (bench-persona)
+  --adapter-strength F  bench-persona: the persona's blend strength (default 1.0)
+  --long N          bench-ride: every session starts with N tokens of src/engine.rs in its user turn (default 0)
   --port N          HTTP port for WebUI (serve, default 8765)
   --ticks N         max ticks for multistream CLI (default 96)
   --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
@@ -84,7 +93,8 @@ options:
   --interrupt-at T  tick to inject --interrupt (default 14)
   --peer-kv STR     auto-peer key=val list (e.g. 'code_18=831', multistream CLI)
   -p, --prompt TEXT prompt text (run/bench/batch/multistream)  -f FILE  read the prompt from a file
-  --prompts FILE    file with one prompt per line (batch / bench-batch independent mode)
+  --prompts FILE    file with one prompt per line (batch; bench-batch: stream i gets line i mod n)
+  --check           bench-multiseq: greedy, each stream vs its own single-stream dense run (first divergence)
   -b, --batch N     batch size or comma-separated sweep (e.g. -b 256 or -b 1,16,64,128,256)
   --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
   --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
@@ -105,8 +115,8 @@ options:
 struct Opts {
     model: String, model_set: bool, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
-    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
-    adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
+    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>, check: bool,
+    adapter: String, adapter_set: bool, adapter_strength: f32, long: usize, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
@@ -115,9 +125,10 @@ struct Opts {
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
-    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
-    ws_patch: String, n_pass: usize,
+    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
+    ws_patch: String, n_pass: usize, n_pass_set: bool, ws5p: bool,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
+    harvest_k: usize, stride: usize, out: String, dump_draft: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -126,8 +137,8 @@ fn parse() -> (String, Opts) {
     let mut o = Opts { model: String::new(), model_set: false, prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
-                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
-                       adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
+                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None, check: false,
+                       adapter: DEFAULT_ADAPTER.into(), adapter_set: false, adapter_strength: 1.0, long: 0, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
@@ -139,14 +150,17 @@ fn parse() -> (String, Opts) {
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
-                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
-                       ws_patch: String::new(), n_pass: engine::N_PASS,
-                       loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
+                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
+                       ws_patch: String::new(), n_pass: engine::N_PASS, n_pass_set: false, ws5p: false,
+                       loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false,
+                       harvest_k: 4, stride: 1, out: String::new(), dump_draft: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
             "-m" | "--model" => { o.model = v(); o.model_set = true; }
             "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
+            "--adapter-strength" => o.adapter_strength = v().parse().expect("adapter-strength"),
+            "--long" => o.long = v().parse().expect("long"),
             "--eris" => o.eris = v(),
             "--ziz" => o.ziz = v(),
             "--webui" => o.webui = v(),
@@ -181,10 +195,16 @@ fn parse() -> (String, Opts) {
             "--moe-mass" => o.moe_mass = Some(v().parse().expect("moe-mass")),
             "--moe-renorm-k2" => o.moe_renorm_k2 = Some(v().parse().expect("moe-renorm-k2")),
             "--moe-renorm-damp" => o.moe_renorm_damp = Some(v().parse().expect("moe-renorm-damp")),
+            "--moe-sticky" => o.moe_sticky = Some(v().parse().expect("moe-sticky")),
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
-            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.spec_explicit = true; }
+            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.n_pass_set = true; o.spec_explicit = true; }
+            "--ws5p" => o.ws5p = true,
+            "--harvest-k" => o.harvest_k = v().parse().expect("harvest-k"),
+            "--stride" => o.stride = v().parse().expect("stride"),
+            "--out" => o.out = v(),
+            "--dump-draft" => o.dump_draft = true,
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
             "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
@@ -203,6 +223,7 @@ fn parse() -> (String, Opts) {
             "-b" | "--batch" => o.batch = v(),
             "--shared" => o.shared = true,
             "--independent" => o.independent = true,
+            "--check" => o.check = true,
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
@@ -399,8 +420,12 @@ fn apply_turbo_opts(
     ds.accept_policy = pol;
     ds.draft_temp_scale = dt;
     eng.verify_moe.set(moe);
+    if let Some(eps) = o.moe_sticky {
+        let u = (eps / 0.005f32).round().clamp(0.0, 255.0) as u8;
+        eng.moe_sticky_eps_u8.set(u);
+    }
     if let Some(p) = pool { p.verify_moe = moe; }
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
         models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
@@ -417,7 +442,7 @@ fn apply_turbo_opts(
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
                 is_p0 = true;
-            } else if o.n_pass == engine::N_PASS {
+            } else if !o.n_pass_set {
                 eng.n_pass_override.set(2);
             }
         }
@@ -506,6 +531,8 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
                 think_id,
                 end_msg_id,
                 text_id,
+                dyn_mode: false,
+                extend_scale: 0.0,
             });
             eprintln!(
                 "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{src}`, 0.000% outside thinking)",
@@ -545,6 +572,36 @@ fn ensure_dspark_if_enabled(o: &mut Opts) {
 
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let mut loaded_ad: Option<persona::PersonaAdapter> = None;
+    let mut force_no_dspark = false;
+    if o.adapter_set {
+        if !o.adapter.to_ascii_lowercase().ends_with(".ilora") {
+            eprintln!("error: `inkling run --adapter` requires an .ilora file (got {})", o.adapter);
+            std::process::exit(1);
+        }
+        if !o.adapter_strength.is_finite() {
+            eprintln!("error: --adapter-strength must be finite (got {})", o.adapter_strength);
+            std::process::exit(1);
+        }
+        let ad = persona::PersonaAdapter::load(&eng, &o.adapter).unwrap_or_else(|e| {
+            eprintln!("error loading .ilora adapter {}: {e}", o.adapter);
+            std::process::exit(1);
+        });
+        if o.adapter_strength > 0.0 && ad.has_moe_lora() {
+            force_no_dspark = true;
+            if o.dspark_on {
+                eprintln!("[inkling] adapter has MoE expert LoRA (omitted by dense verify); using direct decode for exact parity");
+            }
+        }
+        loaded_ad = Some(ad);
+    }
+    let attach_adapter = |ad_opt: Option<persona::PersonaAdapter>| {
+        if let Some(ad) = ad_opt {
+            let mut hook = persona::PersonaHook::new(&eng, ad, persona::PersonaAdapter::empty(&eng, "none"));
+            hook.set_blend(&eng, 0.0, o.adapter_strength, persona::PersonaParts::All);
+            *eng.persona.borrow_mut() = Some(hook);
+        }
+    };
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let tc_tag = apply_think_compress_opts(o, &eng, &tk);
@@ -553,10 +610,14 @@ fn run(o: &Opts) {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
-    if o.dspark_on {
+    if o.dspark_on && !force_no_dspark {
         match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
             Ok(mut ds) => {
                 let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+                let depth = apply_depth_opts(o, &eng);
+                if o.ws5p || o.n_pass_set { tag = format!("{tag}+{depth}"); }
+                // Attach persona hook AFTER apply_turbo_opts so pb_live reflects any --ws-patch edits!
+                attach_adapter(loaded_ad.take());
                 let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
                 if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
                 if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
@@ -590,6 +651,8 @@ fn run(o: &Opts) {
             }
         }
     }
+    let _ = apply_depth_opts(o, &eng);
+    attach_adapter(loaded_ad);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
@@ -626,6 +689,10 @@ fn chat(o: &Opts) {
     } else {
         (o.spec_k, String::new())
     };
+    let depth = apply_depth_opts(o, &eng);
+    if o.ws5p || o.n_pass_set {
+        if chat_tag.is_empty() { chat_tag = depth; } else { chat_tag = format!("{chat_tag}+{depth}"); }
+    }
     let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
     if let Some(ref tc) = tc_tag {
         if chat_tag.is_empty() { chat_tag = tc.clone(); } else { chat_tag = format!("{chat_tag}+{tc}"); }
@@ -713,6 +780,15 @@ fn chat(o: &Opts) {
     }
 }
 
+/// `--n-pass N` and `--ws5p` (bench, bench-multiseq): the loop count, and the production per-pass expert pruning
+/// (`api::preset_ws5p`; below 3 loops its safe preset, as the policy's `apply_loops` does). Returns the tag (`4L+ws5p`).
+fn apply_depth_opts(o: &Opts, eng: &Engine) -> String {
+    if std::env::args().any(|a| a == "--n-pass") { eng.set_loops(o.n_pass); }
+    let loops = eng.n_pass_override.get();
+    if o.ws5p { eng.per_pass_moe.set(Some(inkling::api::preset_ws5p(loops >= 3))); }
+    format!("{loops}L{}", if o.ws5p { "+ws5p" } else { "" })
+}
+
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let lcd_tag = apply_loopcd_opts(o, &eng);
@@ -725,6 +801,8 @@ fn bench(o: &Opts) {
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
         let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        let depth = apply_depth_opts(o, &eng);
+        if o.ws5p || std::env::args().any(|a| a == "--n-pass") { tag = format!("{tag}+{depth}"); }
         let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
         if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
         if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
@@ -761,6 +839,8 @@ fn bench(o: &Opts) {
         );
         return;
     }
+    let depth = apply_depth_opts(o, &eng);
+    let depth = if o.ws5p || std::env::args().any(|a| a == "--n-pass") { format!(" [{depth}]") } else { String::new() };
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
@@ -770,7 +850,7 @@ fn bench(o: &Opts) {
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
-    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
+    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{depth}{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
@@ -1286,6 +1366,36 @@ fn main() {
             else { o.dspark_on = false; }
             bench_batch(&o);
         }
+        "bench-multiseq" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_multiseq(&o);
+        }
+        "bench-sessions" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_sessions(&o);
+        }
+        "bench-fork" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_fork(&o);
+        }
+        "harvest-dspark" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            harvest_dspark(&o);
+        }
+        "bench-persona" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_persona(&o);
+        }
+        "bench-ride" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            bench_ride(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -1464,7 +1574,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     if o.dn_q4 || o.dn_q4_wht { dn_q4 = true; }
 
     eng.verify_moe.set(moe);
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
 
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
@@ -1480,7 +1590,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
         if let Some(ref br) = patch.bridge {
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
-            } else if o.n_pass == engine::N_PASS {
+            } else if !o.n_pass_set {
                 eng.n_pass_override.set(2);
             }
         }
@@ -1630,23 +1740,43 @@ fn bench_batch(o: &Opts) {
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
     let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
     let need_slice = sample.is_some();
-    let shared_mode = !o.independent;
+    // --prompts FILE (one prompt per line, as `batch --prompts` reads it): stream i gets prompt i mod n, wrapped like -p.
+    let file_toks: Vec<Vec<u32>> = if o.prompts_file.is_empty() { Vec::new() } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+            .map(|p| tk.encode(&if o.raw { p.to_string() } else { first_turn(o, p) }, true)).collect()
+    };
+    if !o.prompts_file.is_empty() && file_toks.is_empty() { eprintln!("error: no prompts in {}", o.prompts_file); std::process::exit(1) }
+    let shared_mode = !o.independent && file_toks.is_empty();
+    let mode = if !file_toks.is_empty() { format!("prompts={}", o.prompts_file) }
+               else if shared_mode { "shared-prefix".into() } else { "independent".into() };
+    let prompt_desc = if file_toks.is_empty() { format!("{} tok", base_toks.len()) }
+                      else { format!("{:?} tok", file_toks.iter().map(|p| p.len()).collect::<Vec<_>>()) };
+    let p_max = file_toks.iter().map(|p| p.len()).max().unwrap_or(base_toks.len());
+    let stream_prompts = |b: usize| -> Vec<Vec<u32>> {
+        if !file_toks.is_empty() { return (0..b).map(|i| file_toks[i % file_toks.len()].clone()).collect(); }
+        // B slightly distinct prompts of the same length (one token changed)
+        (0..b).map(|i| {
+            let mut v = base_toks.clone();
+            let vl = v.len();
+            if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
+            v
+        }).collect()
+    };
 
     if o.dspark_on {
         let ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
             .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
         let k_tag = if o.spec_k > 0 { format!("K={}", o.spec_k) } else { "K=auto".into() };
-        println!("bench-batch (DSpark {k_tag}): prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
-                 base_toks.len(), n,
-                 if shared_mode { "shared-prefix" } else { "independent" },
+        println!("bench-batch (DSpark {k_tag}): prompt {prompt_desc}, gen {} tok/stream, mode={mode}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
+                 n,
                  if eng.kv8 { "kv8" } else { "fp16" },
                  turbo_tag,
                  if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
                  max_mem as f64 / (1u64 << 30) as f64);
         for &b in &sizes {
             let spec_k = if o.spec_k > 0 { o.spec_k } else if b == 1 { 4 } else { 3 };
-            let p_len = base_toks.len();
-            let pf = (p_len + n + spec_k + 8).div_ceil(batch::KV_BLK);
+            let pf = (p_max + n + spec_k + 8).div_ceil(batch::KV_BLK);
             let init_swa = b * pf.min(batch::SWA_RING_BLKS);
             let init_full = b * pf;
             let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
@@ -1656,13 +1786,7 @@ fn bench_batch(o: &Opts) {
             let (_, stats) = if shared_mode {
                 dspark::generate_batch_spec_shared(&mut be, &ds, &base_toks, b, n, spec_k, sample, tk.eos, false)
             } else {
-                let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
-                    let mut v = base_toks.clone();
-                    let vl = v.len();
-                    if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
-                    v
-                }).collect();
-                dspark::generate_batch_spec_independent(&mut be, &ds, &prompts, n, spec_k, sample, tk.eos, false)
+                dspark::generate_batch_spec_independent(&mut be, &ds, &stream_prompts(b), n, spec_k, sample, tk.eos, false)
             };
             let step_ms = stats.gen_time_ms / stats.steps.max(1) as f64;
             println!(
@@ -1675,20 +1799,18 @@ fn bench_batch(o: &Opts) {
         }
         return;
     }
-    println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
-             base_toks.len(), n,
-             if shared_mode { "shared-prefix" } else { "independent" },
+    println!("bench-batch: prompt {prompt_desc}, gen {} tok/stream, mode={mode}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
+             n,
              if eng.kv8 { "kv8" } else { "fp16" },
              turbo_tag,
              if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
              max_mem as f64 / (1u64 << 30) as f64);
     for &b in &sizes {
-        let p_len = base_toks.len();
         let (init_swa, init_full) = if shared_mode {
             let pf = n.div_ceil(batch::KV_BLK);
             (b * pf.min(batch::SWA_RING_BLKS), b * pf)
         } else {
-            let pf = (p_len + n).div_ceil(batch::KV_BLK);
+            let pf = (p_max + n).div_ceil(batch::KV_BLK);
             (b * pf.min(batch::SWA_RING_BLKS), b * pf)
         };
         let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
@@ -1698,14 +1820,7 @@ fn bench_batch(o: &Opts) {
         let (_, stats) = if shared_mode {
             be.generate_shared(&base_toks, b, n, sample, tk.eos, false)
         } else {
-            // Create B slightly distinct prompts of the same length so routing diverges realistically
-            let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
-                let mut v = base_toks.clone();
-                let vl = v.len();
-                if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
-                v
-            }).collect();
-            be.generate_independent(&prompts, n, sample, tk.eos, false)
+            be.generate_independent(&stream_prompts(b), n, sample, tk.eos, false)
         };
         let agg = stats.gen_tokens as f64 / stats.gen_time.as_secs_f64();
         let per = agg / b as f64;
@@ -1716,6 +1831,1158 @@ fn bench_batch(o: &Opts) {
                  stats.gen_tokens, stats.gen_time.as_secs_f64() * 1e3, ms_step, agg, per,
                  stats.kv_bytes as f64 / 1048576.0, stats.cs_bytes as f64 / 1048576.0, stats.act_bytes as f64 / 1048576.0);
         drop(be);
+    }
+}
+
+/// `bench-multiseq`: B sequences (stream i: prompt line i mod lines; `-b`, default 1,2) decoding through one dense verify
+/// block per step: with DSpark `B * (K + 1) <= 8` rows, with `--no-spec` one token per stream (`B <= 8` rows).
+/// `--check`: greedy, each stream against its own single-stream dense run (DSpark: `generate_spec_dense` at the same K;
+/// `--no-spec`: the T = 1 verify chain).
+fn bench_multiseq(o: &Opts) {
+    let spec = o.dspark_on;
+    if !spec && !o.no_spec { eprintln!("error: no DSpark drafter found (--dspark PATH, or --no-spec)"); std::process::exit(1) }
+    let mut eng = Engine::load(&o.model, o.ctx);
+    let depth = apply_depth_opts(o, &eng);
+    let tk = Tokenizer::load(&eng.g);
+    let n = if o.n_set { o.n } else { 256 };
+    let k = if !spec { 0 } else if o.spec_k > 0 { o.spec_k } else { 3 };
+    let sizes: Vec<usize> = if std::env::args().any(|a| a == "-b" || a == "--batch") {
+        o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect()
+    } else { vec![1, 2] };
+    let max_b = sizes.iter().copied().max().unwrap_or(1);
+    let lines: Vec<String> = if o.prompts_file.is_empty() { vec![o.prompt.clone()] } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    };
+    if lines.is_empty() { eprintln!("error: no prompts in {}", o.prompts_file); std::process::exit(1) }
+    let prompts: Vec<Vec<u32>> = (0..max_b).map(|i| {
+        let p = &lines[i % lines.len()];
+        tk.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let temp = if o.check || !o.temp_set { 0.0 } else { o.temp };
+    let ctx_need = prompts.iter().map(|p| p.len()).max().unwrap() + n + dspark::DS_BLOCK + 16;
+    assert!(ctx_need <= o.ctx, "context {} too small for {ctx_need}", o.ctx);
+    let mut ds = if spec {
+        Some(dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
+            .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) }))
+    } else { None };
+    println!("bench-multiseq ({depth}, {}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
+             if spec { format!("DSpark K={k}") } else { "no spec, 1 tok/stream/step".into() },
+             prompts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+             if temp > 0.0 { format!("temp={temp}") } else { "greedy".into() }, if o.check { ", check" } else { "" });
+    let dec = |ids: &[u32]| -> String {
+        let bytes: Vec<u8> = ids.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+        String::from_utf8_lossy(&bytes).replace('\n', "\\n")
+    };
+
+    // --check references: each prompt alone on the existing single-stream dense path, greedy
+    let refs: Vec<Vec<u32>> = if !o.check { Vec::new() } else {
+        (0..max_b).map(|b| {
+            let p = &prompts[b];
+            if let Some(ds) = ds.as_mut() {
+                let mut rng = 42u64;
+                let f = dspark::prefill_dense_with_dspark(&eng, ds, p, 0.0, o.top_p, o.top_k, &mut rng);
+                let (toks, st) = dspark::generate_spec_dense(&eng, ds, None, p.len(), f, n, k, 0.0, o.top_p, o.top_k, &mut rng, |_| true);
+                println!("  single-stream {b}: {} tok, E[L]={:.2}, ver {:.2} drf {:.2} ms/step",
+                         toks.len(), st.mean_accept_len(), st.verify_ms / st.steps.max(1) as f64, st.draft_ms / st.steps.max(1) as f64);
+                toks
+            } else {
+                eng.reset();
+                eng.reserve(p.len() + n + 16, false);
+                eng.ensure_batch(eng.chunk.min(256));
+                let mut cur = Session::new(&eng, &tk).prefill(p);
+                let mut toks = vec![cur];
+                for pos in p.len()..p.len() + n - 1 {
+                    let (t64, _) = eng.verify_tokens_dense(pos, &[cur], false);
+                    eng.commit_verify_dense(pos, 1);
+                    cur = t64[0].ids[0];
+                    toks.push(cur);
+                }
+                toks
+            }
+        }).collect()
+    };
+
+    for &b_len in &sizes {
+        if b_len * (k + 1) > 8 { println!("  B={b_len} | SKIPPED ({b_len} x {} rows > 8)", k + 1); continue; }
+        let mut seqs: Vec<engine::SeqState> = (0..b_len).map(|_| eng.new_seq()).collect();
+        let mut bds = ds.as_ref().map(|_| dspark::BatchDSpark::new(&eng, b_len, k, o.ctx));
+        let mut rng = o.seed;
+        let t0 = std::time::Instant::now();
+        let mut starts = vec![(0usize, 0u32); b_len];
+        // last stream first: a stream's prompt ingest refreshes the f_rnn of every lower stream too (from its own row 0),
+        // so each lower stream is ingested after it
+        for b in (0..b_len).rev() {
+            let draft = ds.as_ref().zip(bds.as_mut());
+            let f = dspark::prefill_seq_with_bds(&mut eng, &mut seqs[b], draft, b, &prompts[b], n, temp, o.top_p, o.top_k, &mut rng);
+            starts[b] = (prompts[b].len(), f);
+        }
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let draft = ds.as_ref().zip(bds.as_mut());
+        let (outs, st) = dspark::generate_multiseq_spec(&eng, draft, &seqs, &starts, n, k, temp, o.top_p, o.top_k, o.seed, tk.eos, false);
+        let steps = st.steps.max(1) as f64;
+        println!(
+            "  B={b_len} | E[L]={:4.2} (acc {:4.1}%) | {:5} tok in {:3} steps ({:6.2} ms/step) -> {:6.1} tok/s ({:5.1}/stream) | ver {:5.2} drf {:5.2} ms/step | prefill {:.0} ms",
+            st.mean_accept_len(), st.accept_rate() * 100.0, st.gen_tokens, st.steps, st.gen_time_ms / steps,
+            st.agg_tps(), st.per_seq_tps(), st.verify_ms / steps, (st.draft_ms + st.commit_ms) / steps, prefill_ms,
+        );
+        for b in 0..b_len {
+            println!("    stream {b}: {}", dec(&outs[b][..outs[b].len().min(32)]));
+            if o.check {
+                let (got, exp) = (&outs[b], &refs[b]);
+                let m = got.len().min(exp.len()).min(n);
+                match (0..m).find(|&i| got[i] != exp[i]) {
+                    None => println!("    check stream {b}: identical to single-stream over {m} tokens"),
+                    Some(i) => println!("    check stream {b}: first divergence at token {i} of {m}: got {} {:?}, single-stream {} {:?}",
+                                        got[i], dec(&[got[i]]), exp[i], dec(&[exp[i]])),
+                }
+            }
+        }
+    }
+}
+
+/// `harvest-dspark`: DSpark training shards (`inkling::harvest`). Each `--prompts` line (chat-wrapped unless `--raw`)
+/// runs in a fresh session: prefill, then `generate` of up to `-n` tokens (default 256) under `--policy` (default the
+/// inkarus one) at spec K `--spec-k` (default 3), greedy unless `--temp`, the drafter logging what it ingests and the
+/// verify rows it commits. One `shard_NNNNN.safetensors` per sequence in `--out`, `--harvest-k` draft steps per anchor
+/// (default 4), every `--stride`-th anchor (default 1). `--dump-draft`: also `shard_NNNNN.draft.safetensors`, the
+/// drafter's own drafts at every anchor from the shard's inputs (`DSpark::replay_drafts`); with `--dspark-bf16` from a
+/// second copy of the drafter loaded with BF16 linears instead of the policy's Q4. `--check`: each prompt first runs
+/// with the log off, and the tokens are compared.
+fn harvest_dspark(o: &Opts) {
+    use inkling::api::{Inkling, LoadCfg, Sampling};
+    use inkling::harvest::{le_bytes, safetensors_bytes, StTensor};
+    fn die(m: String) -> ! {
+        eprintln!("error: {m}");
+        std::process::exit(1)
+    }
+    if !o.dspark_on {
+        die("harvest-dspark needs a DSpark model (--dspark PATH)".into());
+    }
+    if o.out.is_empty() {
+        die("harvest-dspark needs --out DIR".into());
+    }
+    let k = o.harvest_k;
+    if !(1..=dspark::DS_MAX_SPEC).contains(&k) || o.stride == 0 {
+        die(format!("--harvest-k in 1..={}, --stride at least 1", dspark::DS_MAX_SPEC));
+    }
+    let policy = if o.policy != "sweep" { o.policy.clone() } else { "4L+ws5p+dspark+loopcd:0.25+dyn_think".into() };
+    let n = if o.n_set { o.n } else { 256 };
+    let spec_k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| die(format!("{path}: {e}")))
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        die(format!("no prompts in {path}"));
+    }
+    let cfg = LoadCfg { model: o.model.clone(), dspark: Some(o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| die(e));
+    if !info.dspark {
+        die(format!("policy {policy} has no +dspark: nothing drafts"));
+    }
+    ink.set_spec_k(spec_k);
+    let s = Sampling { temp: if o.temp_set { o.temp } else { 0.0 }, top_p: o.top_p, top_k: o.top_k };
+    let mut bf16 = (o.dump_draft && o.dspark_bf16).then(|| {
+        dspark::DSpark::load_with_opts(&ink.eng, &o.dspark, ink.max_ctx(), false, true).unwrap_or_else(|e| die(e))
+    });
+    std::fs::create_dir_all(&o.out).unwrap_or_else(|e| die(format!("{}: {e}", o.out)));
+    let eos = ink.eos();
+    let home = ink.current();
+    println!("harvest-dspark: policy {policy} (loops {}, ignored {:?}), spec K {spec_k}, shard K {k}, stride {}, {} prompts x {n} tok, temp {} top_p {} top_k {} seed {}, out {}{}",
+             info.loops, info.ignored, o.stride, lines.len(), s.temp, s.top_p, s.top_k, o.seed, o.out,
+             if o.dump_draft { if bf16.is_some() { ", dump-draft (BF16 drafter)" } else { ", dump-draft (policy drafter)" } } else { "" });
+    let (mut tot_l, mut tot_n, mut tot_bytes) = (0usize, 0usize, 0usize);
+    for (i, line) in lines.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let prompt = ink.encode(&if o.raw { line.clone() } else { first_turn(o, line) }, true);
+        // The prompt in a fresh session (left current), prefill then generate, with the drafter's log on when `capture`.
+        let run = |ink: &mut Inkling, capture: bool| {
+            let id = ink.new_session(prompt.len() + n + 256).unwrap_or_else(|e| die(e));
+            ink.switch(id).unwrap_or_else(|e| die(e));
+            ink.reseed(o.seed.wrapping_add(i as u64));
+            if capture {
+                ink.ds.as_mut().expect("dspark").harvest = Some(Box::default());
+            }
+            let fed = ink.prefill(&prompt).unwrap_or_else(|e| die(e));
+            let a = ink.first_token(&fed, &s);
+            let g = ink.generate(a, n, &s, &mut |t| t != eos).unwrap_or_else(|e| die(e));
+            (id, g, ink.ds.as_mut().expect("dspark").harvest.take())
+        };
+        let finish = |ink: &mut Inkling, id| {
+            ink.switch(home).unwrap_or_else(|e| die(e));
+            ink.drop_session(id).unwrap_or_else(|e| die(e));
+        };
+        // `--check`: the same run with the log off first, to compare tokens (the log adds no GPU command).
+        let plain = o.check.then(|| {
+            let (id0, g0, _) = run(&mut ink, false);
+            finish(&mut ink, id0);
+            g0.toks
+        });
+        let (id, g, h) = run(&mut ink, true);
+        let h = h.expect("harvest log");
+        if let Some(p) = plain {
+            let same = p == g.toks;
+            println!("[{i}] log off vs on: {}", if same { format!("same {} tokens", p.len()) } else { format!("DIFFERENT tokens ({} vs {})", p.len(), g.toks.len()) });
+        }
+        // Every known token from position 0: the fed ones, then the pending one or the prediction after the last fed.
+        let mut seq = prompt.clone();
+        seq.extend_from_slice(&g.toks);
+        if g.pending.is_none() {
+            seq.extend(g.next);
+        }
+        assert_eq!(g.end_pos, prompt.len() + g.toks.len() - g.pending.is_some() as usize, "generate's end_pos vs its tokens");
+        let gen_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let shard = match h.shard(&seq, k, o.stride) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("[{i}] prompt {} tok, gen {} tok: {e}; no shard", prompt.len(), g.toks.len());
+                finish(&mut ink, id);
+                continue;
+            }
+        };
+        drop(h);
+        if shard.anchors.is_empty() {
+            println!("[{i}] prompt {} tok, gen {} tok: no anchor (L {}, positions with no row {}); no shard", prompt.len(), g.toks.len(), shard.l, shard.no_row);
+            finish(&mut ink, id);
+            continue;
+        }
+        let meta: Vec<(&str, String)> = vec![
+            ("format", "inkling harvest-dspark v1: taps [4,L,E] f16 at positions 0..L; tok_ids [L+K+1]; topk [N,K,64] = target rows at anchors+0..K-1, post-softcap".into()),
+            ("policy", policy.clone()),
+            ("spec_k", spec_k.to_string()),
+            ("k", k.to_string()),
+            ("stride", o.stride.to_string()),
+            ("temp", s.temp.to_string()),
+            ("top_p", s.top_p.to_string()),
+            ("top_k", s.top_k.to_string()),
+            ("seed", o.seed.to_string()),
+            ("softcap", ink.eng.effective_decode_softcap().to_string()),
+            ("prompt_len", prompt.len().to_string()),
+            ("gen_toks", g.toks.len().to_string()),
+            ("model", o.model.clone()),
+            ("dspark", o.dspark.clone()),
+            ("prompt", line.clone()),
+        ];
+        let bytes = safetensors_bytes(&shard.tensors(), &meta);
+        let file = format!("{}/shard_{i:05}.safetensors", o.out);
+        std::fs::write(&file, &bytes).unwrap_or_else(|e| die(format!("{file}: {e}")));
+        let mut depths = std::collections::BTreeMap::<u8, usize>::new();
+        for &d in &shard.depth {
+            *depths.entry(d).or_default() += 1;
+        }
+        let n_anc = shard.anchors.len();
+        println!("[{i}] prompt {} tok, gen {} tok in {} steps ({:.2} tok/step), {gen_ms:.0} ms; L {} anchors {n_anc} (positions with no row {}), \
+                  top-1 != next token at {} of {} anchor steps, depth {:?}; {file} {:.1} MiB (taps {:.1} MiB)",
+                 prompt.len(), g.toks.len(), g.steps, g.toks.len() as f64 / g.steps.max(1) as f64, shard.l, shard.no_row,
+                 shard.argmax_miss, n_anc * k, depths, bytes.len() as f64 / 1048576.0, (shard.taps.len() * 2) as f64 / 1048576.0);
+        tot_l += shard.l;
+        tot_n += n_anc;
+        tot_bytes += bytes.len();
+        if o.check {
+            // The drafter's context rings from the shard's taps alone (as the trainer's model gets them) against the
+            // ones the run left: the capture is what was ingested. Positions the run's later ones overwrote in the
+            // smallest ring are skipped.
+            let cap = ink.ds.as_ref().expect("dspark").ctx_caps().into_iter().min().unwrap_or(0);
+            let lo = g.end_pos.saturating_sub(cap);
+            if lo < shard.l {
+                let live = ink.dspark_ctx_hashes(lo..shard.l);
+                let ds = ink.ds.as_mut().expect("dspark");
+                ds.reset();
+                ds.ingest_context_kv_host(&ink.eng, &shard.taps, shard.l, 0);
+                let again = ink.dspark_ctx_hashes(lo..shard.l);
+                match (0..live.len().min(again.len())).find(|&j| live[j] != again[j]) {
+                    None if live.len() == again.len() => println!("[{i}] drafter context from the shard's taps vs the run's: identical at positions {lo}..{}", shard.l),
+                    None => println!("[{i}] drafter context: hash counts DIFFER ({} vs {})", live.len(), again.len()),
+                    Some(j) => println!("[{i}] drafter context from the shard's taps vs the run's: DIFFER, first at position {}", lo + j),
+                }
+            } else {
+                println!("[{i}] drafter context check skipped: the run overwrote every ring slot of positions < L");
+            }
+        }
+        if o.dump_draft {
+            let t1 = std::time::Instant::now();
+            let anchors: Vec<usize> = shard.anchors.iter().map(|&a| a as usize).collect();
+            let ds = match bf16.as_mut() {
+                Some(d) => d,
+                None => ink.ds.as_mut().expect("dspark"),
+            };
+            let d = ds.replay_drafts(&ink.eng, &shard.taps, shard.l, &seq, &anchors, k);
+            let mut ids = Vec::with_capacity(n_anc * k);
+            let (mut tids, mut tvals) = (Vec::with_capacity(n_anc * k * 64), Vec::with_capacity(n_anc * k * 64));
+            let (mut same_top1, mut first_ok) = (0usize, 0usize);
+            for (ni, (di, ti, tv)) in d.iter().enumerate() {
+                ids.extend(di.iter().map(|&x| x as i32));
+                tids.extend(ti.iter().map(|&x| x as i32));
+                tvals.extend_from_slice(tv);
+                same_top1 += di.iter().enumerate().filter(|&(j, &x)| x as i32 == shard.topk_ids[(ni * k + j) * 64]).count();
+                first_ok += (di[0] as i64 == shard.tok_ids[anchors[ni] + 1]) as usize;
+            }
+            let t = [
+                StTensor { name: "anchors", dtype: "I64", shape: vec![n_anc], data: le_bytes(&shard.anchors, i64::to_le_bytes) },
+                StTensor { name: "draft_ids", dtype: "I32", shape: vec![n_anc, k], data: le_bytes(&ids, i32::to_le_bytes) },
+                StTensor { name: "draft_topk_ids", dtype: "I32", shape: vec![n_anc, k, 64], data: le_bytes(&tids, i32::to_le_bytes) },
+                StTensor { name: "draft_topk_logits", dtype: "F32", shape: vec![n_anc, k, 64], data: le_bytes(&tvals, f32::to_le_bytes) },
+            ];
+            let dmeta: Vec<(&str, String)> = vec![
+                ("format", "inkling harvest-dspark draft dump v1: per anchor and step j, the drafted id (fed to step j+1) and its top 64 post-softcap (top 8 per group merged: compare by id)".into()),
+                ("shard", file.clone()),
+                ("drafter", if bf16.is_some() { "BF16 linears, Q8_32 Markov head".into() } else { "policy drafter: Q4_32 linears, Q8_32 Markov head".into() }),
+                ("k", k.to_string()),
+            ];
+            let dfile = format!("{}/shard_{i:05}.draft.safetensors", o.out);
+            std::fs::write(&dfile, safetensors_bytes(&t, &dmeta)).unwrap_or_else(|e| die(format!("{dfile}: {e}")));
+            println!("[{i}] draft dump {dfile}: draft = target top-1 at {same_top1} of {} steps, first step = next token at {first_ok} of {n_anc} anchors, {:.0} ms",
+                     n_anc * k, t1.elapsed().as_secs_f64() * 1e3);
+        }
+        finish(&mut ink, id);
+    }
+    println!("harvest-dspark: {} sequences, {tot_l} positions, {tot_n} anchors, {:.1} MiB in {}", lines.len(), tot_bytes as f64 / 1048576.0, o.out);
+}
+
+/// `bench-sessions`: B sessions (`-b`, default 3, 2..=8) on one engine through `inkling::api`, session b on prompt line
+/// b of `--prompts` (default `bench_prompts.txt`), greedy, `-n` tokens each (default 256), stopping at EOS, `--policy`
+/// (default `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K fixed (`--spec-k`, default 3) so runs repeat.
+/// - References, each prompt alone in a fresh session: `generate` uninterrupted, `generate` in the turns of (a), and the
+///   T = 1 dense verify chain (timed; with think steering on, each step steered from the session's own dyn_think state
+///   as `generate` steers, and the steered steps counted).
+/// - (a) round robin: `switch` + `generate` 16 tokens per turn; every switch timed.
+/// - (b) `step_many` over all sessions in calls of up to 64 tokens, one of them current. The first call stops every
+///   session at its 40th token with its next step in flight; the batched calls end 32 tokens short of `-n` and each
+///   session finishes alone (the single path, its drafter context stale). A refusal (a policy the multi verify does
+///   not run) is printed and the arm skipped.
+/// - Session 0 is prefilled first, stays parked through both arms, then generates: its state must have survived.
+///
+/// Parity: (a) against the same turns alone (only the switches differ), session 0 against `generate` alone, (b) against
+/// the T = 1 chain (same kernels); the references against each other (different step boundaries or kernels: agreement
+/// is reported, not required).
+fn bench_sessions(o: &Opts) {
+    use inkling::api::{GenOut, Inkling, LoadCfg, Sampling, SessionId};
+    const RR_CHUNK: usize = 16;
+    const MANY_CHUNK: usize = 64;
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" {
+        o.policy.clone()
+    } else if spec {
+        "4L+ws5p+dspark".into()
+    } else {
+        "4L+ws5p".into()
+    };
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n = if o.n_set { o.n } else { 256 };
+    let b_len: usize = if std::env::args().any(|a| a == "-b" || a == "--batch") {
+        o.batch.split(',').next().unwrap_or("3").trim().parse().expect("-b")
+    } else { 3 };
+    assert!((2..=8).contains(&b_len), "bench-sessions: -b 2..=8");
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    let prompts: Vec<Vec<u32>> = (0..b_len).map(|i| {
+        let p = &lines[i % lines.len()];
+        ink.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let role_ctx = prompts.iter().map(Vec::len).max().unwrap() + n + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-sessions: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, {b_len} sessions, prompts {:?} tok, {n} tok each, greedy, ctx main {} roles {role_ctx}",
+             info.loops, info.dspark, info.ignored, prompts.iter().map(Vec::len).collect::<Vec<_>>(), ink.max_ctx());
+    let dec = |ink: &Inkling, ids: &[u32]| ink.decode(&ids[..ids.len().min(24)]).replace('\n', "\\n");
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    // A fresh session with `p` prefilled: (id, greedy first token). The current session stays current.
+    let fresh = |ink: &mut Inkling, p: &[u32]| -> (SessionId, u32) {
+        let home = ink.current();
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        let fed = ink.prefill(p).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.switch(home).expect("switch");
+        (id, a)
+    };
+    let main_id = ink.current();
+
+    // Session 0: prefilled now, generated after both arms.
+    let main_anchor = { let f = ink.prefill(&prompts[0]).expect("prefill"); ink.first_token(&f, &s) };
+
+    // Where a session continues after a GenOut: (anchor, whether it was emitted already), or None when nothing is left.
+    let cont = |g: &GenOut| -> Option<(u32, bool)> { match (g.pending, g.next) { (Some(p), _) => Some((p, true)), (None, Some(x)) => Some((x, false)), _ => None } };
+    // One round-robin turn on the current session: up to RR_CHUNK new tokens from (anchor, emitted already) into `out`;
+    // where it goes on, or None when it is done.
+    let turn = |ink: &mut Inkling, (a, seen): (u32, bool), out: &mut Vec<u32>| -> Option<(u32, bool)> {
+        let m = (n - out.len()).min(RR_CHUNK) + seen as usize;
+        let g = ink.generate(a, m, &s, &mut |t| t != eos).expect("generate");
+        out.extend_from_slice(&g.toks[seen as usize..]);
+        if out.len() >= n || out.last() == Some(&eos) { None } else { cont(&g) }
+    };
+
+    // References, each prompt alone in a fresh session: generate uninterrupted, generate in round-robin turns, the T=1
+    // dense verify chain.
+    let (mut ref_gen, mut ref_rr, mut ref_t1) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ref_toks, mut ref_ms) = (0usize, 0f64);
+    let (mut t1_toks, mut t1_ms, mut t1_steered) = (0usize, 0f64, Vec::new());
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    for p in &prompts {
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let (mut out, mut at) = (Vec::new(), Some((a, false)));
+        while let Some(x) = at { at = turn(&mut ink, x, &mut out); }
+        ref_rr.push(out);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
+        ref_toks += g.toks.len();
+        ref_ms += g.wall_ms;
+        ref_gen.push(g.toks);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+        let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+        let mut steered = 0usize;
+        let t = std::time::Instant::now();
+        while toks.len() < n && cur != eos {
+            if steer {
+                let sc = dt.steer(&ts_cfg, true);
+                steered += (sc != 0.0) as usize;
+                ink.eng.think_steer_scales.set([sc; 8]);
+            }
+            let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+            ink.eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            toks.push(cur);
+            dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+            dt.retune(&ts_cfg);
+            pos += 1;
+        }
+        if steer {
+            ink.eng.think_steer_scales.set([0.0; 8]);
+        }
+        t1_ms += t.elapsed().as_secs_f64() * 1e3;
+        t1_toks += toks.len() - 1;
+        t1_steered.push((steered, toks.len() - 1));
+        ref_t1.push(toks);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+    }
+    println!("  alone, generate: {ref_toks} tok in {ref_ms:.0} ms -> {:.1} tok/s | T=1 chain: {t1_toks} tok in {t1_ms:.0} ms -> {:.1} tok/s",
+             ref_toks as f64 / (ref_ms * 1e-3), t1_toks as f64 / (t1_ms * 1e-3));
+    for b in 0..b_len {
+        let st = if steer { format!(" | T=1 chain steered {} of {} steps", t1_steered[b].0, t1_steered[b].1) } else { String::new() };
+        println!("    prompt {b}: {}  | generate vs T=1 chain: {} | generate vs in turns: {}{st}", dec(&ink, &ref_gen[b]),
+                 first_div(&ref_gen[b], &ref_t1[b]), first_div(&ref_gen[b], &ref_rr[b]));
+    }
+
+    // (a) round robin with switches.
+    let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
+    let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
+    let mut sw_us: Vec<f64> = Vec::new();
+    let t0 = std::time::Instant::now();
+    while st.iter().any(Option::is_some) {
+        for b in 0..b_len {
+            let Some(x) = st[b] else { continue };
+            let t = std::time::Instant::now();
+            ink.switch(sess[b].0).expect("switch");
+            sw_us.push(t.elapsed().as_secs_f64() * 1e6);
+            st[b] = turn(&mut ink, x, &mut outs[b]);
+        }
+    }
+    let rr_ms = t0.elapsed().as_secs_f64() * 1e3;
+    ink.switch(main_id).unwrap();
+    for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+    let rr_toks: usize = outs.iter().map(Vec::len).sum();
+    sw_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("  (a) round robin, {RR_CHUNK} tok per turn: {rr_toks} tok in {rr_ms:.0} ms -> {:.1} tok/s | {} switches: median {:.1} us, max {:.1} us, total {:.2} ms",
+             rr_toks as f64 / (rr_ms * 1e-3), sw_us.len(), sw_us[sw_us.len() / 2], sw_us[sw_us.len() - 1], sw_us.iter().sum::<f64>() * 1e-3);
+    for b in 0..b_len {
+        println!("    session {b} vs the same turns alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_rr[b]), first_div(&outs[b], &ref_gen[b]));
+    }
+
+    // (b) step_many, with one of its sessions current (the engine's own sequence in the block, as main would be). The
+    // first call stops every session at its STOP_AT-th token, while its next step is already on the GPU (that step feeds
+    // the token: `pending: None`, `next` set). The batched calls end TAIL tokens short and each session finishes alone
+    // (a one-job step_many: the single path, its drafter context stale). Only the batched calls are timed.
+    const STOP_AT: usize = 40;
+    const TAIL: usize = 32;
+    let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
+    ink.switch(sess[0].0).unwrap();
+    let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
+    let target = n.saturating_sub(TAIL).max(STOP_AT + 1);
+    let (mut calls, mut fed_stops, mut refused, mut many_ms) = (0usize, 0usize, None, 0f64);
+    loop {
+        let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some() && outs[b].len() < target).collect();
+        if live.is_empty() { break; }
+        let first = calls == 0;
+        let max = live.iter().map(|&b| (target - outs[b].len()).min(MANY_CHUNK) + st[b].unwrap().1 as usize).min().unwrap();
+        let jobs: Vec<(SessionId, u32)> = live.iter().map(|&b| (sess[b].0, st[b].unwrap().0)).collect();
+        let mut count = vec![0usize; b_len];
+        let t = std::time::Instant::now();
+        let r = ink.step_many(&jobs, max, &s, &mut |id, _| {
+            let b = sess.iter().position(|x| x.0 == id).unwrap();
+            count[b] += 1;
+            !(first && count[b] == STOP_AT)
+        });
+        many_ms += t.elapsed().as_secs_f64() * 1e3;
+        let res = match r { Ok(r) => r, Err(e) => { refused = Some(e); break; } };
+        assert_eq!(ink.current(), sess[0].0, "step_many keeps the current session");
+        calls += 1;
+        for (&b, g) in live.iter().zip(&res) {
+            fed_stops += (first && g.pending.is_none()) as usize;
+            let seen = st[b].unwrap().1 as usize;
+            outs[b].extend_from_slice(&g.toks[seen..]);
+            st[b] = if outs[b].len() >= n || outs[b].last() == Some(&eos) { None } else { cont(g) };
+        }
+    }
+    let many_toks: usize = outs.iter().map(Vec::len).sum();
+    let mut alone_toks = 0usize;
+    let batched: Vec<usize> = outs.iter().map(Vec::len).collect();
+    if refused.is_none() {
+        for b in 0..b_len {
+            let Some((a, seen)) = st[b] else { continue };
+            let m = n - outs[b].len() + seen as usize;
+            let g = ink.step_many(&[(sess[b].0, a)], m, &s, &mut |_, _| true).expect("step_many alone");
+            alone_toks += g[0].toks.len() - seen as usize;
+            outs[b].extend_from_slice(&g[0].toks[seen as usize..]);
+        }
+    }
+    ink.switch(main_id).unwrap();
+    for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+    if let Some(e) = refused {
+        println!("  (b) step_many refused: {e}");
+    } else {
+        println!("  (b) step_many, up to {MANY_CHUNK} tok per call: {many_toks} tok batched in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls; first call stopped at token {STOP_AT}: {fed_stops}/{b_len} fed by the step in flight | then {alone_toks} tok alone on the single path",
+                 many_toks as f64 / (many_ms * 1e-3), (many_toks as f64 / many_ms) / (rr_toks as f64 / rr_ms),
+                 (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
+        for b in 0..b_len {
+            let k = batched[b].min(ref_t1[b].len());
+            println!("    session {b} vs T=1 chain alone: batched part {} | whole {} | vs generate alone: {}",
+                     first_div(&outs[b][..k], &ref_t1[b][..k]), first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
+        }
+    }
+
+    // Session 0, parked through all of it.
+    let g = ink.generate(main_anchor, n, &s, &mut |t| t != eos).expect("generate");
+    println!("  session 0 after both arms vs generate alone: {} ({} sessions live)", first_div(&g.toks, &ref_gen[0]), ink.sessions().len());
+}
+
+/// `bench-persona`: `Inkling::step_many_with`, sessions under the persona `--adapter PATH.ilora` (blended at
+/// `--adapter-strength`, default 1.0, as the harness blends a role adapter) or under none; greedy, `--policy` (default
+/// `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K `--spec-k` (default 3), `-n` tokens (default 128). Row i takes
+/// prompt line i of `--prompts` (default `bench_prompts.txt`). Patterns (`A` the adapter, `-` none), B = 2 then 3: none,
+/// mixed (`A-`, `A-A`: one hook on two rows not next to each other; `-AA`, `AA-`: a two-row group after or before a
+/// row without), all (`AA`, `AAA`). An untimed warm-up runs first.
+/// - Each row's tokens against its prompt's T = 1 dense verify chain alone under the same persona (a fresh session
+///   prefilled under it, as the batched sessions are): must be identical. The chains with and without the adapter
+///   must differ (else the parity proves nothing about the adapter).
+/// - Speed: each pattern's tok/s (tokens after the anchors over the call's wall time), against the no-adapter pattern
+///   at the same B and against the same sessions served one after another alone on the single path (`generate`, with
+///   DSpark when the policy has it), each under its persona.
+/// - Refusals: `step_many_with` with one job under a hook, or with the hook in the engine; `step_many` with it there.
+fn bench_persona(o: &Opts) {
+    use inkling::api::{Inkling, LoadCfg, Sampling, SessionId};
+    use persona::{PersonaAdapter, PersonaHook, PersonaParts};
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" { o.policy.clone() } else if spec { "4L+ws5p+dspark".into() } else { "4L+ws5p".into() };
+    if !o.adapter_set { eprintln!("error: bench-persona needs --adapter PATH.ilora"); std::process::exit(2) }
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n = if o.n_set { o.n } else { 128 };
+    let ad = PersonaAdapter::load(&ink.eng, &o.adapter).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let mut hook = PersonaHook::new(&ink.eng, ad, PersonaAdapter::empty(&ink.eng, "none"));
+    hook.set_blend(&ink.eng, 0.0, o.adapter_strength, PersonaParts::All);
+    let (lin, moe, router) = (hook.has_attn_lora(), hook.has_moe_lora(), hook.merges_router());
+    // the hook is outside the engine (`held`) or in its slot (`Engine::persona`)
+    let mut held = Some(hook);
+    let slot = |ink: &Inkling, held: &mut Option<PersonaHook>, on: bool| {
+        let mut sl = ink.eng.persona.borrow_mut();
+        if on && sl.is_none() { *sl = held.take(); }
+        if !on && sl.is_some() { *held = sl.take(); }
+    };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    const ROWS: usize = 3;
+    let prompts: Vec<Vec<u32>> = (0..ROWS).map(|i| {
+        let p = &lines[i % lines.len()];
+        ink.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let role_ctx = prompts.iter().map(Vec::len).max().unwrap() + n + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-persona: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, adapter {} at strength {} (LoRA deltas {lin}, expert LoRA {moe} (the dense verify applies none), router LoRA {router}), prompts {:?} tok, {n} tok each, greedy",
+             info.loops, info.dspark, info.ignored, o.adapter, o.adapter_strength, prompts.iter().map(Vec::len).collect::<Vec<_>>());
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    let main_id = ink.current();
+    // A fresh session with `p` prefilled under the adapter or none: (id, greedy first token). Main stays current, the
+    // hook ends outside the engine.
+    let fresh = |ink: &mut Inkling, held: &mut Option<PersonaHook>, p: &[u32], on: bool| -> (SessionId, u32) {
+        slot(ink, held, on);
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        let fed = ink.prefill(p).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.switch(main_id).expect("switch");
+        slot(ink, held, false);
+        (id, a)
+    };
+
+    // Warm-up, untimed: a first generate and a first step_many_with (pipeline builds, first allocations).
+    {
+        let (id, a) = fresh(&mut ink, &mut held, &prompts[0], false);
+        ink.switch(id).unwrap();
+        ink.generate(a, 16, &s, &mut |t| t != eos).expect("generate");
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+        let (x, y) = (fresh(&mut ink, &mut held, &prompts[0], true), fresh(&mut ink, &mut held, &prompts[1], false));
+        let h = held.as_ref().unwrap();
+        ink.step_many_with(&[(x.0, x.1, Some(h)), (y.0, y.1, None)], 16, &s, &mut |_, _| true).expect("step_many_with");
+        ink.drop_session(x.0).unwrap();
+        ink.drop_session(y.0).unwrap();
+    }
+
+    // References per (prompt, adapter): the T=1 dense verify chain and generate, each alone in a fresh session.
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    let at = |i: usize, on: bool| i * 2 + on as usize;
+    let mut chain: Vec<Vec<u32>> = vec![Vec::new(); ROWS * 2];
+    let mut alone: Vec<(usize, f64)> = vec![(0, 0.0); ROWS * 2];
+    for i in 0..ROWS {
+        for on in [false, true] {
+            let (id, a) = fresh(&mut ink, &mut held, &prompts[i], on);
+            slot(&ink, &mut held, on);
+            ink.switch(id).unwrap();
+            let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+            let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+            while toks.len() < n && cur != eos {
+                if steer { ink.eng.think_steer_scales.set([dt.steer(&ts_cfg, true); 8]); }
+                let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+                ink.eng.commit_verify_dense(pos, 1);
+                cur = t64[0].ids[0];
+                toks.push(cur);
+                dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+                dt.retune(&ts_cfg);
+                pos += 1;
+            }
+            if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
+            ink.switch(main_id).unwrap();
+            ink.drop_session(id).unwrap();
+
+            let (id, a) = fresh(&mut ink, &mut held, &prompts[i], on);
+            slot(&ink, &mut held, on);
+            ink.switch(id).unwrap();
+            let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
+            ink.switch(main_id).unwrap();
+            ink.drop_session(id).unwrap();
+            slot(&ink, &mut held, false);
+            println!("  prompt {i} {}: alone, generate {:.1} tok/s | generate vs T=1 chain: {}", if on { "adapter" } else { "none   " },
+                     (g.toks.len() - 1) as f64 / (g.wall_ms * 1e-3), first_div(&g.toks, &toks));
+            alone[at(i, on)] = (g.toks.len() - 1, g.wall_ms);
+            chain[at(i, on)] = toks;
+        }
+        println!("  prompt {i}: T=1 chain with the adapter vs without: {}", first_div(&chain[at(i, true)], &chain[at(i, false)]));
+    }
+
+    // The patterns through step_many_with (the hook outside the engine).
+    let mut none_tps = [0f64; ROWS + 1];
+    for pat in ["--", "A-", "AA", "---", "A-A", "-AA", "AA-", "AAA"] {
+        let ons: Vec<bool> = pat.chars().map(|c| c == 'A').collect();
+        let b_len = ons.len();
+        let sess: Vec<(SessionId, u32)> = (0..b_len).map(|i| fresh(&mut ink, &mut held, &prompts[i], ons[i])).collect();
+        let r = {
+            let h = held.as_ref().expect("the hook outside the engine");
+            let jobs: Vec<(SessionId, u32, Option<&PersonaHook>)> = sess.iter().zip(&ons).map(|(&(id, a), &on)| (id, a, on.then_some(h))).collect();
+            ink.step_many_with(&jobs, n, &s, &mut |_, _| true)
+        };
+        for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+        let res = match r { Ok(r) => r, Err(e) => { println!("  B={b_len} [{pat}]: refused: {e}"); continue; } };
+        let toks: usize = res.iter().map(|g| g.toks.len() - 1).sum();
+        let tps = toks as f64 / (res[0].wall_ms * 1e-3);
+        let (a_toks, a_ms) = (0..b_len).fold((0, 0.0), |(t, m), i| (t + alone[at(i, ons[i])].0, m + alone[at(i, ons[i])].1));
+        if !ons.iter().any(|&x| x) { none_tps[b_len] = tps; }
+        let vs_none = if none_tps[b_len] > 0.0 { format!("{:.3}x no adapter", tps / none_tps[b_len]) } else { "no adapter run refused".into() };
+        println!("  B={b_len} [{pat}]: {toks} tok in {:.0} ms -> {tps:.1} tok/s ({vs_none}, {:.2}x the sessions alone one after another: {:.1} tok/s)",
+                 res[0].wall_ms, tps / (a_toks as f64 / (a_ms * 1e-3)), a_toks as f64 / (a_ms * 1e-3));
+        for (i, g) in res.iter().enumerate() {
+            println!("    row {i} ({}) vs its T=1 chain: {}", if ons[i] { "adapter" } else { "none" }, first_div(&g.toks, &chain[at(i, ons[i])]));
+        }
+    }
+
+    // Refusals.
+    let (id, a) = fresh(&mut ink, &mut held, &prompts[0], true);
+    let (id2, a2) = fresh(&mut ink, &mut held, &prompts[1], false);
+    let lone = { let h = held.as_ref().unwrap(); ink.step_many_with(&[(id, a, Some(h))], 8, &s, &mut |_, _| true) };
+    slot(&ink, &mut held, true);
+    let in_engine = ink.step_many_with(&[(id, a, None), (id2, a2, None)], 8, &s, &mut |_, _| true);
+    let many_in_engine = ink.step_many(&[(id, a), (id2, a2)], 8, &s, &mut |_, _| true);
+    slot(&ink, &mut held, false);
+    ink.drop_session(id).unwrap();
+    ink.drop_session(id2).unwrap();
+    let say = |r: Result<Vec<inkling::api::GenOut>, String>| r.err().unwrap_or_else(|| "NOT REFUSED".into());
+    println!("  refusals: step_many_with, one job with a hook: {} | step_many_with, the hook in the engine: {} | step_many, the hook in the engine: {}",
+             say(lone), say(in_engine), say(many_in_engine));
+}
+
+/// `bench-ride`: `Inkling::step_ride`, greedy, `--policy` (default `4L+ws5p+dspark`; DSpark always on), spec K fixed
+/// (`--spec-k`, default 3), `-n` tokens for main (default 256). Every session is fed one prefix (the system turn and the
+/// user turn's opening: with `--long N`, the first N tokens of `src/engine.rs`), then its own question, prompt line i of
+/// `--prompts` (main line 0, rider r line r). Main is fed the prefix, the riders are forked off it (`fork_session`), then
+/// each is fed its question, as roles forked off main would be.
+/// - Arms: 0..=min(3, 7 - K) riders; with `--adapter PATH.ilora` also 1 rider and the most riders with rider 1 under
+///   the persona (at `--adapter-strength`), main under none. Each arm on fresh forks; 0 riders is main alone through
+///   `step_ride` (`generate`).
+/// - Parity: main against main alone on `generate` (a fresh session fed the same, no fork); each rider against its own
+///   T = 1 dense verify chain (a fresh session fed the same, under the same persona) over the rider's length.
+/// - Speed: main's tok/s (tokens after the anchor over its wall time) and ms per main step, against the 0-rider arm (the
+///   bar: >= ~0.9x); the riders' tok/s; the aggregate over the call's wall time.
+fn bench_ride(o: &Opts) {
+    use inkling::api::{Inkling, LoadCfg, Sampling, SessionId};
+    use persona::{PersonaAdapter, PersonaHook, PersonaParts};
+    let policy = if o.policy != "sweep" { o.policy.clone() } else { "4L+ws5p+dspark".into() };
+    let cfg = LoadCfg { model: o.model.clone(), dspark: Some(o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n = if o.n_set { o.n } else { 256 };
+    let max_r = 3.min(7usize.saturating_sub(k));
+    let mut held: Option<PersonaHook> = o.adapter_set.then(|| {
+        let ad = PersonaAdapter::load(&ink.eng, &o.adapter).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+        let mut h = PersonaHook::new(&ink.eng, ad, PersonaAdapter::empty(&ink.eng, "none"));
+        h.set_blend(&ink.eng, 0.0, o.adapter_strength, PersonaParts::All);
+        h
+    });
+    // the hook is outside the engine (`held`) or in its slot (`Engine::persona`)
+    let slot = |ink: &Inkling, held: &mut Option<PersonaHook>, on: bool| {
+        let mut sl = ink.eng.persona.borrow_mut();
+        if on && sl.is_none() { *sl = held.take(); }
+        if !on && sl.is_some() { *held = sl.take(); }
+    };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    let turn = first_turn(o, "\u{1}");
+    let (pre, post) = turn.split_once('\u{1}').expect("the user turn");
+    let mut prefix = ink.encode(pre, true);
+    if o.long > 0 {
+        let src = std::fs::read_to_string(format!("{}/src/engine.rs", env!("CARGO_MANIFEST_DIR"))).expect("src/engine.rs");
+        let code = ink.encode(&src, false);
+        assert!(code.len() >= o.long, "--long {}: src/engine.rs has {} tokens", o.long, code.len());
+        prefix.extend(ink.encode("Here is the start of the engine's source file:\n```rust\n", false));
+        prefix.extend_from_slice(&code[..o.long]);
+        prefix.extend(ink.encode("\n```\n\n", false));
+    }
+    let questions: Vec<Vec<u32>> = (0..=max_r).map(|i| ink.encode(&format!("{}{post}", lines[i % lines.len()]), true)).collect();
+    let ctx = prefix.len() + questions.iter().map(Vec::len).max().unwrap() + n + 256;
+    assert!(ctx <= ink.max_ctx(), "bench-ride: sessions need {ctx} positions; raise -c above {}", ink.max_ctx());
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-ride: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, prefix {} tok, questions {:?} tok, main {n} tok, greedy{}",
+             info.loops, info.dspark, info.ignored, prefix.len(), questions.iter().map(Vec::len).collect::<Vec<_>>(),
+             if o.adapter_set { format!(", adapter {} at strength {}", o.adapter, o.adapter_strength) } else { String::new() });
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    let main_id = ink.current();
+    // A fresh session fed the prefix; session 0 stays current.
+    let base = |ink: &mut Inkling| -> SessionId {
+        let id = ink.new_session(ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        ink.prefill(&prefix).expect("prefill");
+        ink.switch(main_id).expect("switch");
+        id
+    };
+    // Feed question `q` to session `id`, under the persona when `on`: its greedy first token.
+    let ask = |ink: &mut Inkling, held: &mut Option<PersonaHook>, id: SessionId, q: usize, on: bool| -> u32 {
+        slot(ink, held, on);
+        ink.switch(id).expect("switch");
+        let f = ink.prefill(&questions[q]).expect("prefill");
+        let a = ink.first_token(&f, &s);
+        ink.switch(main_id).expect("switch");
+        slot(ink, held, false);
+        a
+    };
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    // The current session's T = 1 dense verify chain from `a`, n tokens or to EOS: (tokens, first steered step).
+    let chain = |ink: &mut Inkling, a: u32| -> (Vec<u32>, Option<usize>) {
+        let (mut toks, mut cur, mut pos, mut steered) = (vec![a], a, ink.fed(), None);
+        let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+        while toks.len() < n && cur != eos {
+            if steer {
+                let sc = dt.steer(&ts_cfg, true);
+                if sc != 0.0 { steered.get_or_insert(toks.len() - 1); }
+                ink.eng.think_steer_scales.set([sc; 8]);
+            }
+            let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+            ink.eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            toks.push(cur);
+            dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+            dt.retune(&ts_cfg);
+            pos += 1;
+        }
+        if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
+        (toks, steered)
+    };
+
+    // Warm-up, untimed: a first generate and a first step_ride with a rider (pipeline builds, first allocations).
+    {
+        let m = base(&mut ink);
+        let rid = ink.fork_session(m, ctx).expect("fork_session");
+        let a0 = ask(&mut ink, &mut held, m, 0, false);
+        let a1 = ask(&mut ink, &mut held, rid, max_r.min(1), false);
+        let g = ink.step_ride((m, a0), &[], 16, &s, &mut |_, _| true).expect("warm-up generate").remove(0);
+        if let Some(a) = g.pending.or(g.next) {
+            if let Err(e) = ink.step_ride((m, a), &[(rid, a1, None)], 16, &s, &mut |_, _| true) {
+                println!("  warm-up step_ride refused: {e}");
+            }
+        }
+        ink.drop_session(rid).unwrap();
+        ink.drop_session(m).unwrap();
+    }
+
+    // References: main alone on generate; each rider question's T=1 chain (question 1 also under the persona).
+    let id = base(&mut ink);
+    let a = ask(&mut ink, &mut held, id, 0, false);
+    ink.switch(id).unwrap();
+    let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
+    ink.switch(main_id).unwrap();
+    ink.drop_session(id).unwrap();
+    let alone_tps = (g.toks.len() - 1) as f64 / (g.wall_ms * 1e-3);
+    println!("  main alone, generate: {} tok in {:.0} ms, {} steps ({:.2} ms/step) -> {alone_tps:.1} tok/s",
+             g.toks.len() - 1, g.wall_ms, g.steps, g.wall_ms / g.steps.max(1) as f64);
+    let (main_ref, alone_steps) = (g.toks, g.steps);
+    // per question: (chain, first steered step) without and with the persona
+    let mut chains: Vec<[(Vec<u32>, Option<usize>); 2]> = vec![Default::default(); max_r + 1];
+    for (q, ch) in chains.iter_mut().enumerate().skip(1) {
+        for on in [false, true] {
+            if on && (q != 1 || held.is_none()) { continue; }
+            let id = base(&mut ink);
+            let a = ask(&mut ink, &mut held, id, q, on);
+            slot(&ink, &mut held, on);
+            ink.switch(id).unwrap();
+            let (toks, steered) = chain(&mut ink, a);
+            ink.switch(main_id).unwrap();
+            slot(&ink, &mut held, false);
+            ink.drop_session(id).unwrap();
+            let st = if steer { format!(", first steered step {steered:?}") } else { String::new() };
+            println!("  question {q}{}: T=1 chain {} tok{st}", if on { " under the adapter" } else { "" }, toks.len() - 1);
+            ch[on as usize] = (toks, steered);
+        }
+    }
+    if held.is_some() {
+        println!("  question 1: T=1 chain with the adapter vs without: {} (must differ, else the adapter rider proves nothing)",
+                 first_div(&chains[1][1].0, &chains[1][0].0));
+    }
+
+    // The arms: per rider, under the persona or not.
+    let mut arms: Vec<Vec<bool>> = (0..=max_r).map(|r| vec![false; r]).collect();
+    if held.is_some() && max_r >= 1 {
+        arms.push(vec![true]);
+        if max_r > 1 {
+            arms.push((0..max_r).map(|i| i == 0).collect());
+        }
+    }
+    let mut solo_tps = 0f64;
+    for ons in &arms {
+        let r = ons.len();
+        let m = base(&mut ink);
+        let rid: Vec<SessionId> = (0..r).map(|_| ink.fork_session(m, ctx).expect("fork_session")).collect();
+        let a0 = ask(&mut ink, &mut held, m, 0, false);
+        let anchors: Vec<u32> = rid.iter().zip(ons).enumerate().map(|(i, (&id, &on))| ask(&mut ink, &mut held, id, i + 1, on)).collect();
+        let res = {
+            let h = held.as_ref();
+            let riders: Vec<(SessionId, u32, Option<&PersonaHook>)> =
+                rid.iter().zip(&anchors).zip(ons).map(|((&id, &a), &on)| (id, a, if on { h } else { None })).collect();
+            ink.step_ride((m, a0), &riders, n, &s, &mut |_, _| true)
+        };
+        assert_eq!(ink.current(), main_id, "step_ride keeps the current session");
+        for &id in rid.iter().chain([&m]) { ink.drop_session(id).unwrap(); }
+        let tag: String = ons.iter().map(|&on| if on { 'A' } else { '-' }).collect();
+        let res = match res { Ok(r) => r, Err(e) => { println!("  {r} riders [{tag}]: refused: {e}"); continue; } };
+        let g = &res[0];
+        let main_toks = g.toks.len() - 1;
+        let tps = main_toks as f64 / (g.wall_ms * 1e-3);
+        if r == 0 { solo_tps = tps; }
+        let call_ms = res.last().unwrap().wall_ms.max(g.wall_ms);
+        let rider_toks: Vec<usize> = res[1..].iter().map(|x| x.toks.len() - 1).collect();
+        let all = main_toks + rider_toks.iter().sum::<usize>();
+        let vs_solo = if solo_tps > 0.0 { format!("{:.3}x 0 riders", tps / solo_tps) } else { "0-rider arm refused".into() };
+        println!("  {r} riders [{tag}]: main {main_toks} tok in {:.0} ms, {} steps ({:.2} ms/step) -> {tps:.1} tok/s ({vs_solo}, {:.3}x alone) | riders {:?} tok -> {:.1} tok/s each | aggregate {:.1} tok/s",
+                 g.wall_ms, g.steps, g.wall_ms / g.steps.max(1) as f64, tps / alone_tps, rider_toks,
+                 rider_toks.iter().sum::<usize>() as f64 / r.max(1) as f64 / (call_ms * 1e-3), all as f64 / (call_ms * 1e-3));
+        println!("    main vs generate alone: {} | steps {} vs {alone_steps} alone (equal: its drafter ingested its own taps)",
+                 first_div(&g.toks, &main_ref), g.steps);
+        for (i, (x, &on)) in res[1..].iter().zip(ons).enumerate() {
+            let (c, st) = &chains[i + 1][on as usize];
+            let steered = match st {
+                Some(p) if *p + 1 < x.toks.len() => format!(" | steered from token {p} (reached)"),
+                Some(p) => format!(" | steered only from token {p} (not reached: dyn_think unexercised)"),
+                None if steer => " | chain never steered".into(),
+                None => String::new(),
+            };
+            println!("    rider {} ({}) vs its T=1 chain: {} | pending {:?}{steered}", i + 1, if on { "adapter" } else { "none" },
+                     first_div(&x.toks, &c[..x.toks.len().min(c.len())]), x.pending.is_some());
+        }
+    }
+}
+
+/// `bench-fork`: `Inkling::fork_session` on one engine, greedy, `--policy` (default `4L+ws5p+dspark`, `4L+ws5p` without a
+/// drafter), spec K fixed (`--spec-k`, default 3). Prompt line 0 of `--prompts` (default `bench_prompts.txt`) is the
+/// conversation; lines 1 and 2 are the user turns (f2) appends. `-n` tokens after the fork (default 128), N1 = 64 before.
+/// - (f1) Session 0: prompt, generate N1, then `fork_session(0)` -> 1 while session 0 is current (the drafter's live
+///   context) and, with 1 current, `fork_session(0)` -> 2 while session 0 is parked (its `DsSeq`). Right after the
+///   forks, the drafter's context K/V hashes over the last positions of 1 and 2 must equal session 0's. Then each
+///   generates N2 from where N1 stopped, in the order 0, 1, 2. The three must equal one another and the reference (a
+///   fresh session: prompt, N1, N2 in the same calls, no fork), in tokens and verify steps (the steps see a wrong
+///   drafter context or SAM, which DSpark's lossless tokens do not). The forks' dyn_think state right after the fork
+///   must equal session 0's, and each session's after N2 the reference's: the tokens see that state only once a think
+///   span is long enough to steer (`dyn_scale` not 0).
+/// - (f2) A fresh session A (session 0's part, fresh so that its reference is exact): prompt, N1; fork A -> B with a
+///   larger capacity; A is fed its continuation and user turn 1, B the same and user turn 2; `step_many([A, B], N2)`.
+///   Each must equal its own T = 1 dense verify chain in a fresh session fed the same with no fork (bench-sessions (b)'s
+///   rule); with think steering, the chain's steered steps are counted. A refusal (a policy the multi verify does not
+///   run) is printed and (f2) skipped.
+/// - Fork cost: position, bytes copied, buffer allocation, GPU copy and host copy (ms), the process footprint before
+///   and after; then forks at the end of 1K, 4K, 16K and 32K-token contexts (those that fit `--ctx`).
+fn bench_fork(o: &Opts) {
+    use inkling::api::{Forked, GenOut, Inkling, LoadCfg, Sampling, SessionId};
+    const N1: usize = 64;
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" {
+        o.policy.clone()
+    } else if spec {
+        "4L+ws5p+dspark".into()
+    } else {
+        "4L+ws5p".into()
+    };
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n2 = if o.n_set { o.n } else { 128 };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    let prompt = ink.encode(&if o.raw { lines[0].clone() } else { first_turn(o, &lines[0]) }, true);
+    let turns: Vec<Vec<u32>> = (1..3)
+        .map(|i| ink.encode(&format!("<|end_message|><|message_user|><|content_text|>{}<|end_message|>", lines[i % lines.len()]), true))
+        .collect();
+    let role_ctx = prompt.len() + N1 + turns.iter().map(Vec::len).max().unwrap() + n2 + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-fork: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, prompt {} tok, N1 {N1}, N2 {n2}, greedy, ctx main {} forks {role_ctx}",
+             info.loops, info.dspark, info.ignored, prompt.len(), ink.max_ctx());
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    let foot = || unsafe {
+        let mut ri: libc::rusage_info_v4 = std::mem::zeroed();
+        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t);
+        ri.ri_phys_footprint as f64 / 1048576.0
+    };
+    let fork_line = |f: &Forked, f0: f64, f1: f64| {
+        format!("pos {}, {:.1} MiB copied, alloc {:.2} ms + GPU copy {:.2} ms + host {:.2} ms, footprint {f0:.0} -> {f1:.0} MiB ({:+.0})",
+                f.pos, f.bytes as f64 / 1048576.0, f.alloc_ms, f.copy_ms, f.host_ms, f1 - f0)
+    };
+    // Where a session continues after a GenOut: (anchor, whether it was emitted already).
+    let cont = |g: &GenOut| -> (u32, bool) {
+        match (g.pending, g.next) { (Some(p), _) => (p, true), (None, Some(x)) => (x, false), _ => unreachable!("a GenOut has pending or next") }
+    };
+    // Up to `n` new tokens on the current session from `c`: (the new tokens, verify steps).
+    let more = |ink: &mut Inkling, (a, seen): (u32, bool), n: usize| -> (Vec<u32>, usize) {
+        let g = ink.generate(a, n + seen as usize, &s, &mut |t| t != eos).expect("generate");
+        (g.toks[seen as usize..].to_vec(), g.steps)
+    };
+    // The current session: prompt, N1 tokens.
+    let start = |ink: &mut Inkling| -> GenOut {
+        let fed = ink.prefill(&prompt).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.generate(a, N1, &s, &mut |t| t != eos).expect("generate")
+    };
+    // A fresh session, current from now on.
+    let fresh = |ink: &mut Inkling| -> SessionId {
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        id
+    };
+    let main_id = ink.current();
+
+    // Where the current session's dyn_think stands: it steers only after enough think tokens (`dyn_scale` not 0).
+    let think_line = |ink: &Inkling| {
+        let t = ink.l17_state();
+        format!("in_think {} dyn_think_seen {} dyn_scale {}", t.in_think, t.dyn_think_seen, t.dyn_scale)
+    };
+
+    // (f1) The reference: N1 then N2, no fork.
+    let r = fresh(&mut ink);
+    let r1 = start(&mut ink);
+    let (r2, r2_steps) = more(&mut ink, cont(&r1), n2);
+    let r2_think = think_line(&ink);
+    ink.switch(main_id).unwrap();
+    ink.drop_session(r).unwrap();
+
+    let g1 = start(&mut ink);
+    let f_before = foot();
+    let (id1, fk1) = ink.fork_session_timed(main_id, role_ctx).expect("fork_session from the current session");
+    let f_mid = foot();
+    ink.switch(id1).unwrap();
+    let (id2, fk2) = ink.fork_session_timed(main_id, role_ctx).expect("fork_session from a parked session");
+    let f_after = foot();
+    println!("  (f1) fork 0 -> {} (0 current): {}", id1.0, fork_line(&fk1, f_before, f_mid));
+    println!("  (f1) fork 0 -> {} (0 parked):  {}", id2.0, fork_line(&fk2, f_mid, f_after));
+    let ids = [main_id, id1, id2];
+    let pos = ink.fed();
+    // The dyn_think part of the L17 state (the tokens see it only once a think span is long enough to steer).
+    let think = |ink: &Inkling| {
+        let t = ink.l17_state();
+        (t.in_think, t.dyn_think_seen, t.dyn_ring_pos, t.dyn_ring, t.dyn_scale.to_bits(), t.stay_toks, t.n_drops)
+    };
+    let mut hashes = Vec::new();
+    let mut thinks = Vec::new();
+    for &id in &ids {
+        ink.switch(id).unwrap();
+        hashes.push(ink.dspark_ctx_hashes(pos.saturating_sub(256)..pos));
+        thinks.push(think(&ink));
+    }
+    let mut xs = Vec::new();
+    for &id in &ids {
+        ink.switch(id).unwrap();
+        assert_eq!(ink.fed(), pos, "a fork starts at its source's position");
+        let x = more(&mut ink, cont(&g1), n2);
+        xs.push((x.0, x.1, think_line(&ink)));
+    }
+    ink.switch(main_id).unwrap();
+    println!("    N1 on session 0 vs the reference's: {} | at pos {pos}", first_div(&g1.toks, &r1.toks));
+    for (i, &id) in ids.iter().enumerate().skip(1) {
+        let hs = if hashes[0].is_empty() { "no drafter".to_string() }
+                 else if hashes[i] == hashes[0] { format!("drafter context identical ({} positions)", hashes[0].len()) }
+                 else { "drafter context DIFFERS".to_string() };
+        let ts = if thinks[i] == thinks[0] { "think state identical" } else { "think state DIFFERS" };
+        println!("    session {}: X{} vs X0 {} | {hs} | {ts}", id.0, id.0, first_div(&xs[i].0, &xs[0].0));
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        println!("    X{} vs no-fork reference: {} | verify steps {} vs {r2_steps}{} | after: {}{}", id.0, first_div(&xs[i].0, &r2), xs[i].1,
+                 if xs[i].1 == r2_steps { "" } else { " DIFFER" }, xs[i].2, if xs[i].2 == r2_think { "" } else { " DIFFERS from the reference's" });
+    }
+    ink.drop_session(id1).unwrap();
+    ink.drop_session(id2).unwrap();
+
+    // (f2) A fork and its source batched on different text.
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    // The T=1 dense verify chain on the current session from `a`: `n` tokens counting `a`, steered as `generate` steers.
+    // Also returns how many of its steps were steered.
+    let t1_chain = |ink: &mut Inkling, a: u32, n: usize| -> (Vec<u32>, usize) {
+        let (mut toks, mut cur, mut pos, mut steered) = (vec![a], a, ink.fed(), 0usize);
+        let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+        while toks.len() < n && cur != eos {
+            if steer {
+                let sc = dt.steer(&ts_cfg, true);
+                steered += (sc != 0.0) as usize;
+                ink.eng.think_steer_scales.set([sc; 8]);
+            }
+            let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+            ink.eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            toks.push(cur);
+            dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+            dt.retune(&ts_cfg);
+            pos += 1;
+        }
+        if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
+        (toks, steered)
+    };
+    // What a session that ran `start` is fed: its emitted, unfed token (if any), then user turn `b`.
+    let feed = |g: &GenOut, b: usize| -> Vec<u32> { g.pending.into_iter().chain(turns[b].iter().copied()).collect() };
+    let mut refs = Vec::new();
+    for b in 0..2 {
+        let id = fresh(&mut ink);
+        let g = start(&mut ink);
+        let f = ink.prefill(&feed(&g, b)).expect("prefill");
+        let a = ink.first_token(&f, &s);
+        refs.push(t1_chain(&mut ink, a, n2));
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+    }
+    let a_id = fresh(&mut ink);
+    let ga = start(&mut ink);
+    // B's capacity differs from A's, so its K/V rows land at other offsets.
+    let b_id = ink.fork_session(a_id, role_ctx + 1024).expect("fork_session");
+    let mut jobs = Vec::new();
+    for (b, &id) in [a_id, b_id].iter().enumerate() {
+        ink.switch(id).unwrap();
+        let f = ink.prefill(&feed(&ga, b)).expect("prefill");
+        jobs.push((id, ink.first_token(&f, &s)));
+    }
+    ink.switch(a_id).unwrap();
+    let t = std::time::Instant::now();
+    match ink.step_many(&jobs, n2, &s, &mut |_, _| true) {
+        Err(e) => println!("  (f2) step_many refused: {e}"),
+        Ok(res) => {
+            println!("  (f2) step_many([A, B], {n2}) after fork A -> B, different user turns: {} tok in {:.0} ms",
+                     res.iter().map(|g| g.toks.len()).sum::<usize>(), t.elapsed().as_secs_f64() * 1e3);
+            for (b, g) in res.iter().enumerate() {
+                let st = if steer { format!(" | T=1 chain steered {} of {} steps", refs[b].1, refs[b].0.len() - 1) } else { String::new() };
+                println!("    {} vs its T=1 chain alone: {}{st}", ["A (source)", "B (fork)"][b], first_div(&g.toks, &refs[b].0));
+            }
+        }
+    }
+    ink.switch(main_id).unwrap();
+    ink.drop_session(a_id).unwrap();
+    ink.drop_session(b_id).unwrap();
+
+    // Fork cost at longer contexts: a fresh session fed the prompt's tokens over and over up to `p` positions.
+    for p in [1024usize, 4096, 16384, 32768] {
+        if p + 128 > ink.eng.max_ctx { continue; }
+        let id = ink.new_session(p + 128).expect("new_session");
+        ink.switch(id).unwrap();
+        let toks: Vec<u32> = prompt.iter().copied().cycle().take(p).collect();
+        ink.prefill(&toks).expect("prefill");
+        let f0 = foot();
+        let (fid, fk) = ink.fork_session_timed(id, p + 64).expect("fork_session");
+        let f1 = foot();
+        println!("  fork at {p} tok: {}", fork_line(&fk, f0, f1));
+        ink.switch(main_id).unwrap();
+        ink.drop_session(fid).unwrap();
+        ink.drop_session(id).unwrap();
     }
 }
 

@@ -26,6 +26,7 @@ using namespace metal;
 
 struct ds_block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };
 struct ds_block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
+struct ds_block_q8_0 { half d; char qs[32]; };
 
 inline float ds_bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 
@@ -173,18 +174,28 @@ kernel void k_ds_embed_block(device const uchar * W [[buffer(0)]],
     float v[9];
     if (slot == 0u) {
         const ulong off = ((ulong(a.emb_hi) << 32) | ulong(a.emb_lo)) + (ulong) a.anchor_tok * a.emb_row_bytes;
-        device const ds_block_q4_K * row = (device const ds_block_q4_K *) (W + off);
         float ss = 0.0f;
-        for (int k = 0; k < 9; k++) {
-            const int j = tid, pair = j / 64, l = j % 64;
-            device const ds_block_q4_K & b = row[k];
-            const int sub = pair * 2 + (l >= 32 ? 1 : 0);
-            const uchar q = b.qs[pair * 32 + (l & 31)];
-            const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
-            float sc, m;
-            ds_scale_min_k4(sub, b.scales, sc, m);
-            v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
-            ss += v[k] * v[k];
+        if (a.emb_row_bytes == (DS_E / 32u) * 34u) {
+            device const ds_block_q8_0 * row = (device const ds_block_q8_0 *) (W + off);
+            for (int k = 0; k < 9; k++) {
+                const uint c = tid + (uint) k * 256u;
+                device const ds_block_q8_0 & b = row[c >> 5];
+                v[k] = float(b.d) * float(b.qs[c & 31u]);
+                ss += v[k] * v[k];
+            }
+        } else {
+            device const ds_block_q4_K * row = (device const ds_block_q4_K *) (W + off);
+            for (int k = 0; k < 9; k++) {
+                const int j = tid, pair = j / 64, l = j % 64;
+                device const ds_block_q4_K & b = row[k];
+                const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+                const uchar q = b.qs[pair * 32 + (l & 31)];
+                const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+                float sc, m;
+                ds_scale_min_k4(sub, b.scales, sc, m);
+                v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
+                ss += v[k] * v[k];
+            }
         }
         ss = ds_tg_sum(ss, sh, sg, lane, 8);
         const float r = rsqrt(ss / float(DS_E) + DS_EPS);
@@ -784,6 +795,79 @@ kernel void k_ds_base_logits_q6k_t(device const uchar * W [[buffer(0)]],
 template [[host_name("k_ds_base_logits_q6k_4")]] kernel void k_ds_base_logits_q6k_t<4>(device const uchar *, device const half *, device uchar *, constant DsBaseLogitsArgs &, uint, ushort, ushort);
 template [[host_name("k_ds_base_logits_q6k")]]   kernel void k_ds_base_logits_q6k_t<8>(device const uchar *, device const half *, device uchar *, constant DsBaseLogitsArgs &, uint, ushort, ushort);
 
+template <int MAX_T>
+kernel void k_ds_base_logits_q8_t(device const uchar * W [[buffer(0)]],
+                                  device const half * X [[buffer(1)]],
+                                  device uchar * OUT [[buffer(2)]],
+                                  constant DsBaseLogitsArgs & a [[buffer(5)]],
+                                  uint tg [[threadgroup_position_in_grid]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 4u + sg;
+    if (row >= a.n_vocab) return;
+    const uint T = min(a.T, (uint) MAX_T);
+    if (T == 0u) return;
+    const ulong wbase = (ulong(a.w_hi) << 32) | ulong(a.w_lo);
+    device const ds_block_q8_0 * wb = (device const ds_block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes);
+    device const half * Xb = X + a.x_off;
+    const uint sb = lane >> 2;
+    const uint q4 = lane & 3u;
+    const uint x_in_256 = sb * 32u + q4 * 8u;
+    const int nb = (int) (a.K / 256u);
+
+    #define DS_Q8_LOAD(ib) \
+        device const ds_block_q8_0 * b = wb + (ib) * 8 + sb; \
+        const float df = float(b->d); \
+        device const packed_char4 * qp = (device const packed_char4 *) (b->qs + q4 * 8u); \
+        const float4 w0 = float4(char4(qp[0])); \
+        const float4 w1 = float4(char4(qp[1])); \
+        const uint xoff = (uint) (ib) * 256u + x_in_256
+    #define DS_Q8_ACC(ti, sf) do { \
+        device const half4 * xt = (device const half4 *) (Xb + (ulong) (ti) * a.K + xoff); \
+        (sf) = precise::fma(dot(w0, float4(xt[0])) + dot(w1, float4(xt[1])), df, (sf)); \
+    } while (0)
+    #define DS_Q8_STORE(ti, sf) do { \
+        const float y = simd_sum(sf); \
+        if (lane == 0u) { \
+            const ulong idx = (ulong) (ti) * a.n_vocab + row; \
+            if (a.out_f32 != 0u) ((device float *) OUT)[idx] = y; \
+            else ((device half *) OUT)[idx] = half(y); \
+        } \
+    } while (0)
+
+    if (MAX_T <= 4) {
+        if (T == 1u) {
+            float s0 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q8_LOAD(ib); DS_Q8_ACC(0u, s0); }
+            DS_Q8_STORE(0u, s0);
+        } else if (T == 2u) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q8_LOAD(ib); DS_Q8_ACC(0u, s0); DS_Q8_ACC(1u, s1); }
+            DS_Q8_STORE(0u, s0); DS_Q8_STORE(1u, s1);
+        } else if (T == 3u) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q8_LOAD(ib); DS_Q8_ACC(0u, s0); DS_Q8_ACC(1u, s1); DS_Q8_ACC(2u, s2); }
+            DS_Q8_STORE(0u, s0); DS_Q8_STORE(1u, s1); DS_Q8_STORE(2u, s2);
+        } else {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int ib = 0; ib < nb; ib++) { DS_Q8_LOAD(ib); DS_Q8_ACC(0u, s0); DS_Q8_ACC(1u, s1); DS_Q8_ACC(2u, s2); DS_Q8_ACC(3u, s3); }
+            DS_Q8_STORE(0u, s0); DS_Q8_STORE(1u, s1); DS_Q8_STORE(2u, s2); DS_Q8_STORE(3u, s3);
+        }
+    } else {
+        float s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int ib = 0; ib < nb; ib++) {
+            DS_Q8_LOAD(ib);
+            for (uint ti = 0u; ti < T; ti++) DS_Q8_ACC(ti, s[ti]);
+        }
+        for (uint ti = 0u; ti < T; ti++) DS_Q8_STORE(ti, s[ti]);
+    }
+    #undef DS_Q8_LOAD
+    #undef DS_Q8_ACC
+    #undef DS_Q8_STORE
+}
+template [[host_name("k_ds_base_logits_q8_4")]] kernel void k_ds_base_logits_q8_t<4>(device const uchar *, device const half *, device uchar *, constant DsBaseLogitsArgs &, uint, ushort, ushort);
+template [[host_name("k_ds_base_logits_q8")]]   kernel void k_ds_base_logits_q8_t<8>(device const uchar *, device const half *, device uchar *, constant DsBaseLogitsArgs &, uint, ushort, ushort);
+
 // ------------------------------------------------------------------------------------------------------------
 // 8. Sequential Recurrent Inkling2MarkovHead:
 //    (a) k_ds_markov_context: precomputes ctx_rnn[step][768] = rnn_bias + [head_hidden[1+step], f_rnn] @ W_hi^T
@@ -1316,6 +1400,28 @@ kernel void k_ds_quant_q6k_q4(device const uchar * W [[buffer(0)]],
     const uint sh4 = (g >> 1) * 4u, sh2 = 2u * g;
     const int q6 = int(((ql >> sh4) & 0xFu) | (((qh >> sh2) & 3u) << 4)) - 32;
     const float v = float(b->d) * float(b->scales[sc_idx]) * float(q6);
+
+    float sc = 0.0f;
+    const uint q = ds_quant_q4_mse(v, sc);
+    const uint q_hi = simd_shuffle_xor(q, 4);
+    if ((lane & 4u) == 0u) {
+        const uint g4 = lane >> 3, sub = lane & 3u;
+        DST_QS[(ulong) row * (a.K >> 1) + (ulong) blk * 16ul + g4 * 4u + sub] = uchar((q & 0xFu) | ((q_hi & 0xFu) << 4));
+    }
+    if (lane == 0) DST_SC[(ulong) row * (a.K / 32u) + blk] = half(sc);
+}
+
+kernel void k_ds_quant_q8_q4(device const uchar * W [[buffer(0)]],
+                             device uchar * DST_QS [[buffer(1)]],
+                             device half * DST_SC [[buffer(2)]],
+                             constant DsBaseLogitsArgs & a [[buffer(5)]],
+                             uint2 tgp [[threadgroup_position_in_grid]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+    const uint blk = tgp.x, row = tgp.y;
+    if (row >= a.n_vocab) return;
+    const ulong wbase = (ulong(a.w_hi) << 32) | ulong(a.w_lo);
+    device const ds_block_q8_0 * b = (device const ds_block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes) + blk;
+    const float v = float(b->d) * float(b->qs[lane]);
 
     float sc = 0.0f;
     const uint q = ds_quant_q4_mse(v, sc);
@@ -2225,18 +2331,28 @@ kernel void k_ds_embed_block_batch(device const uchar * W [[buffer(0)]],
     if (slot == 0u) {
         const uint anchor_tok = ANCHORS[b];
         const ulong off = ((ulong(a.emb_hi) << 32) | ulong(a.emb_lo)) + (ulong) anchor_tok * a.emb_row_bytes;
-        device const ds_block_q4_K * row = (device const ds_block_q4_K *) (W + off);
         float ss = 0.0f;
-        for (int k = 0; k < 9; k++) {
-            const int j = tid, pair = j / 64, l = j % 64;
-            device const ds_block_q4_K & bk = row[k];
-            const int sub = pair * 2 + (l >= 32 ? 1 : 0);
-            const uchar q = bk.qs[pair * 32 + (l & 31)];
-            const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
-            float sc, m;
-            ds_scale_min_k4(sub, bk.scales, sc, m);
-            v[k] = float(bk.d) * sc * qv - float(bk.dmin) * m;
-            ss += v[k] * v[k];
+        if (a.emb_row_bytes == (DS_E / 32u) * 34u) {
+            device const ds_block_q8_0 * row = (device const ds_block_q8_0 *) (W + off);
+            for (int k = 0; k < 9; k++) {
+                const uint c = tid + (uint) k * 256u;
+                device const ds_block_q8_0 & bk = row[c >> 5];
+                v[k] = float(bk.d) * float(bk.qs[c & 31u]);
+                ss += v[k] * v[k];
+            }
+        } else {
+            device const ds_block_q4_K * row = (device const ds_block_q4_K *) (W + off);
+            for (int k = 0; k < 9; k++) {
+                const int j = tid, pair = j / 64, l = j % 64;
+                device const ds_block_q4_K & bk = row[k];
+                const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+                const uchar q = bk.qs[pair * 32 + (l & 31)];
+                const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+                float sc, m;
+                ds_scale_min_k4(sub, bk.scales, sc, m);
+                v[k] = float(bk.d) * sc * qv - float(bk.dmin) * m;
+                ss += v[k] * v[k];
+            }
         }
         ss = ds_tg_sum(ss, sh, sg, lane, 8);
         const float r = rsqrt(ss / float(DS_E) + DS_EPS);

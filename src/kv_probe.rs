@@ -111,7 +111,7 @@ pub fn run_kv_probe(
     );
 
     // 2. Prefill prompt once (with qcap if needed by any selected subtest)
-    let need_qcap = flags.heads || flags.centroid || flags.sparse || flags.rotquant;
+    let need_qcap = flags.heads || flags.centroid || flags.sparse || flags.rotquant || flags.astra;
     if need_qcap {
         assert!(
             eng.hgemm,
@@ -148,9 +148,10 @@ pub fn run_kv_probe(
         n as f64 / pf_sec.max(1e-9)
     );
 
-    // 3. Snapshot post-prefill state (cs, kv_swa) and clean CPU copy of kv_full[0..n]
+    // 3. Snapshot post-prefill state (cs, kv_swa) and clean CPU copy of kv_full[0..n] (skip huge CPU backup for vskip/kpack-only runs)
     let snap = eng.snapshot();
-    let kv_backup = backup_kv_full(eng, &full_slots, n);
+    let need_kv_backup = flags.heads || flags.rotquant || flags.centroid || flags.sparse || flags.crosspass || flags.astra;
+    let kv_backup = if need_kv_backup { backup_kv_full(eng, &full_slots, n) } else { KvFullBackup { n: 0, data: Vec::new() } };
 
     // 4. Exact FP16 reference decode
     let (ref_toks, ref_logits, ref_routes, ref_ms) = run_reference_decode(eng, &snap, n, first_tok, d);
@@ -244,6 +245,73 @@ pub fn run_kv_probe(
         eng.restore(&snap);
     }
 
+    if flags.astra {
+        probe_astra(
+            eng,
+            &full_slots,
+            &kv_backup,
+            n,
+            d,
+            has_decode_qcap,
+            &lut,
+        );
+    }
+
+    if flags.vskip {
+        println!("\n================================================================================");
+        println!("  [VSKIP GPU E2E PARETO] Local-1024 Pre-Pass + Per-Key simd_ballot Zero-V-Skip");
+        println!("  n={n} tok | d={d} teacher-forced GPU decode steps | exact FP16 reference");
+        println!("================================================================================");
+        println!("  {:>10} | {:>9} {:>8} | {:>10} {:>10} | {:>9}", "tau", "ms/step", "tok/s", "mean KL", "worst KL", "argmax");
+        for &tau in &[0.0f32, 1e-5, 3e-5, 1e-4, 2e-4, 3e-4, 5e-4, 1e-3, 2e-3, 0.0] {
+            eng.vskip_tau.set(tau);
+            let t0 = Instant::now();
+            let ev = eval_decode(eng, &snap, n, &ref_toks, &ref_logits, d);
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / d as f64;
+            println!(
+                "  {:>10.1e} | {:>7.2}ms {:>7.2} | {:>10.2e} {:>10.2e} | {:>4}/{:<4}",
+                tau, ms, 1000.0 / ms, ev.mean_kl, ev.worst_kl, ev.agree, d
+            );
+        }
+        eng.vskip_tau.set(0.0);
+    }
+
+    if flags.kpack {
+        let tau = std::env::var("INK_VSKIP_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-4f32);
+        let fsp = std::env::var("INK_FAR_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(96usize);
+        let (pk_bytes, pk_ms) = eng.prepack_far_k(n.saturating_sub(EXT));
+        println!("\n================================================================================");
+        println!("  [KPACK GPU E2E A/B/A/B] SIMD-Interleaved INT8 Far-K + {fsp} Far Splits + V-Skip (tau={tau:.1e})");
+        println!("  n={n} tok | d={d} steps | pack={:.2} MiB in {pk_ms:.2} ms GPU", pk_bytes as f64 / (1024.0 * 1024.0));
+        println!("================================================================================");
+        println!("  {:>24} | {:>9} {:>8} | {:>10} {:>10} | {:>9}", "mode", "ms/step", "tok/s", "mean KL", "worst KL", "argmax");
+        let cases: &[(&str, f32, usize, bool)] = &[
+            ("exact_fp16 (A0)",          0.0,  0,   false),
+            ("vskip_fp16_stock (A1)",    tau,  0,   false),
+            ("vskip_i8_96split (B1)",    tau,  fsp, true),
+            ("vskip_fp16_stock (A2)",    tau,  0,   false),
+            ("vskip_i8_96split (B2)",    tau,  fsp, true),
+            ("vskip_fp16_96split (C1)",  tau,  fsp, false),
+            ("vskip_i8_96split (B3)",    tau,  fsp, true),
+            ("exact_fp16 (A3)",          0.0,  0,   false),
+        ];
+        for &(label, t_val, sp_val, kp_val) in cases {
+            eng.vskip_tau.set(t_val);
+            eng.far_splits.set(sp_val);
+            eng.kpack_int8.set(kp_val);
+            let t0 = Instant::now();
+            let ev = eval_decode(eng, &snap, n, &ref_toks, &ref_logits, d);
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / d as f64;
+            println!(
+                "  {:>24} | {:>7.2}ms {:>7.2} | {:>10.2e} {:>10.2e} | {:>4}/{:<4}",
+                label, ms, 1000.0 / ms, ev.mean_kl, ev.worst_kl, ev.agree, d
+            );
+        }
+        eng.vskip_tau.set(0.0);
+        eng.far_splits.set(0);
+        eng.kpack_int8.set(false);
+    }
+
     // Free qcap before crosspass & zipf to keep peak RAM minimal
     *eng.qcap.borrow_mut() = None;
 
@@ -276,6 +344,9 @@ struct ProbeFlags {
     sparse: bool,
     crosspass: bool,
     zipf: bool,
+    astra: bool,
+    vskip: bool,
+    kpack: bool,
 }
 
 impl ProbeFlags {
@@ -287,6 +358,9 @@ impl ProbeFlags {
             sparse: false,
             crosspass: false,
             zipf: false,
+            astra: false,
+            vskip: false,
+            kpack: false,
         };
         for tok in s.split(',').map(|x| x.trim().to_ascii_lowercase()) {
             match tok.as_str() {
@@ -304,9 +378,12 @@ impl ProbeFlags {
                 "sparse" => f.sparse = true,
                 "crosspass" => f.crosspass = true,
                 "zipf" => f.zipf = true,
+                "astra" => f.astra = true,
+                "vskip" => f.vskip = true,
+                "kpack" => f.kpack = true,
                 other => {
                     eprintln!(
-                        "[kv_probe] unknown subtest '{other}' (expected all|heads|rotquant|centroid|sparse|crosspass|zipf)"
+                        "[kv_probe] unknown subtest '{other}' (expected all|heads|rotquant|centroid|sparse|crosspass|zipf|astra|vskip)"
                     );
                 }
             }
@@ -4215,4 +4292,764 @@ fn probe_zipf(
         contig(64),
         sum_b_single[3]
     );
+}
+
+// =============================================================================
+// 6. Astra Novel Metal Kill-Test:
+//    (A) Astra #1: Unweighted CS Mean-Sub (8-tok cold blocks)
+//    (B) ORCEB-Zero: Online Rescaled Certified Error-Budget Zero-V-Load Skip
+//    (C) ORCEB-Zero-Global: Same with zero per-block table (single vmax_global)
+//    (D) Astra Moonshot: Cross-Pass NoPE Softmax-Partial Transport (L11 & L17)
+// =============================================================================
+
+fn probe_astra(
+    eng: &Engine,
+    full_slots: &[FullSlotInfo],
+    bak: &KvFullBackup,
+    n: usize,
+    d: usize,
+    has_decode_qcap: bool,
+    lut: &[f32],
+) {
+    let n_full = full_slots.len();
+    let r0 = n.saturating_sub(EXT);
+    let n_cold_blks = r0 / 8;
+    println!("\n================================================================================");
+    println!("  [ASTRA KILL-TEST] Certified V-Block Skipping (#1 / ORCEB-Zero) + Moonshot Transport");
+    println!("  n={n} tok | cold far prefix r0={r0} ({n_cold_blks} x 8-tok blocks) | full_slots={n_full}");
+    println!("================================================================================");
+    if n_cold_blks == 0 {
+        println!("  SKIP: prompt too short (r0=0).");
+        return;
+    }
+
+    let (qcap_ptr, ncap) = {
+        let qc = eng.qcap.borrow();
+        let (buf, cap) = qc.as_ref().expect("qcap missing in probe_astra");
+        (buf.contents().as_ptr() as usize, *cap)
+    };
+    let q_eval: Vec<usize> = if has_decode_qcap {
+        (n..n + d.min(8)).collect()
+    } else {
+        (n.saturating_sub(8)..n).collect()
+    };
+
+    // (A) Astra #1 epsilons & (B/C) ORCEB-Zero epsilons
+    let a1_eps: [f64; 5] = [0.005, 0.01, 0.03, 0.05, 0.10];
+    let or_eps: [f64; 6] = [1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1];
+
+    // Accumulators across all (fi, g, pos):
+    // a1: [hits, total, max_linf_err, violations]
+    // or_blk / or_glb: [hits, total, max_linf_err, violations]
+    let mut a1_hits = [0u64; 5];
+    let mut a1_tot = 0u64;
+    let mut a1_max_err = [0.0f64; 5];
+    let mut a1_viol = [0u64; 5];
+
+    let mut ob_hits = [0u64; 6];
+    let mut ob_tot = 0u64;
+    let mut ob_max_err = [0.0f64; 6];
+    let mut ob_viol = [0u64; 6];
+
+    let mut og_hits = [0u64; 6];
+    let mut og_max_err = [0.0f64; 6];
+    let mut og_viol = [0u64; 6];
+
+    // (E) Per-Key ORCEB-Zero with Local-1024 Pre-Pass (ZERO metadata: vmax_arch = sqrt(128) = 11.31371)
+    //     and (F) Same with per-block vmax_B
+    let mut lk_hits = [0u64; 6];
+    let mut lk_tot = 0u64;
+    let mut lk_max_err = [0.0f64; 6];
+    let mut lk_viol = [0u64; 6];
+    let mut lk_hits_blk = [0u64; 6];
+    let mut lk_max_err_blk = [0.0f64; 6];
+    let mut lk_viol_blk = [0u64; 6];
+
+    // Also measure per-block V-std distribution & vmax distribution
+    let mut sum_s_blk = 0.0f64;
+    let mut sum_vmax_blk = 0.0f64;
+    let mut max_vmax_all = 0.0f64;
+    let mut cnt_blks = 0u64;
+
+    let n_groups = n_full * NKV;
+    let next = AtomicUsize::new(0);
+    #[derive(Clone, Default)]
+    struct GroupRes {
+        a1_hits: [u64; 5],
+        a1_tot: u64,
+        a1_max_err: [f64; 5],
+        a1_viol: [u64; 5],
+        ob_hits: [u64; 6],
+        ob_tot: u64,
+        ob_max_err: [f64; 6],
+        ob_viol: [u64; 6],
+        og_hits: [u64; 6],
+        og_max_err: [f64; 6],
+        og_viol: [u64; 6],
+        lk_hits: [u64; 6],
+        lk_tot: u64,
+        lk_max_err: [f64; 6],
+        lk_viol: [u64; 6],
+        lk_hits_blk: [u64; 6],
+        lk_max_err_blk: [f64; 6],
+        lk_viol_blk: [u64; 6],
+        sum_s: f64,
+        sum_vmax: f64,
+        max_vmax: f64,
+        cnt_blks: u64,
+    }
+    let mut per_g = vec![GroupRes::default(); n_groups];
+    let pg_ptr = per_g.as_mut_ptr() as usize;
+    let q_eval_ref = &q_eval;
+
+    std::thread::scope(|sc| {
+        for _ in 0..N_THREADS {
+            sc.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= n_groups {
+                    break;
+                }
+                let fi = idx / NKV;
+                let g = idx % NKV;
+                let mut res = GroupRes::default();
+
+                // Dequantize K and V for this (fi, g)
+                let mut keys = vec![0.0f32; n * HD];
+                let mut vals = vec![0.0f32; n * HD];
+                for j in 0..n {
+                    let kr = bak.row(fi, 0, g, j);
+                    let vr = bak.row(fi, 1, g, j);
+                    let kd = &mut keys[j * HD..(j + 1) * HD];
+                    let vd = &mut vals[j * HD..(j + 1) * HD];
+                    for c in 0..HD {
+                        kd[c] = lut[kr[c] as usize];
+                        vd[c] = lut[vr[c] as usize];
+                    }
+                }
+
+                // Precompute cold 8-token block stats: mu[HD], s_blk (max coord pop std), vmax_blk
+                let mut blk_mu = vec![0.0f64; n_cold_blks * HD];
+                let mut blk_s = vec![0.0f64; n_cold_blks];
+                let mut blk_vmax = vec![0.0f64; n_cold_blks];
+                let mut vmax_global = 0.0f64;
+                for b in 0..n_cold_blks {
+                    let j0 = b * 8;
+                    let mu = &mut blk_mu[b * HD..(b + 1) * HD];
+                    let mut vm = 0.0f64;
+                    for i in 0..8 {
+                        let vr = &vals[(j0 + i) * HD..(j0 + i + 1) * HD];
+                        for c in 0..HD {
+                            let v = vr[c] as f64;
+                            mu[c] += v;
+                            let av = v.abs();
+                            if av > vm { vm = av; }
+                        }
+                    }
+                    for c in 0..HD { mu[c] *= 0.125; }
+                    let mut s_max = 0.0f64;
+                    for c in 0..HD {
+                        let mut var = 0.0f64;
+                        for i in 0..8 {
+                            let dv = vals[(j0 + i) * HD + c] as f64 - mu[c];
+                            var += dv * dv;
+                        }
+                        let sd = (var * 0.125).sqrt();
+                        if sd > s_max { s_max = sd; }
+                    }
+                    blk_s[b] = s_max;
+                    blk_vmax[b] = vm;
+                    if vm > vmax_global { vmax_global = vm; }
+                    res.sum_s += s_max;
+                    res.sum_vmax += vm;
+                    res.cnt_blks += 1;
+                }
+                res.max_vmax = vmax_global;
+
+                // Evaluate across q_eval positions simulating exact k_attn split-K geometry
+                let mut qs = [[0.0f32; HD]; 3];
+                let mut sinks = [0.0f32; 3];
+                let mut scores = vec![0.0f64; 3 * n];
+
+                for &pos in q_eval_ref {
+                    let k_end = n; // exact resident keys [0..n)
+                    for h in 0..3 {
+                        sinks[h] = read_qcap_query(qcap_ptr, ncap, fi, pos, g * 3 + h, lut, &mut qs[h]);
+                        for j in 0..k_end {
+                            scores[h * n + j] = (dot128(&qs[h], &keys[j * HD..(j + 1) * HD]) - sinks[h]) as f64;
+                        }
+                    }
+
+                    // Exact reference output (with zero-logit sink in shifted space)
+                    let mut m_ex = [0.0f64; 3];
+                    for h in 0..3 {
+                        for j in 0..k_end {
+                            let s = scores[h * n + j];
+                            if s > m_ex[h] { m_ex[h] = s; }
+                        }
+                    }
+                    let mut l_ex = [0.0f64; 3];
+                    let mut o_ex = [[0.0f64; HD]; 3];
+                    for h in 0..3 {
+                        l_ex[h] = (-m_ex[h]).exp();
+                        for j in 0..k_end {
+                            let w = (scores[h * n + j] - m_ex[h]).exp();
+                            l_ex[h] += w;
+                            let vr = &vals[j * HD..(j + 1) * HD];
+                            for c in 0..HD { o_ex[h][c] += w * vr[c] as f64; }
+                        }
+                        for c in 0..HD { o_ex[h][c] /= l_ex[h]; }
+                    }
+
+                    // Exact split-K geometry matching Engine::split_kps(nkeys)
+                    let kps = if k_end <= 1024 { 256 } else if k_end <= 8192 { 512 } else { 1024 };
+                    let nsplit = k_end.div_ceil(kps);
+                    let inv_s = 1.0 / (4 * nsplit) as f64;
+
+                    // (A) Astra #1 Unweighted CS Mean-Sub across all 5 eps
+                    let mut a1_o = [[[0.0f64; HD]; 3]; 5];
+                    for h in 0..3 {
+                        for j in (n_cold_blks * 8)..k_end {
+                            let w = (scores[h * n + j] - m_ex[h]).exp();
+                            let vr = &vals[j * HD..(j + 1) * HD];
+                            for e_i in 0..5 {
+                                for c in 0..HD { a1_o[e_i][h][c] += w * vr[c] as f64; }
+                            }
+                        }
+                    }
+                    for b in 0..n_cold_blks {
+                        let j0 = b * 8;
+                        let sb = blk_s[b];
+                        let mut dev_max = 0.0f64;
+                        let mut w_blk = [0.0f64; 3];
+                        let mut pr_blk = [[0.0f64; 8]; 3];
+                        for h in 0..3 {
+                            let mut wb = 0.0f64;
+                            for i in 0..8 {
+                                let w = (scores[h * n + j0 + i] - m_ex[h]).exp();
+                                pr_blk[h][i] = w;
+                                wb += w;
+                            }
+                            w_blk[h] = wb;
+                            let mut sum_sq = 0.0f64;
+                            if wb > 0.0 {
+                                let inv_wb = 1.0 / wb;
+                                for i in 0..8 {
+                                    let dp = pr_blk[h][i] * inv_wb - 0.125;
+                                    sum_sq += dp * dp;
+                                }
+                            }
+                            let dev = (8.0 * sum_sq).sqrt();
+                            if dev > dev_max { dev_max = dev; }
+                        }
+                        let bound = sb * dev_max;
+                        res.a1_tot += 1;
+                        let mu = &blk_mu[b * HD..(b + 1) * HD];
+                        for e_i in 0..5 {
+                            if bound <= a1_eps[e_i] {
+                                res.a1_hits[e_i] += 1;
+                                for h in 0..3 {
+                                    let wb = w_blk[h];
+                                    for c in 0..HD { a1_o[e_i][h][c] += wb * mu[c]; }
+                                }
+                            } else {
+                                for h in 0..3 {
+                                    for i in 0..8 {
+                                        let w = pr_blk[h][i];
+                                        let vr = &vals[(j0 + i) * HD..(j0 + i + 1) * HD];
+                                        for c in 0..HD { a1_o[e_i][h][c] += w * vr[c] as f64; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for e_i in 0..5 {
+                        for h in 0..3 {
+                            let mut linf = 0.0f64;
+                            for c in 0..HD {
+                                let err = (a1_o[e_i][h][c] / l_ex[h] - o_ex[h][c]).abs();
+                                if err > linf { linf = err; }
+                            }
+                            if linf > res.a1_max_err[e_i] { res.a1_max_err[e_i] = linf; }
+                            if linf > a1_eps[e_i] + 1e-9 { res.a1_viol[e_i] += 1; }
+                        }
+                    }
+
+                    // (B) ORCEB-Zero (block vmax_B) & (C) ORCEB-Zero-Global (vmax_global)
+                    // Simulate EXACT online split-K traversal: sp in 0..nsplit, sg in 0..4, jb += 32
+                    let mut ob_o_tot = [[[0.0f64; HD]; 3]; 6];
+                    let mut og_o_tot = [[[0.0f64; HD]; 3]; 6];
+                    for sp in 0..nsplit {
+                        let sp_j0 = sp * kps;
+                        let sp_j1 = (sp_j0 + kps).min(k_end);
+                        for sg in 0..4 {
+                            let mut m = [f64::NEG_INFINITY; 3];
+                            let mut l = [0.0f64; 3];
+                            let mut ob_err = [[0.0f64; 3]; 6];
+                            let mut og_err = [[0.0f64; 3]; 6];
+                            let mut ob_o = [[[0.0f64; HD]; 3]; 6];
+                            let mut og_o = [[[0.0f64; HD]; 3]; 6];
+
+                            let mut jb = sp_j0 + sg * 8;
+                            while jb < sp_j1 {
+                                let je = (jb + 8).min(sp_j1);
+                                let is_cold_full = (je - jb == 8) && (jb / 8 < n_cold_blks) && (jb % 8 == 0);
+                                let mut wb = [0.0f64; 3];
+                                let mut pr = [[0.0f64; 8]; 3];
+                                let mut sc_f = [0.0f64; 3];
+                                for h in 0..3 {
+                                    let mut mx_b = f64::NEG_INFINITY;
+                                    for i in 0..(je - jb) {
+                                        let s = scores[h * n + jb + i];
+                                        if s > mx_b { mx_b = s; }
+                                    }
+                                    let mx = m[h].max(mx_b);
+                                    let sc = if m[h].is_finite() { (m[h] - mx).exp() } else { 0.0 };
+                                    sc_f[h] = sc;
+                                    let mut wsum = 0.0f64;
+                                    for i in 0..(je - jb) {
+                                        let p = (scores[h * n + jb + i] - mx).exp();
+                                        pr[h][i] = p;
+                                        wsum += p;
+                                    }
+                                    wb[h] = wsum;
+                                    l[h] = l[h] * sc + wsum;
+                                    m[h] = mx;
+                                }
+                                for e_i in 0..6 {
+                                    for h in 0..3 {
+                                        let sc = sc_f[h];
+                                        ob_err[e_i][h] *= sc;
+                                        og_err[e_i][h] *= sc;
+                                        for c in 0..HD {
+                                            ob_o[e_i][h][c] *= sc;
+                                            og_o[e_i][h][c] *= sc;
+                                        }
+                                    }
+                                }
+                                if is_cold_full {
+                                    let b = jb / 8;
+                                    let vb = blk_vmax[b];
+                                    res.ob_tot += 1;
+                                    for e_i in 0..6 {
+                                        let eps = or_eps[e_i];
+                                        let mut pass_b = true;
+                                        let mut pass_g = true;
+                                        for h in 0..3 {
+                                            let l_lb = l[h] + (-m[h]).exp() * inv_s;
+                                            if ob_err[e_i][h] + wb[h] * vb > eps * l_lb { pass_b = false; }
+                                            if og_err[e_i][h] + wb[h] * vmax_global > eps * l_lb { pass_g = false; }
+                                        }
+                                        if pass_b {
+                                            res.ob_hits[e_i] += 1;
+                                            for h in 0..3 { ob_err[e_i][h] += wb[h] * vb; }
+                                        } else {
+                                            for h in 0..3 {
+                                                for i in 0..8 {
+                                                    let p = pr[h][i];
+                                                    let vr = &vals[(jb + i) * HD..(jb + i + 1) * HD];
+                                                    for c in 0..HD { ob_o[e_i][h][c] += p * vr[c] as f64; }
+                                                }
+                                            }
+                                        }
+                                        if pass_g {
+                                            res.og_hits[e_i] += 1;
+                                            for h in 0..3 { og_err[e_i][h] += wb[h] * vmax_global; }
+                                        } else {
+                                            for h in 0..3 {
+                                                for i in 0..8 {
+                                                    let p = pr[h][i];
+                                                    let vr = &vals[(jb + i) * HD..(jb + i + 1) * HD];
+                                                    for c in 0..HD { og_o[e_i][h][c] += p * vr[c] as f64; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Local / tail keys: exact V load
+                                    for e_i in 0..6 {
+                                        for h in 0..3 {
+                                            for i in 0..(je - jb) {
+                                                let p = pr[h][i];
+                                                let vr = &vals[(jb + i) * HD..(jb + i + 1) * HD];
+                                                for c in 0..HD {
+                                                    ob_o[e_i][h][c] += p * vr[c] as f64;
+                                                    og_o[e_i][h][c] += p * vr[c] as f64;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                jb += 32;
+                            }
+                            // Merge this SIMD group into global exact denominator frame (m_ex)
+                            for h in 0..3 {
+                                if !m[h].is_finite() { continue; }
+                                let w_m = (m[h] - m_ex[h]).exp();
+                                for e_i in 0..6 {
+                                    for c in 0..HD {
+                                        ob_o_tot[e_i][h][c] += w_m * ob_o[e_i][h][c];
+                                        og_o_tot[e_i][h][c] += w_m * og_o[e_i][h][c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for e_i in 0..6 {
+                        for h in 0..3 {
+                            let mut lb = 0.0f64;
+                            let mut lg = 0.0f64;
+                            for c in 0..HD {
+                                let eb = (ob_o_tot[e_i][h][c] / l_ex[h] - o_ex[h][c]).abs();
+                                let eg = (og_o_tot[e_i][h][c] / l_ex[h] - o_ex[h][c]).abs();
+                                if eb > lb { lb = eb; }
+                                if eg > lg { lg = eg; }
+                            }
+                            if lb > res.ob_max_err[e_i] { res.ob_max_err[e_i] = lb; }
+                            if lg > res.og_max_err[e_i] { res.og_max_err[e_i] = lg; }
+                            if lb > or_eps[e_i] + 1e-9 { res.ob_viol[e_i] += 1; }
+                            if lg > or_eps[e_i] + 1e-9 { res.og_viol[e_i] += 1; }
+                        }
+                    }
+
+                    // (E/F) Per-Key ORCEB-Zero with Local-1024 Pre-Pass!
+                    let mut m_loc = [0.0f64; 3]; // sink logit = 0.0
+                    for h in 0..3 {
+                        for j in r0..k_end {
+                            let s = scores[h * n + j];
+                            if s > m_loc[h] { m_loc[h] = s; }
+                        }
+                    }
+                    let mut l_loc = [0.0f64; 3];
+                    let mut o_loc = [[0.0f64; HD]; 3];
+                    for h in 0..3 {
+                        l_loc[h] = (-m_loc[h]).exp(); // sink
+                        for j in r0..k_end {
+                            let w = (scores[h * n + j] - m_loc[h]).exp();
+                            l_loc[h] += w;
+                            let vr = &vals[j * HD..(j + 1) * HD];
+                            for c in 0..HD { o_loc[h][c] += w * vr[c] as f64; }
+                        }
+                    }
+                    let kps_f = if r0 <= 1024 { 256 } else if r0 <= 8192 { 512 } else { 1024 };
+                    let nsp_f = r0.div_ceil(kps_f);
+                    let inv_sf = 1.0 / (4 * nsp_f) as f64;
+                    let vmax_arch = (HD as f64).sqrt(); // 11.3137085 guaranteed by RMS-norm!
+                    let mut lk_o_tot = [[[0.0f64; HD]; 3]; 6];
+                    let mut lkb_o_tot = [[[0.0f64; HD]; 3]; 6];
+                    for h in 0..3 {
+                        let w_loc = (m_loc[h] - m_ex[h]).exp();
+                        for e_i in 0..6 {
+                            for c in 0..HD {
+                                lk_o_tot[e_i][h][c] = w_loc * o_loc[h][c];
+                                lkb_o_tot[e_i][h][c] = w_loc * o_loc[h][c];
+                            }
+                        }
+                    }
+                    for sp in 0..nsp_f {
+                        let sp_j0 = sp * kps_f;
+                        let sp_j1 = (sp_j0 + kps_f).min(r0);
+                        for sg in 0..4 {
+                            let mut m = m_loc;
+                            let mut l = [0.0f64; 3];
+                            let mut l_seed = [l_loc[0] * inv_sf, l_loc[1] * inv_sf, l_loc[2] * inv_sf];
+                            let mut err_a = [[0.0f64; 3]; 6];
+                            let mut err_b = [[0.0f64; 3]; 6];
+                            let mut o_a = [[[0.0f64; HD]; 3]; 6];
+                            let mut o_b = [[[0.0f64; HD]; 3]; 6];
+                            let mut jb = sp_j0 + sg * 8;
+                            while jb < sp_j1 {
+                                let je = (jb + 8).min(sp_j1);
+                                let mut pr = [[0.0f64; 8]; 3];
+                                let mut sc_f = [0.0f64; 3];
+                                for h in 0..3 {
+                                    let mut mx_b = f64::NEG_INFINITY;
+                                    for i in 0..(je - jb) {
+                                        let s = scores[h * n + jb + i];
+                                        if s > mx_b { mx_b = s; }
+                                    }
+                                    let mx = m[h].max(mx_b);
+                                    let sc = (m[h] - mx).exp();
+                                    sc_f[h] = sc;
+                                    let mut wsum = 0.0f64;
+                                    for i in 0..(je - jb) {
+                                        let p = (scores[h * n + jb + i] - mx).exp();
+                                        pr[h][i] = p;
+                                        wsum += p;
+                                    }
+                                    l[h] = l[h] * sc + wsum;
+                                    l_seed[h] *= sc;
+                                    m[h] = mx;
+                                }
+                                for e_i in 0..6 {
+                                    for h in 0..3 {
+                                        let sc = sc_f[h];
+                                        err_a[e_i][h] *= sc;
+                                        err_b[e_i][h] *= sc;
+                                        for c in 0..HD {
+                                            o_a[e_i][h][c] *= sc;
+                                            o_b[e_i][h][c] *= sc;
+                                        }
+                                    }
+                                }
+                                let vb = if jb / 8 < n_cold_blks { blk_vmax[jb / 8] } else { vmax_arch };
+                                for i in 0..(je - jb) {
+                                    res.lk_tot += 1;
+                                    let vr = &vals[(jb + i) * HD..(jb + i + 1) * HD];
+                                    for e_i in 0..6 {
+                                        let eps = or_eps[e_i];
+                                        let mut pass_a = true;
+                                        let mut pass_b = true;
+                                        for h in 0..3 {
+                                            let l_lb = l[h] + l_seed[h];
+                                            if err_a[e_i][h] + pr[h][i] * vmax_arch > eps * l_lb { pass_a = false; }
+                                            if err_b[e_i][h] + pr[h][i] * vb > eps * l_lb { pass_b = false; }
+                                        }
+                                        if pass_a {
+                                            res.lk_hits[e_i] += 1;
+                                            for h in 0..3 { err_a[e_i][h] += pr[h][i] * vmax_arch; }
+                                        } else {
+                                            for h in 0..3 {
+                                                let p = pr[h][i];
+                                                for c in 0..HD { o_a[e_i][h][c] += p * vr[c] as f64; }
+                                            }
+                                        }
+                                        if pass_b {
+                                            res.lk_hits_blk[e_i] += 1;
+                                            for h in 0..3 { err_b[e_i][h] += pr[h][i] * vb; }
+                                        } else {
+                                            for h in 0..3 {
+                                                let p = pr[h][i];
+                                                for c in 0..HD { o_b[e_i][h][c] += p * vr[c] as f64; }
+                                            }
+                                        }
+                                    }
+                                }
+                                jb += 32;
+                            }
+                            for h in 0..3 {
+                                let w_m = (m[h] - m_ex[h]).exp();
+                                for e_i in 0..6 {
+                                    for c in 0..HD {
+                                        lk_o_tot[e_i][h][c] += w_m * o_a[e_i][h][c];
+                                        lkb_o_tot[e_i][h][c] += w_m * o_b[e_i][h][c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for e_i in 0..6 {
+                        for h in 0..3 {
+                            let mut la = 0.0f64;
+                            let mut lb = 0.0f64;
+                            for c in 0..HD {
+                                let ea = (lk_o_tot[e_i][h][c] / l_ex[h] - o_ex[h][c]).abs();
+                                let eb = (lkb_o_tot[e_i][h][c] / l_ex[h] - o_ex[h][c]).abs();
+                                if ea > la { la = ea; }
+                                if eb > lb { lb = eb; }
+                            }
+                            if la > res.lk_max_err[e_i] { res.lk_max_err[e_i] = la; }
+                            if lb > res.lk_max_err_blk[e_i] { res.lk_max_err_blk[e_i] = lb; }
+                            if la > or_eps[e_i] + 1e-9 { res.lk_viol[e_i] += 1; }
+                            if lb > or_eps[e_i] + 1e-9 { res.lk_viol_blk[e_i] += 1; }
+                        }
+                    }
+                }
+
+                unsafe { *(pg_ptr as *mut GroupRes).add(idx) = res; }
+            });
+        }
+    });
+
+    for r in &per_g {
+        a1_tot += r.a1_tot;
+        ob_tot += r.ob_tot;
+        sum_s_blk += r.sum_s;
+        sum_vmax_blk += r.sum_vmax;
+        if r.max_vmax > max_vmax_all { max_vmax_all = r.max_vmax; }
+        cnt_blks += r.cnt_blks;
+        for i in 0..5 {
+            a1_hits[i] += r.a1_hits[i];
+            if r.a1_max_err[i] > a1_max_err[i] { a1_max_err[i] = r.a1_max_err[i]; }
+            a1_viol[i] += r.a1_viol[i];
+        }
+        for i in 0..6 {
+            ob_hits[i] += r.ob_hits[i];
+            if r.ob_max_err[i] > ob_max_err[i] { ob_max_err[i] = r.ob_max_err[i]; }
+            ob_viol[i] += r.ob_viol[i];
+            og_hits[i] += r.og_hits[i];
+            if r.og_max_err[i] > og_max_err[i] { og_max_err[i] = r.og_max_err[i]; }
+            og_viol[i] += r.og_viol[i];
+            lk_hits[i] += r.lk_hits[i];
+            if r.lk_max_err[i] > lk_max_err[i] { lk_max_err[i] = r.lk_max_err[i]; }
+            lk_viol[i] += r.lk_viol[i];
+            lk_hits_blk[i] += r.lk_hits_blk[i];
+            if r.lk_max_err_blk[i] > lk_max_err_blk[i] { lk_max_err_blk[i] = r.lk_max_err_blk[i]; }
+            lk_viol_blk[i] += r.lk_viol_blk[i];
+        }
+        lk_tot += r.lk_tot;
+    }
+
+    println!(
+        "\n  Cold block V stats ({cnt_blks} blocks): mean max-coord std s={:.3}, mean block vmax={:.3}, global max |v|={:.3}",
+        sum_s_blk / cnt_blks.max(1) as f64,
+        sum_vmax_blk / cnt_blks.max(1) as f64,
+        max_vmax_all
+    );
+
+    println!("\n  [A] Astra #1 — Unweighted Cauchy-Schwarz Mean-Sub (saves 75% V bytes/hit, 676MB desc @128K):");
+    println!("      {:>8} | {:>10} | {:>12} | {:>10} | {:>12}", "eps", "joint hit%", "max L_inf", "violations", "128K V-save");
+    for i in 0..5 {
+        let f = a1_hits[i] as f64 / a1_tot.max(1) as f64;
+        let mb_saved = (1536.0 * f - 8.0) * 1_300_480.0 / 1e6;
+        println!(
+            "      {:>8.4} | {:>9.2}% | {:>12.3e} | {:>10} | {:>+9.1} MB",
+            a1_eps[i], f * 100.0, a1_max_err[i], a1_viol[i], mb_saved
+        );
+    }
+
+    println!("\n  [B] ORCEB-Zero (per-block FP16 vmax, 2B/blk = 2.6MB @128K, saves 100% V bytes/hit):");
+    println!("      {:>8} | {:>10} | {:>12} | {:>10} | {:>12}", "eps", "joint hit%", "max L_inf", "violations", "128K V-save");
+    for i in 0..6 {
+        let f = ob_hits[i] as f64 / ob_tot.max(1) as f64;
+        let mb_saved = (2048.0 * f - 2.0) * 1_300_480.0 / 1e6;
+        println!(
+            "      {:>8.4} | {:>9.2}% | {:>12.3e} | {:>10} | {:>+9.1} MB",
+            or_eps[i], f * 100.0, ob_max_err[i], ob_viol[i], mb_saved
+        );
+    }
+
+    println!("\n  [C] ORCEB-Zero-Global (ZERO side-table, single per-group vmax, saves 100% V bytes/hit):");
+    println!("      {:>8} | {:>10} | {:>12} | {:>10} | {:>12}", "eps", "joint hit%", "max L_inf", "violations", "128K V-save");
+    for i in 0..6 {
+        let f = og_hits[i] as f64 / ob_tot.max(1) as f64;
+        let mb_saved = (2048.0 * f) * 1_300_480.0 / 1e6;
+        println!(
+            "      {:>8.4} | {:>9.2}% | {:>12.3e} | {:>10} | {:>+9.1} MB",
+            or_eps[i], f * 100.0, og_max_err[i], og_viol[i], mb_saved
+        );
+    }
+
+    println!("\n  [E] Per-Key ORCEB-Zero + Local-1024 Pre-Pass (ZERO metadata! vmax=sqrt(128)=11.314):");
+    println!("      {:>8} | {:>10} | {:>12} | {:>10} | {:>12}", "eps", "joint hit%", "max L_inf", "violations", "128K V-save");
+    for i in 0..6 {
+        let f = lk_hits[i] as f64 / lk_tot.max(1) as f64;
+        let mb_saved = (2048.0 * f) * 1_300_480.0 / 1e6;
+        println!(
+            "      {:>8.4} | {:>9.2}% | {:>12.3e} | {:>10} | {:>+9.1} MB",
+            or_eps[i], f * 100.0, lk_max_err[i], lk_viol[i], mb_saved
+        );
+    }
+
+    println!("\n  [F] Per-Key ORCEB-Zero + Local-1024 Pre-Pass (per-block FP16 vmax, 2.6MB @128K):");
+    println!("      {:>8} | {:>10} | {:>12} | {:>10} | {:>12}", "eps", "joint hit%", "max L_inf", "violations", "128K V-save");
+    for i in 0..6 {
+        let f = lk_hits_blk[i] as f64 / lk_tot.max(1) as f64;
+        let mb_saved = (2048.0 * f - 2.0) * 1_300_480.0 / 1e6;
+        println!(
+            "      {:>8.4} | {:>9.2}% | {:>12.3e} | {:>10} | {:>+9.1} MB",
+            or_eps[i], f * 100.0, lk_max_err_blk[i], lk_viol_blk[i], mb_saved
+        );
+    }
+
+    // (D) Astra Moonshot: Cross-Pass NoPE Softmax-Partial Transport (L11 & L17, 128-tok far tiles)
+    let n_tiles = r0 / 128;
+    if n_tiles > 0 {
+        println!("\n  [D] Astra Moonshot — Cross-Pass NoPE Softmax-Partial Transport (128-tok far tiles, n_tiles={n_tiles}):");
+        for &phys in &[11usize, 17usize] {
+            let mut passes = [usize::MAX; N_PASS];
+            for s in full_slots.iter().filter(|s| s.phys == phys) {
+                if s.pass < N_PASS { passes[s.pass] = s.fi; }
+            }
+            if passes.iter().any(|&x| x == usize::MAX) { continue; }
+            let fi_prev = passes[N_PASS - 2];
+            let fi_curr = passes[N_PASS - 1];
+            let mut delta_sum = 0.0f64;
+            let mut delta_cnt = 0u64;
+            let mut qual_01 = 0u64;
+            let mut qual_05 = 0u64;
+            let mut qual_20 = 0u64;
+            let mut tot_tiles = 0u64;
+            let mut q0 = [0.0f32; HD];
+            let mut q1 = [0.0f32; HD];
+            for g in 0..NKV {
+                // Precompute R_K and R_dK per 128-tok tile
+                let mut rk_t = vec![0.0f64; n_tiles];
+                let mut rdk_t = vec![0.0f64; n_tiles];
+                for ti in 0..n_tiles {
+                    let j0 = ti * 128;
+                    let mut kbar = [0.0f64; HD];
+                    let mut dkbar = [0.0f64; HD];
+                    for i in 0..128 {
+                        let kr0 = bak.row(fi_prev, 0, g, j0 + i);
+                        let kr1 = bak.row(fi_curr, 0, g, j0 + i);
+                        for c in 0..HD {
+                            let v0 = lut[kr0[c] as usize] as f64;
+                            let v1 = lut[kr1[c] as usize] as f64;
+                            kbar[c] += v0;
+                            dkbar[c] += v1 - v0;
+                        }
+                    }
+                    for c in 0..HD { kbar[c] /= 128.0; dkbar[c] /= 128.0; }
+                    let mut rk = 0.0f64;
+                    let mut rdk = 0.0f64;
+                    for i in 0..128 {
+                        let kr0 = bak.row(fi_prev, 0, g, j0 + i);
+                        let kr1 = bak.row(fi_curr, 0, g, j0 + i);
+                        let mut sq_k = 0.0f64;
+                        let mut sq_dk = 0.0f64;
+                        for c in 0..HD {
+                            let v0 = lut[kr0[c] as usize] as f64;
+                            let v1 = lut[kr1[c] as usize] as f64;
+                            let e0 = v0 - kbar[c];
+                            let e1 = (v1 - v0) - dkbar[c];
+                            sq_k += e0 * e0;
+                            sq_dk += e1 * e1;
+                        }
+                        if sq_k.sqrt() > rk { rk = sq_k.sqrt(); }
+                        if sq_dk.sqrt() > rdk { rdk = sq_dk.sqrt(); }
+                    }
+                    rk_t[ti] = rk;
+                    rdk_t[ti] = rdk;
+                }
+                for &pos in &q_eval {
+                    let mut dq_n = [0.0f64; 3];
+                    let mut q1_n = [0.0f64; 3];
+                    for h in 0..3 {
+                        let _ = read_qcap_query(qcap_ptr, ncap, fi_prev, pos, g * 3 + h, lut, &mut q0);
+                        let _ = read_qcap_query(qcap_ptr, ncap, fi_curr, pos, g * 3 + h, lut, &mut q1);
+                        let mut s_dq = 0.0f64;
+                        let mut s_q1 = 0.0f64;
+                        for c in 0..HD {
+                            let d = (q1[c] - q0[c]) as f64;
+                            s_dq += d * d;
+                            s_q1 += (q1[c] as f64) * (q1[c] as f64);
+                        }
+                        dq_n[h] = s_dq.sqrt();
+                        q1_n[h] = s_q1.sqrt();
+                    }
+                    for ti in 0..n_tiles {
+                        let mut d_max = 0.0f64;
+                        for h in 0..3 {
+                            let d_h = dq_n[h] * rk_t[ti] + q1_n[h] * rdk_t[ti];
+                            if d_h > d_max { d_max = d_h; }
+                        }
+                        delta_sum += d_max;
+                        delta_cnt += 1;
+                        tot_tiles += 1;
+                        if d_max <= 0.1 { qual_01 += 1; }
+                        if d_max <= 0.5 { qual_05 += 1; }
+                        if d_max <= 2.0 { qual_20 += 1; }
+                    }
+                }
+            }
+            println!(
+                "      blk.{phys:2} (pass {}->{}): mean delta={:.2} | tiles with delta<=0.1: {:.2}%, <=0.5: {:.2}%, <=2.0: {:.2}%",
+                N_PASS - 2, N_PASS - 1,
+                delta_sum / delta_cnt.max(1) as f64,
+                qual_01 as f64 / tot_tiles.max(1) as f64 * 100.0,
+                qual_05 as f64 / tot_tiles.max(1) as f64 * 100.0,
+                qual_20 as f64 / tot_tiles.max(1) as f64 * 100.0,
+            );
+        }
+    }
 }
