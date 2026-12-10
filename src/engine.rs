@@ -2,6 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
+use crate::persona::PersonaHook;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
@@ -80,7 +81,7 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine", "k_pack_k_i8", "k_attn_far_kpack_i8",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
@@ -124,13 +125,14 @@ pub const KERNELS: &[&str] = &[
     "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_6", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
     "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_6", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
     "k_kvprep_wht_verify", "k_full_commit_verify_sparse",
-    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8", "k_ver_topk_final_bitonic",
+    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8",
+    "k_ver_lmhead_q8_mv_topk_4", "k_ver_lmhead_q8_mv_topk_6", "k_ver_lmhead_q8_mv_topk_8", "k_ver_topk_final_bitonic",
     "k_repack_dn_to_q4", "k_wht32_act",
     "k_dn_alphaedit_z", "k_replaceme_bridge_f32", "k_replaceme_commit_f32", "k_harvest_moe_sq",
     "k_steer_fout_masked",
     "k_loopcd_hidden", "k_coda_cs_copy_f32", "k_coda_cs_copy_hcs", "k_buf_copy_f32",
-    "k_lmhead_q6k_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
-    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
+    "k_lmhead_q6k_dual_f32", "k_lmhead_q8_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
+    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_lmhead_q8_dual_4", "k_ver_lmhead_q8_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -250,6 +252,7 @@ struct DenseVerifyAttnArgs {
     v_base: u32, window: u32, qp_off: u32, rp_off: u32,
     sink_off: u32, gate_off: u32, part_off: u32, out_off: u32,
     relbias_w: u32, nsplit: u32, kps: u32, kpos0: i32,
+    first_key: u32, key_end: u32, vs_mode: u32, vs_tau: f32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkMergeArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub topk_off: u32, pub top_k: u32, pub first_slice: u32, pub pad0: u32, pub pad1: u32 }
@@ -353,7 +356,7 @@ pub struct BArena {
     xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
     tl: [u32; NTC], tl2: u32, ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32,
-    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32,
+    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32, ver_xsum: u32,
     end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
@@ -398,6 +401,7 @@ impl BArena {
         b.ver_topk_cand = take(8 * 2048);
         b.ver_fout = take(8 * E);
         b.ver_fout_h = take(8 * E / 2);
+        b.ver_xsum = take(8 * (E / 32));
         b.end = o;
         b
     }
@@ -505,7 +509,7 @@ impl Arena {
         let ssp = [take(128), take(128), take(128), take(128)];
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
         let fin = take(E); let finc = take(E); let fout = take(E);
-        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(128 * 16); let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
@@ -589,29 +593,79 @@ pub struct ThinkSteerCfg {
     pub think_id: u32,
     pub end_msg_id: u32,
     pub text_id: u32,
+    /// When true, dynamically modulate L17-Coda steering inside `<|content_thinking|>` using
+    /// DSpark's `cur_top64` margin ring: sharp margins -> `+scale` (contract), uncertain -> `extend_scale` (extend).
+    pub dyn_mode: bool,
+    pub extend_scale: f32,
+}
+
+/// What one sequence owns: its tokens, conv state, K/V cache and dense verify buffers. The engine holds one (`Engine::seq`,
+/// reached through `Deref`, so `eng.cs` is `eng.seq.cs`); the multi-sequence dense verify takes several.
+pub struct SeqState {
+    pub cs: Buf, pub toks: Buf,
+    /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
+    /// layers every key. Both buffers are sized to the context and grow with it.
+    pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
+    pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
+}
+
+impl SeqState {
+    /// the dense verify taps buffer (`[4][8][E]` fp16) of this sequence
+    pub fn taps(&self) -> Buf { self.verify_buf.borrow().as_ref().expect("verify buffers").taps.clone() }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        let p = self.toks.contents().as_ptr() as *mut i32;
+        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
+    }
+    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+}
+
+/// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block
+/// row, the adapter hook it computes under.
+struct VerRow<'a> { st: &'a SeqState, vb: std::cell::Ref<'a, DenseVerifyBuf>, p0: usize, t: usize, off: usize, hook: Option<&'a PersonaHook> }
+
+/// Rows of a verify block under one adapter hook (or none): the hook, first block row, row count.
+type PGroup<'a> = (Option<&'a PersonaHook>, usize, usize);
+
+/// The block's rows in runs of consecutive rows under the same hook (the same object, or none).
+fn persona_groups<'a>(rows: &[VerRow<'a>]) -> Vec<PGroup<'a>> {
+    let mut g: Vec<PGroup<'a>> = Vec::new();
+    for r in rows {
+        match g.last_mut() {
+            Some(l) if l.0.map(|h| h as *const PersonaHook) == r.hook.map(|h| h as *const PersonaHook) => l.2 += r.t,
+            _ => g.push((r.hook, r.off, r.t)),
+        }
+    }
+    g
+}
+
+impl std::ops::Deref for Engine {
+    type Target = SeqState;
+    fn deref(&self) -> &SeqState { &self.seq }
 }
 
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    pub(crate) w: Buf, pub pb: Buf, pub(crate) ctr: Buf,
+    /// the sequence the single-sequence paths run on (swap another `SeqState` in to run them on that one)
+    pub seq: SeqState,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
-    /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
-    /// layers every key. Both buffers are sized to the context and grow with it.
-    pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     pub slot_kind: Vec<(bool, usize)>,
     tier: Option<Tier>,
     /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
+    /// first position the query capture holds (`qcap_alloc_at`)
+    pub(crate) qcap_base: std::cell::Cell<usize>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
-    pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
     /// Optional GPU-repacked Q4_0 moe_down weights (`DnQ4State`) — `None` by default (100% lossless).
     pub dn_q4: RefCell<Option<DnQ4State>>,
     /// Optional verify-time MoE routing optimization for Dense verify (default `VerifyMoeOpt::exact()`, 100% lossless).
     pub verify_moe: std::cell::Cell<VerifyMoeOpt>,
+    /// Optional Sticky / SLC-Aware sibling draft-token MoE routing bonus (`sticky_eps = u8 * 0.005`, `0` = off; Token 0 stays 100% exact).
+    pub moe_sticky_eps_u8: std::cell::Cell<u8>,
     /// Opt-in LoopCD (Loop-wise Contrastive Decoding) config (default `LoopCdCfg::off()` = 0.000000 bit-exact invariance).
     pub loopcd: std::cell::Cell<crate::loopcd::LoopCdCfg>,
     /// Lazily-allocated GPU buffers for `LoopCD-Logits` / `LoopCD-Adaptive` (`None` when `Off` or `Hidden`).
@@ -620,6 +674,9 @@ pub struct Engine {
     pub ws_bridge: RefCell<Option<crate::ws_edit::WsBridgeGpu>>,
     /// Offline-only activation/MoE harvest buffers during `calibrate-loopcd` (`None` during normal inference).
     pub ws_harvest: RefCell<Option<crate::ws_edit::WsHarvestGpu>>,
+    /// Lightweight 144 KiB unified-RAM buffer holding `[h_L17^(ref), h_L17^(final)]` for zero-cost `L17` certainty/spike control.
+    pub l17_probe_on: std::cell::Cell<bool>,
+    pub l17_pair: RefCell<Option<Buf>>,
     /// Opt-in Mechanistic Thinking-Only Effort-Circuit steering buffer `[E]` F32 (`None` = zero-flag lossless).
     pub think_steer: RefCell<Option<Buf>>,
     /// Opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort-Circuit residual steering buffer `[E]` F32.
@@ -640,7 +697,12 @@ pub struct Engine {
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
+    pub max_passes: usize,
+    pub n_slot: usize,
+    pub is_varloop: bool,
     pub n_pass_override: std::cell::Cell<usize>,
+    /// Opt-in per-stage (`[Prelude, Pass0, Pass1, Pass2, Pass3, Pass4, Coda]`) MoE pruning for VarLoop 1..5 decode.
+    pub per_pass_moe: std::cell::Cell<Option<[VerifyMoeOpt; 7]>>,
     /// Opt-in per-slot (0..48) full-visit skip bitmask during verify decode (`0` = default lossless).
     pub skip_visit_mask: std::cell::Cell<u64>,
     /// Opt-in per-slot (0..48) MoE-FFN-only skip bitmask during verify decode (keeps 100% of attention & KV!; `0` = default).
@@ -651,6 +713,14 @@ pub struct Engine {
     pub amateur_coda_moe: std::cell::Cell<Option<VerifyMoeOpt>>,
     /// Opt-in: when `n_pass_override == 2`, read/write `slot_of(2, ip)` on pass 1 (matches 3-pass Pass-2 `.ikv` KV!).
     pub use_pass2_slot_for_2p: std::cell::Cell<bool>,
+    /// Opt-in Local-1024 Pre-Pass + Per-Key `simd_ballot` Zero-V-Load Skipping threshold (`0.0` = exact off).
+    pub vskip_tau: std::cell::Cell<f32>,
+    /// Opt-in far split-K count target for V-skipping (`0` = stock `split_kps`; `96` recommended for 64K-256K).
+    pub far_splits: std::cell::Cell<usize>,
+    /// Opt-in SIMD-interleaved INT8 Far-K tile packing (`INK_KPACK_INT8=1`, default `false` = zero extra VRAM).
+    pub kpack_int8: std::cell::Cell<bool>,
+    /// Lazily allocated SIMD-interleaved INT8 Far-K tile cache (`(buf, cap_tiles, packed_tiles_per_full_slot)`).
+    far_kpack: RefCell<Option<(Buf, usize, Vec<usize>)>>,
     /// Opt-in Warm-Start 2-Pass (`WS2P-P0`): skip Pass 0, warm-start `(b0_p0, b1_p0)` from `prelude` (zero-weight or P0-Bridge),
     /// then run FULL Pass 1 (`slot_of(1)`) + Pass 2 (`slot_of(2)`) + Coda (36 visits, 100% `.ikv` & DSpark tap compatible!).
     pub skip_pass0: std::cell::Cell<bool>,
@@ -664,6 +734,22 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
 
+/// Positions `p .. p + n` in a ring of `cap` rows (`usize::MAX`: a plain row block) as runs of consecutive rows, in
+/// write order: `(offset into the n, first row, rows)`.
+pub(crate) fn ring_runs(p: usize, n: usize, cap: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= n {
+            return None;
+        }
+        let row = (p + i) % cap;
+        let k = (n - i).min(cap - row);
+        let run = (i, row, k);
+        i += k;
+        Some(run)
+    })
+}
+
 /// Map KV/visit slot (`0..48`) to architectural stage:
 /// `0 = Prelude (0..6)`, `1 = Pass 0 (6..18)`, `2 = Pass 1 (24..36)`, `3 = Pass 2 (36..48)`, `4 = Coda (18..24)`.
 #[inline]
@@ -675,10 +761,33 @@ pub fn stage_of_slot(slot: usize) -> usize {
     else { 3 }
 }
 
+/// 7-stage slot classifier for VarLoop `1..5`:
+/// `0 = Prelude (0..6)`, `1 = Pass 0 (6..18)`, `2..=5 = Pass 1..4`, `6 = Coda (18..24)`.
+#[inline]
+pub fn stage7_of_slot(slot: usize) -> usize {
+    if slot < LOOP_START { 0 }
+    else if slot < LOOP_END { 1 }
+    else if slot < N_PHYS { 6 }
+    else {
+        let p = 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START);
+        (1 + p).min(5)
+    }
+}
+
+/// Saved arena indices from Pass-0 probe so deep passes resume with zero recomputation of prelude/Pass 0.
+#[derive(Clone)]
+pub struct Pass0State {
+    pub prelude: usize,
+    pub prelude_blocks: Vec<usize>,
+    pub bank: (usize, usize),
+    pub post_cs_snap: Vec<u8>,
+}
+
 impl Engine {
-    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
+    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with_passes(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed), None) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
-    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine { Engine::load_with_passes(path, max_ctx, kv8, None) }
+    pub fn load_with_passes(path: &str, max_ctx: usize, kv8: bool, max_passes_opt: Option<usize>) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
@@ -690,7 +799,11 @@ impl Engine {
         assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
         assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
         assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
-        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
+        let default_passes = g.u(&a("loop.count")) as usize;
+        let is_varloop = path.to_ascii_lowercase().contains("varloop")
+            || g.kv.get(&a("loop.is_varloop")).is_some_and(|v| matches!(v, Value::B(true) | Value::U(1)));
+        let max_passes = max_passes_opt.unwrap_or(if is_varloop { 5 } else { default_passes }).clamp(1, 5);
+        let n_slot = N_PHYS + (max_passes - 1) * (LOOP_END - LOOP_START);
         assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
@@ -735,10 +848,12 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
+            assert!(layer.gu.ty == T_Q4_K || layer.gu.ty == T_Q8_0, "gu type {}", type_name(layer.gu.ty));
             assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
-            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] {
+                assert!(w.ty == T_Q4_K || w.ty == T_Q8_0, "attn type {}", type_name(w.ty));
+            }
+            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K || layer.wv.ty == T_Q8_0);
             layers.push(layer);
         }
         let mut loops = Vec::new();
@@ -758,8 +873,8 @@ impl Engine {
         let output_res_query = pb.f32(&g, "output_res_query.weight");
         let tok_embd = qw(&g, "token_embd.weight");
         let output = qw(&g, "output.weight");
-        assert_eq!(tok_embd.ty, T_Q4_K);
-        assert_eq!(output.ty, T_Q6_K);
+        assert!(tok_embd.ty == T_Q4_K || tok_embd.ty == T_Q8_0, "tok_embd type {}", type_name(tok_embd.ty));
+        assert!(output.ty == T_Q6_K || output.ty == T_Q8_0, "output type {}", type_name(output.ty));
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
@@ -781,7 +896,7 @@ impl Engine {
         // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
         let mut slot_kind = Vec::new();
         let (mut n_swa, mut n_full) = (0usize, 0usize);
-        for s in 0..N_SLOT {
+        for s in 0..n_slot {
             let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
             if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
         }
@@ -789,11 +904,11 @@ impl Engine {
         let cap0 = KV_CAP0.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
-        let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
-        let toks = gpu.buffer((max_ctx + 8) * 4);
+        let cs = gpu.buffer(n_slot * NCH * 3 * 4);
+        let toks = gpu.buffer((max_ctx + 64) * 4);
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
-            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params, loops={}/{} varloop={} slots={}) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, default_passes, max_passes, is_varloop, n_slot, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
@@ -815,15 +930,25 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act),
+            seq: SeqState { cs, toks, kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+                            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), verify_buf: RefCell::new(None) },
+            slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
-            skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
+            skip: Default::default(), max_passes, n_slot, is_varloop, n_pass_override: std::cell::Cell::new(default_passes.min(max_passes)),
+            per_pass_moe: std::cell::Cell::new(None),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
+            vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
+            far_splits: std::cell::Cell::new({
+                let kpack_on = std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+                std::env::var("INK_FAR_SPLITS").ok().and_then(|s| s.parse().ok()).unwrap_or(if kpack_on { 96 } else { 0 })
+            }),
+            kpack_int8: std::cell::Cell::new(std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)),
+            far_kpack: RefCell::new(None),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -1307,6 +1432,14 @@ impl Engine {
         }
         let borrow = self.think_steer.borrow();
         let Some(ref dir_buf) = *borrow else { return; };
+        self.dispatch_think_steer(e, dir_buf, t, fout_f32_off, fout_h_off, tok_base, scales);
+        e.barrier();
+    }
+
+    /// One `k_steer_fout_masked` dispatch: `t` rows from `fout_off` (in place, or into the half copy at `fouth_off`
+    /// when not 0) take `scales[row] * dir`, masked by the tokens at `tok_base` in the buffer bound at 6. No barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_think_steer(&self, e: &Enc, dir_buf: &Buf, t: usize, fout_off: u32, fouth_off: u32, tok_base: u32, scales: [f32; 8]) {
         let cfg = self.think_steer_cfg.get();
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -1322,7 +1455,7 @@ impl Engine {
             scales: [f32; 8],
         }
         let sa = SteerFoutArgs {
-            fout_off: fout_f32_off, fouth_off: fout_h_off, e: E as u32, t: t as u32,
+            fout_off, fouth_off, e: E as u32, t: t as u32,
             tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
         };
         let n = (t * E) as u32;
@@ -1330,7 +1463,30 @@ impl Engine {
         e.buf(dir_buf, 0, 8);
         e.bytes(&sa, 5);
         e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
-        e.barrier();
+    }
+
+    /// Think steering on a verify block that is not the engine's own sequence alone: each sequence's rows take the
+    /// scales of their block rows and are masked by that sequence's own tokens, as its single verify would be. `dir`:
+    /// `think_steer` (the output; `fouth_off` its half copy) or `think_steer_l17` (a loop exit, in place: `fouth_off` 0).
+    fn encode_think_steer_rows(&self, e: &Enc, rows: &[VerRow], dir: &RefCell<Option<Buf>>, fout_off: u32, fouth_off: u32) {
+        let all = self.think_steer_scales.get();
+        let borrow = dir.borrow();
+        let Some(ref dir_buf) = *borrow else { return; };
+        let mut any = false;
+        for r in rows {
+            let mut scales = [0.0f32; 8];
+            scales[..r.t].copy_from_slice(&all[r.off..r.off + r.t]);
+            if !scales.iter().any(|&s| s.abs() > 1e-6) {
+                continue;
+            }
+            e.buf(&r.st.toks, 0, 6);
+            let h = if fouth_off == 0 { 0 } else { fouth_off + (r.off * E / 2) as u32 };
+            self.dispatch_think_steer(e, dir_buf, r.t, fout_off + (r.off * E) as u32, h, r.p0 as u32, scales);
+            any = true;
+        }
+        if any {
+            e.barrier();
+        }
     }
 
     /// Install or clear an opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort/Density-Circuit residual steering vector (`len == E` F32).
@@ -1359,29 +1515,7 @@ impl Engine {
         }
         let borrow = self.think_steer_l17.borrow();
         let Some(ref dir_buf) = *borrow else { return; };
-        let cfg = self.think_steer_cfg.get();
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SteerFoutArgs {
-            fout_off: u32,
-            fouth_off: u32,
-            e: u32,
-            t: u32,
-            tok_base: u32,
-            end_msg_id: u32,
-            text_id: u32,
-            pad0: u32,
-            scales: [f32; 8],
-        }
-        let sa = SteerFoutArgs {
-            fout_off: cur_off, fouth_off: 0, e: E as u32, t: t as u32,
-            tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
-        };
-        let n = (t * E) as u32;
-        e.pso(&self.gpu.pso("k_steer_fout_masked"));
-        e.buf(dir_buf, 0, 8);
-        e.bytes(&sa, 5);
-        e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
+        self.dispatch_think_steer(e, dir_buf, t, cur_off, 0, tok_base, scales);
         e.barrier();
     }
 
@@ -1428,7 +1562,7 @@ impl Engine {
     #[inline]
     pub fn effective_decode_softcap(&self) -> f32 {
         let cfg = self.loopcd.get();
-        let n_pass = self.n_pass_override.get().clamp(1, N_PASS);
+        let n_pass = self.n_pass_override.get().clamp(1, self.max_passes);
         if cfg.is_logits() && cfg.active_ref_pass(n_pass).is_some() {
             0.0
         } else {
@@ -1453,6 +1587,41 @@ impl Engine {
             params: self.gpu.buffer(8 * 16),
             vocab_stride,
         });
+    }
+
+    pub fn enable_l17_probe(&self, on: bool) {
+        self.l17_probe_on.set(on);
+        if on && self.l17_pair.borrow().is_none() {
+            *self.l17_pair.borrow_mut() = Some(self.gpu.buffer(16 * E * 4));
+        }
+    }
+
+    /// Read raw inter-pass relative drift `‖h_final − h_ref‖ / ‖h_final‖` and unit-normalized
+    /// stride-8 `h_final` (288 floats) from `l17_pair` in `<0.5 µs` on unified RAM.
+    pub fn read_l17_metrics(&self, slot: usize, out_fin_unit: &mut [f32; 288]) -> Option<f32> {
+        if !self.l17_probe_on.get() || slot >= 8 { return None; }
+        let lp_ref = self.l17_pair.borrow();
+        let lp = lp_ref.as_ref()?;
+        let base = lp.contents().as_ptr() as *const f32;
+        let mut diff2 = 0.0f64;
+        let mut norm2 = 0.0f64;
+        let r_off = slot * E;
+        let f_off = (8 + slot) * E;
+        unsafe {
+            for j in 0..288 {
+                let c = j * 8;
+                let r = *base.add(r_off + c);
+                let f = *base.add(f_off + c);
+                let d = (f - r) as f64;
+                diff2 += d * d;
+                norm2 += (f as f64) * (f as f64);
+                out_fin_unit[j] = f;
+            }
+        }
+        let nrm = norm2.sqrt().max(1e-6);
+        let inv = (1.0 / nrm) as f32;
+        for v in out_fin_unit.iter_mut() { *v *= inv; }
+        Some((diff2.sqrt() / nrm) as f32)
     }
 
     /// Extrapolate looped-core block outputs `(b0, b1)` in-place for `LoopCD-Hidden`:
@@ -1487,7 +1656,8 @@ impl Engine {
             zr_off,
             pad0: 0,
         };
-        self.go(e, C_LMHEAD, "k_lmhead_q6k_dual_f32", &la, (self.n_vocab.div_ceil(8), 1, 1), 128);
+        let lm_dual_k = if self.output.ty == T_Q8_0 { "k_lmhead_q8_dual_f32" } else { "k_lmhead_q6k_dual_f32" };
+        self.go(e, C_LMHEAD, lm_dual_k, &la, (self.n_vocab.div_ceil(8), 1, 1), 128);
 
         e.buf(act_buf, (zr_off as usize) * 4, 8);
         e.buf(&lc.ver_zref, 0, 9);
@@ -1529,7 +1699,9 @@ impl Engine {
             xh_off,
             stride: lc.vocab_stride as u32,
         };
-        let dk = if t <= 4 { "k_ver_lmhead_q6k_dual_4" } else { "k_ver_lmhead_q6k_dual" };
+        let dk = if self.output.ty == T_Q8_0 {
+            if t <= 4 { "k_ver_lmhead_q8_dual_4" } else { "k_ver_lmhead_q8_dual" }
+        } else if t <= 4 { "k_ver_lmhead_q6k_dual_4" } else { "k_ver_lmhead_q6k_dual" };
         self.go(e, C_LMHEAD, dk, &la, (128, 1, 1), 256);
 
         e.buf(&lc.stats, 0, 10);
@@ -1572,13 +1744,16 @@ impl Engine {
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
-    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) { self.kv_slot_of(&self.seq, slot) }
+    /// `kv_slot` in the cache of sequence `st`
+    pub fn kv_slot_of(&self, st: &SeqState, slot: usize) -> (u32, u32, u32) {
         let (swa, i) = self.slot_kind[slot];
-        let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        let cap = if swa { st.swa_cap.get() } else { st.full_cap.get() };
         ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
     }
     /// bind the K/V buffer a layer's kernels address through buffer 3
-    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    fn bind_kv(&self, e: &Enc, swa: bool) { self.bind_kv_of(e, &self.seq, swa) }
+    fn bind_kv_of(&self, e: &Enc, st: &SeqState, swa: bool) { if swa { e.buf(&st.kv_swa.borrow(), 0, 3); } else { e.buf(&st.kv_full.borrow(), 0, 3); } }
     /// positions the K/V cache can hold right now
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
@@ -1602,20 +1777,31 @@ impl Engine {
             let want = if headroom { need + (need / hd).max(hm) } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
             let eb = self.kvb;
+            let mut laps = crate::kv_share::Laps::new(if limit == EXT { "reserve swa" } else { "reserve full" });
+            laps.note(|| format!("need={need} cap={old}->{cap} moved_mb={} new_mb={}",
+                                 (nslots * 2 * NKV * old * HD * eb) >> 20, (nslots * 2 * NKV * cap * HD * eb) >> 20));
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
+            laps.lap("alloc");
             // every (slot, K|V, group) row block moves to its place in the larger layout
             unsafe {
                 let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
                 for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
             }
+            laps.lap("copy");
             *buf.borrow_mut() = nb;
             capc.set(cap);
+            laps.lap("free_old");
+            laps.print();
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
+        let n_full = self.n_slot - n_swa;
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        let old_full_cap = self.full_cap.get();
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        if self.full_cap.get() != old_full_cap {
+            self.invalidate_far_kpack();
+        }
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -1649,9 +1835,10 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cap0 = KV_CAP0.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
-        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
+        self.invalidate_far_kpack();
     }
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
     pub fn release_batch(&self) {
@@ -1671,12 +1858,12 @@ impl Engine {
     pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
     fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, self.n_slot - n_swa) }
     }
     /// what the cache would hold in memory for `n` positions without the tier, bytes
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+        (n_swa * n.min(EXT) + (self.n_slot - n_swa) * n) * REC
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
@@ -1684,7 +1871,7 @@ impl Engine {
         if !t.on.get() { return 0; }
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
-        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * REC
+        (n_swa * cold(0, n.saturating_sub(EXT)) + (self.n_slot - n_swa) * cold(1, 0)) * REC
     }
     /// (bytes read from the K/V file, time spent reading) since the engine was loaded
     pub fn tier_io(&self) -> (u64, std::time::Duration) { self.tier.as_ref().map_or((0, Default::default()), |t| (t.read_bytes.get(), t.read_time.get())) }
@@ -2001,8 +2188,28 @@ impl Engine {
 
     // ======================================================================== dev: key eviction experiments
     pub fn qcap_alloc(&self, n: usize) {
+        self.qcap_alloc_at(0, n);
+    }
+    /// dev: capture positions `[base, base + n)` only (row `i` of the capture is position `base + i`)
+    pub fn qcap_alloc_at(&self, base: usize, n: usize) {
         let nf = self.slot_kind.iter().filter(|k| !k.0).count();
+        self.qcap_base.set(base);
         *self.qcap.borrow_mut() = Some((self.gpu.buffer(nf * n * (NH * HD / 2 + NH) * 4), n));
+    }
+    /// dev: a copy of the query capture and its position capacity (per full slot: `n x 24 x 128` fp16 queries, then
+    /// `n x 24` f32 sinks); `None` without `qcap_alloc`
+    pub fn qcap_read(&self) -> Option<(Vec<u8>, usize)> {
+        let qc = self.qcap.borrow();
+        let (b, n) = qc.as_ref()?;
+        Some((unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() }, *n))
+    }
+    /// The capture buffer and its position capacity, for a kernel that reads it in place.
+    pub fn qcap_buf(&self) -> Option<(Buf, usize)> {
+        self.qcap.borrow().as_ref().map(|(b, n)| (b.clone(), *n))
+    }
+    /// dev: drop the query capture (every later prefill of a full-attention layer would write it)
+    pub fn qcap_free(&self) {
+        *self.qcap.borrow_mut() = None;
     }
     /// conv state and sliding-window rings, to rerun the same decode steps
     pub fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
@@ -2010,6 +2217,7 @@ impl Engine {
         (g(&self.cs), g(&self.kv_swa.borrow()))
     }
     pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
+        self.invalidate_far_kpack();
         unsafe {
             std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
@@ -2193,7 +2401,58 @@ impl Engine {
 
     pub fn reset(&self) {
         self.tier_reset();
+        self.invalidate_far_kpack();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+    }
+
+    /// Invalidate cached SIMD-interleaved INT8 Far-K tiles (call whenever full-attention KV is rewritten or reset).
+    pub fn invalidate_far_kpack(&self) {
+        if let Some((_, _, ref mut packed)) = *self.far_kpack.borrow_mut() {
+            for p in packed.iter_mut() { *p = 0; }
+        }
+    }
+
+    /// Lazily allocate and pre-pack immutable far keys `[0 .. (n_far / 8) * 8)` across all full-attention slots
+    /// into SIMD-interleaved INT8 tiles (`1,056 B` per 8-key tile). Returns `(bytes, gpu_ms)`.
+    pub fn prepack_far_k(&self, n_far: usize) -> (usize, f64) {
+        if self.kv8 || n_far < 8 { return (0, 0.0); }
+        let want_tiles = n_far / 8;
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+        let mut guard = self.far_kpack.borrow_mut();
+        if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+            let bytes = n_full * NKV * cap_tiles * 1056;
+            *guard = Some((self.gpu.buffer(bytes), cap_tiles, vec![0usize; n_full]));
+        }
+        let (buf, cap_t, packed) = guard.as_mut().unwrap();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&self.kv_full.borrow(), 0, 3);
+        e.pso(&self.gpu.pso("k_pack_k_i8"));
+        let mut dispatched = false;
+        for slot in 0..self.n_slot {
+            let (is_swa, fi) = self.slot_kind[slot];
+            if is_swa { continue; }
+            if want_tiles < packed[fi] { packed[fi] = 0; }
+            let t0 = packed[fi];
+            if want_tiles > t0 {
+                let (kb, _, cap) = self.kv_slot(slot);
+                let nt = want_tiles - t0;
+                e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                e.dispatch((nt, NKV, 1), 256);
+                packed[fi] = want_tiles;
+                dispatched = true;
+            }
+        }
+        e.end();
+        if dispatched {
+            cb.commit();
+            cb.waitUntilCompleted();
+            (buf.length(), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+        } else {
+            (buf.length(), 0.0)
+        }
     }
 
     /// Copy loop-pass KV cache (Full positions `0..n_toks` + full SWA ring) and conv state `cs`
@@ -2201,6 +2460,7 @@ impl Engine {
     pub fn copy_loop_pass_state(&self, src_pass: usize, dst_pass: usize, n_toks: usize) {
         assert!(src_pass < N_PASS && dst_pass < N_PASS && src_pass != dst_pass);
         assert!(!self.tier_on(), "copy_loop_pass_state requires in-memory KV");
+        self.invalidate_far_kpack();
         let kvb = self.kvb;
         let full_buf = self.kv_full.borrow();
         let swa_buf = self.kv_swa.borrow();
@@ -2248,10 +2508,7 @@ impl Engine {
         }
     }
 
-    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
-        let p = self.toks.contents().as_ptr() as *mut i32;
-        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
-    }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.seq.set_tokens(start, toks) }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }
@@ -2777,20 +3034,30 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
+        self.bind_with(e, self.persona.borrow().as_ref());
+    }
+
+    /// `bind` under `hook` (or none) instead of the engine's own.
+    fn bind_with(&self, e: &Enc, hook: Option<&PersonaHook>) {
         e.buf(&self.w, 0, 0);
-        if let Some(p) = self.persona.borrow().as_ref() {
+        self.bind_pb(e, hook);
+        e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.ctr, 0, 7);
+    }
+
+    /// The parameter buffer at 1: `hook`'s (its blend patched in), its adapters' tensors at 10 and 11; or the base's.
+    fn bind_pb(&self, e: &Enc, hook: Option<&PersonaHook>) {
+        if let Some(p) = hook {
             e.buf(&p.pb_live, 0, 1);
             e.buf(&p.ad0.ad_buf, 0, 10);
             e.buf(&p.ad1.ad_buf, 0, 11);
         } else {
             e.buf(&self.pb, 0, 1);
         }
-        e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
+        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K || w.ty == T_Q8_0);
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
@@ -2850,6 +3117,38 @@ impl Engine {
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
         e.dispatch((jobs.len(), t, 1), 768);
+        e.barrier();
+    }
+    /// `mix_t` of a verify block (`t` rows, fp16 jobs) whose row groups compute under their own adapter hooks: the
+    /// queries are in each hook's parameter buffer, so each group's rows are mixed under its own (the base's bound after).
+    fn mix_groups(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize, groups: &[PGroup]) {
+        if groups.len() == 1 {
+            return self.mix_t(e, cls, jobs, t);
+        }
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        e.pso(&self.gpu.pso("k_mix_verify"));
+        for &(h, r0, n) in groups {
+            self.bind_pb(e, h);
+            for j in jobs {
+                assert!(j.tstride == E as u32 && (j.nof32 != 0 || j.hout.iter().any(|&h| h >= 0) || j.hcopy.iter().flatten().any(|&h| h >= 0)),
+                        "mix_groups: verify block jobs (fp16, row stride E)");
+                // the job on rows [r0, r0 + n): every row-addressed offset moves r0 rows (f32 rows E, half rows hstride or E)
+                let (f, hc, ho) = ((r0 * E) as u32, (r0 * j.hstride as usize / 2) as i32, (r0 * E / 2) as i32);
+                let mut g = MixJob { ntok: n as u32, ..*j };
+                for s in &mut g.s_off[..j.n_s as usize] { *s += f; }
+                for q in 0..4 {
+                    g.out_off[q] += f;
+                    if g.hout[q] >= 0 { g.hout[q] += ho; }
+                    for c in 0..3 {
+                        if g.ncopy[q][c] >= 0 { g.ncopy[q][c] += f as i32; }
+                        if g.hcopy[q][c] >= 0 { g.hcopy[q][c] += hc; }
+                    }
+                }
+                e.bytes(&g, 5);
+                e.dispatch((n, 1, 1), 192);
+            }
+        }
+        self.bind_pb(e, None);
         e.barrier();
     }
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -2937,7 +3236,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if logits {
@@ -2981,7 +3280,8 @@ impl Engine {
                 p
             };
             for ip in LOOP_START..LOOP_END {
-                if pass == 1 && ip == 11 { cap_tap(&cx.e, Arena::vec(cur), 1); } // visit 23
+                let tap1_pass = if n_pass >= 5 { n_pass - 2 } else if n_pass >= 2 { 1 } else { 0 };
+                if pass == tap1_pass && ip == 11 { cap_tap(&cx.e, Arena::vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(&cx.e, Arena::vec(cur), 2); } // visit 41
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
@@ -2994,6 +3294,16 @@ impl Engine {
         if let Some((rb0, rb1)) = ref_bank {
             let final_b0 = *blocks.get(prelude_blocks.len() + 1).unwrap_or(&0);
             let final_b1 = cur;
+            if self.l17_probe_on.get() {
+                if let Some(ref lp) = *self.l17_pair.borrow() {
+                    let n_f32 = E as u32;
+                    cx.e.buf(lp, 0, 8);
+                    let bc_r = BufCopyArgs { a_off: Arena::vec(rb1), ext_off: 0, n: n_f32, to_a: 0 };
+                    self.go(&cx.e, C_OMIX, "k_buf_copy_f32", &bc_r, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                    let bc_f = BufCopyArgs { a_off: Arena::vec(final_b1), ext_off: (8 * E) as u32, n: n_f32, to_a: 0 };
+                    self.go(&cx.e, C_OMIX, "k_buf_copy_f32", &bc_f, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                }
+            }
             if use_bridge {
                 self.encode_replaceme_bridge_pair(&cx.e, 1, Arena::vec(final_b0), Arena::vec(rb0), Arena::vec(final_b1), Arena::vec(rb1));
                 cap_tap(&cx.e, Arena::vec(final_b1), 2);
@@ -3179,6 +3489,7 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias, tau,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
+        let mut used_vskip = false;
         let nsplit;
         if self.tier_on() {
             // disk tier: the keys older than the hot ring come from the file (staged in chunks, each its own dispatch writing
@@ -3221,17 +3532,85 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
-            // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
+            // ---- attention (split-K) with optional Local-1024 Pre-Pass + Per-Key Zero-V-Load Skipping
+            static VSKIP_CERT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let cert_eps = *VSKIP_CERT.get_or_init(|| {
+                std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+            });
+            static VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let renorm = *VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+            let tau = self.vskip_tau.get();
+            let (vs_mode, vs_param) = if tau > 0.0 { (if renorm { 4u32 } else { 2u32 }, tau) } else if cert_eps > 0.0 { (3u32, cert_eps) } else { (0u32, 0.0) };
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-            let kps = Self::split_kps(nkeys);
-            nsplit = nkeys.div_ceil(kps);
-            let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
-                                pad: self.sep_comb as u32, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
+                let n_loc = EXT;
+                let n_far = nkeys - n_loc;
+                let fsp = self.far_splits.get();
+                let kps_f = if fsp == 0 {
+                    Self::split_kps(n_far)
+                } else {
+                    KPS_CHUNK * n_far.div_ceil(KPS_CHUNK * fsp.min(MAX_SPLIT - 1))
+                };
+                let nsp_f = n_far.div_ceil(kps_f);
+                nsplit = nsp_f + 1;
+                // Stage 1: Exact Local-1024 pre-pass (updates CS + stores current K/V + writes M_loc, L_loc into split nsp_f)
+                let a_loc = AttnArgs {
+                    nkeys: n_loc as u32, first_pos: n_far as u32, ring: 0,
+                    kps: n_loc as u32, nsplit: nsplit as u32, sp0: nsp_f as u32,
+                    noown: 0, pad: 1, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &a_loc, (1, NKV, 1), 128);
+                // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key V-skipping (+ optional INT8 Far-K)
+                let use_kpack = self.kpack_int8.get() && !self.kv8 && (vs_mode == 2u32 || vs_mode == 4u32) && n_far >= 8;
+                if use_kpack {
+                    let want_tiles = n_far / 8;
+                    let fi = self.slot_kind[slot].1;
+                    let mut guard = self.far_kpack.borrow_mut();
+                    if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+                        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+                        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+                        *guard = Some((self.gpu.buffer(n_full * NKV * cap_tiles * 1056), cap_tiles, vec![0usize; n_full]));
+                    }
+                    let (buf, cap_t, packed) = guard.as_mut().unwrap();
+                    if want_tiles < packed[fi] { packed[fi] = 0; }
+                    let t0 = packed[fi];
+                    if want_tiles > t0 {
+                        let (kb, _, cap) = self.kv_slot(slot);
+                        e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                        e.pso(&self.gpu.pso("k_pack_k_i8"));
+                        e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                        e.dispatch((want_tiles - t0, NKV, 1), 256);
+                        e.barrier();
+                        packed[fi] = want_tiles;
+                    }
+                    e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: *cap_t as u32,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        ctr: (want_tiles * 8) as u32,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn_far_kpack_i8", &a_far, (nsp_f, NKV, 1), 128);
+                } else {
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: 0,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn", &a_far, (nsp_f, NKV, 1), 128);
+                }
+                used_vskip = true;
+            } else {
+                let kps = Self::split_kps(nkeys);
+                nsplit = nkeys.div_ceil(kps);
+                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
+                                    pad: self.sep_comb as u32, ..base };
+                self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            }
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
+        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() || used_vskip {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
@@ -3275,15 +3654,24 @@ impl Engine {
             self.mix(e, C_MIXF, &[self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32])]);
             ar.fin
         };
-        // ---- router with fused top-k (last threadgroup)
+        // ---- router + stage-mass top-k (supports VarLoop WSxP damp=50% pruning AND QuaRot WHT32 dnQ4!)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let moe_eff = self.per_pass_moe.get()
+            .map(|arr| arr[stage7_of_slot(slot)])
+            .or_else(|| self.per_stage_moe.get().map(|arr| arr[stage_of_slot(slot)]))
+            .unwrap_or_else(|| self.verify_moe.get());
+        let use_custom_topk = self.sep_topk || moe_eff != VerifyMoeOpt::exact();
+        let rpost = MvArgs { post: (!use_custom_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        if self.sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
-        let ma = MoeArgs {
+        let topk_args = MoeArgs {
+            logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale,
+            pad: [moe_eff.pack(), moe_eff.pack_renorm(), 0],
+            ..Default::default()
+        };
+        if use_custom_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
+        let mut ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
             gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
@@ -3314,7 +3702,32 @@ impl Engine {
             e.barrier();
         } else {
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            let dn_q4_ref = self.dn_q4.borrow();
+            let use_q4_dn = dn_q4_ref.as_ref().is_some_and(|v| v.active && ((v.layer_mask & (1u32 << ip)) != 0));
+            let use_wht32 = dn_q4_ref.as_ref().is_some_and(|v| v.active && v.wht32 && ((v.layer_mask & (1u32 << ip)) != 0));
+            if use_wht32 {
+                #[repr(C)] #[derive(Clone, Copy)]
+                struct Wht32ActArgs { xh_off: u32, nrows: u32, k: u32, pad0: u32 }
+                let wa = Wht32ActArgs { xh_off: ar.act, nrows: TOPK as u32, k: FF as u32, pad0: 1 };
+                e.pso(&self.gpu.pso("k_wht32_act"));
+                e.bytes(&wa, 5);
+                e.dispatch((FF / 32, TOPK, 1), 32);
+                e.barrier();
+            }
+            if use_q4_dn {
+                let st = dn_q4_ref.as_ref().unwrap();
+                let rb = ((FF / 32) * 18) as u32;
+                ma.dn_lo = st.offs[ip] as u32;
+                ma.dn_hi = (st.offs[ip] >> 32) as u32;
+                ma.dn_expert_bytes = (E as u32) * rb;
+                ma.dn_row_bytes = rb;
+                ma.dn_type = crate::gguf::T_Q4_0;
+                e.buf(&st.buf, 0, 0);
+                self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+                e.buf(&self.w, 0, 0);
+            } else {
+                self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            }
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
@@ -3333,12 +3746,21 @@ impl Engine {
     /// fp16 path: the mix kernels already wrote [u^ | m^] as half into cath; `hout[i]` receives job i's output as half
     /// (`nof32[i]`: only as half)
     fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
+        self.ctrl_b_rows(e, lw, jobs, 0, t, hout);
+    }
+
+    /// `ctrl_b` on rows `[r0, r0 + t)` of a block (fp16 path; the jobs' offsets and `hout` address row 0): the loop
+    /// controllers of a verify block's row group under its own adapter hook (its parameter buffer bound).
+    fn ctrl_b_rows(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], r0: usize, t: usize, hout: &[(u32, bool)]) {
+        assert!(r0 == 0 || self.hgemm, "ctrl_b_rows: rows past 0 on the fp16 path only");
         let b = self.ba.get();
+        // row shifts in f32 units: f32 rows and the half [u^ | m^] rows (2E halves) E, the half down outputs (64) 32
+        let (f, gh) = ((r0 * E) as u32, (r0 * 32) as u32);
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
             w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
         if self.hgemm {
             let down: Vec<HSeg> = jobs.iter().map(|&(c, _, _, _, _)| {
-                let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c], b.gh[c]);
+                let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c] + f, b.gh[c] + gh);
                 s.hout = 1;
                 s
             }).collect();
@@ -3346,7 +3768,7 @@ impl Engine {
             // gain/forget GEMM with the apply fused into its epilogue: raw (un-normalized) outputs land in gain_o
             let mut ga = CtrlGfArgs { t: t as u32, njobs: jobs.len() as u32, ..Default::default() };
             for (i, &(c, u, m, _, _)) in jobs.iter().enumerate() {
-                ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c], u_off: u, m_off: m, raw_off: b.gain_o[c], pad: [0; 2] };
+                ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c] + gh, u_off: u + f, m_off: m + f, raw_off: b.gain_o[c] + f, pad: [0; 2] };
             }
             if t <= 8 { self.go(e, C_CTRLA, "k_ctrl_gf_verify", &ga, (E / 32, jobs.len(), 1), 256); }
             else if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
@@ -3363,11 +3785,72 @@ impl Engine {
         }
         let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
         for (i, &(c, u, m, out, nw)) in jobs.iter().enumerate() {
-            let (h, nof) = hout.get(i).map(|&(h, n)| (h as i32, n as u32)).unwrap_or((-1, 0));
-            a.job[i] = if self.hgemm { CtrlBJob { u_off: b.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out, norm_w: nw, h_off: h, nof32: nof } }
+            let (h, nof) = hout.get(i).map(|&(h, n)| ((h + f / 2) as i32, n as u32)).unwrap_or((-1, 0));
+            a.job[i] = if self.hgemm { CtrlBJob { u_off: b.gain_o[c] + f, m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out + f, norm_w: nw, h_off: h, nof32: nof } }
                        else { CtrlBJob { u_off: u, m_off: m, g_off: b.gain_o[c], f_off: b.forget_o[c], out_off: out, norm_w: nw, h_off: h, nof32: nof } };
         }
         self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
+    }
+
+    /// `ctrl_b_rows` for every row group of a verify block under several adapter hooks, stage by stage: each stage
+    /// dispatches once per group (its rows, under its parameter buffer), so the groups of a stage run concurrently and
+    /// one barrier follows them (3 in all, not 3 per group). Per group the same dispatches as `ctrl_b_rows`'s fp16 path:
+    /// `k_mv_t_bf16` (down), `k_ctrl_gf_verify`, `k_ctrl_apply_b`. The base's buffer is bound after.
+    fn ctrl_b_groups(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], groups: &[PGroup], hout: &[(u32, bool)]) {
+        assert!(self.hgemm && jobs.len() <= 4 && groups.iter().all(|g| g.2 <= 8), "ctrl_b_groups: fp16 verify block");
+        let b = self.ba.get();
+        let on = |cls: u32| self.skip.get() & (1 << cls) == 0;
+        // row shifts in f32 units, as in ctrl_b_rows
+        let sh = |r0: usize| ((r0 * E) as u32, (r0 * 32) as u32);
+        if on(C_CTRLD) {
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut a = GemmHArgs { nseg: jobs.len() as u32, t: n as u32, ..Default::default() };
+                let mut tiles = 0u32;
+                for (i, &(c, _, _, _, _)) in jobs.iter().enumerate() {
+                    let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c] + f, b.gh[c] + gh);
+                    s.hout = 1;
+                    s.tile_start = tiles;
+                    tiles += s.nrows.div_ceil(4);
+                    a.seg[i] = s;
+                }
+                self.bind_pb(e, h);
+                e.pso(&self.gpu.pso(if n <= 4 { "k_mv_t_bf16_4" } else { "k_mv_t_bf16_8" }));
+                e.bytes(&a, 5);
+                e.dispatch((tiles as usize, 1, 1), 128);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLA) {
+            e.pso(&self.gpu.pso("k_ctrl_gf_verify"));
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut ga = CtrlGfArgs { t: n as u32, njobs: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, u, m, _, _)) in jobs.iter().enumerate() {
+                    ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c] + gh, u_off: u + f, m_off: m + f, raw_off: b.gain_o[c] + f, pad: [0; 2] };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&ga, 5);
+                e.dispatch((E / 32, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLN) {
+            e.pso(&self.gpu.pso("k_ctrl_apply_b"));
+            for &(h, r0, n) in groups {
+                let (f, _) = sh(r0);
+                let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, _, _, out, nw)) in jobs.iter().enumerate() {
+                    let (ho, nof) = hout.get(i).map(|&(h, n)| ((h + f / 2) as i32, n as u32)).unwrap_or((-1, 0));
+                    a.job[i] = CtrlBJob { u_off: b.gain_o[c] + f, m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out + f, norm_w: nw, h_off: ho, nof32: nof };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&a, 5);
+                e.dispatch((n, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        self.bind_pb(e, None);
     }
 
     /// f32 [rows][k] (row stride src_stride, optional row gather) -> half [rows][dst_stride] at dst
@@ -3499,7 +3982,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
         let start_pass = if skip_p0 {
             if self.ws_p0_bridge_active() {
                 let mut live = prelude_blocks.clone();
@@ -3521,8 +4004,9 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
-                if pass == 1 && ip == 11 { cap_tap(&e, b.vec(cur), 1); } // visit 23
-                if pass == 2 && ip == 17 { cap_tap(&e, b.vec(cur), 2); } // visit 41
+                let tap1_pass = if n_pass >= 5 { n_pass - 2 } else if n_pass >= 2 { 1 } else { 0 };
+                if pass == tap1_pass && ip == 11 { cap_tap(&e, b.vec(cur), 1); } // visit 23
+                if pass == n_pass - 1 && ip == 17 { cap_tap(&e, b.vec(cur), 2); } // visit 41
                 cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -3683,12 +4167,13 @@ impl Engine {
         };
         self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
-            assert!(hatt && ts == 0 && p0 + t <= *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
-            let (fi, per) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH));
+            let qb = self.qcap_base.get();
+            assert!(hatt && ts == 0 && p0 >= qb && p0 + t <= qb + *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
+            let (fi, per, r0) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH), p0 - qb);
             e.buf(qc, 0, 3);
-            let a = DevCopyArgs { src: b.qp, dst: (fi * per + p0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
+            let a = DevCopyArgs { src: b.qp, dst: (fi * per + r0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
             self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH * HD / 2).div_ceil(1024), 1, 1), 1024);
-            let a = DevCopyArgs { src: b.sink, dst: (fi * per + ncap * (NH * HD / 2) + p0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
+            let a = DevCopyArgs { src: b.sink, dst: (fi * per + ncap * (NH * HD / 2) + r0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
             self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH).div_ceil(1024), 1, 1), 1024);
             self.bind_kv(e, false);
         }
@@ -3850,15 +4335,57 @@ impl Engine {
 
     /// Lazily allocate zero-corruption staging buffers (~11.7 MiB) for Dense speculative verification.
     pub fn ensure_verify_buf(&self) {
-        let mut vb = self.verify_buf.borrow_mut();
+        self.ensure_verify_buf_of(&self.seq);
+    }
+
+    /// `ensure_verify_buf` for any sequence (one parked outside the engine too).
+    pub fn ensure_verify_buf_of(&self, st: &SeqState) {
+        let mut vb = st.verify_buf.borrow_mut();
         if vb.is_none() {
-            let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-            *vb = Some(DenseVerifyBuf {
-                cs_ring: self.gpu.buffer(N_SLOT * NCH * 8 * 4),
-                swa_ver: self.gpu.buffer(n_swa * 2 * NKV * 8 * HD * 2),
-                taps: self.gpu.buffer(4 * 8 * E * 2),
-            });
+            *vb = Some(self.new_verify_buf());
         }
+    }
+    fn new_verify_buf(&self) -> DenseVerifyBuf {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        DenseVerifyBuf {
+            cs_ring: self.gpu.buffer(self.n_slot * NCH * 8 * 4),
+            swa_ver: self.gpu.buffer(n_swa * 2 * NKV * 8 * HD * 2),
+            taps: self.gpu.buffer(4 * 8 * E * 2),
+        }
+    }
+
+    /// A fresh sequence: empty context, the minimal K/V cache, its own dense verify buffers. Swap it into `seq` to prefill
+    /// it (any single-sequence path runs on whatever `seq` holds; `reserve` there sizes this sequence's cache).
+    pub fn new_seq(&self) -> SeqState {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cap0 = KV_CAP0.min(self.max_ctx);
+        SeqState {
+            cs: self.gpu.buffer(self.n_slot * NCH * 3 * 4), toks: self.gpu.buffer((self.max_ctx + 64) * 4),
+            kv_swa: RefCell::new(self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb)),
+            kv_full: RefCell::new(self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb)),
+            swa_cap: Cell::new(cap0), full_cap: Cell::new(cap0), verify_buf: RefCell::new(Some(self.new_verify_buf())),
+        }
+    }
+
+    fn ver_row<'a>(&self, st: &'a SeqState, p0: usize, t: usize, off: usize, hook: Option<&'a PersonaHook>) -> VerRow<'a> {
+        VerRow { st, vb: std::cell::Ref::map(st.verify_buf.borrow(), |v| v.as_ref().expect("ensure_verify_buf before the dense verify")), p0, t, off, hook }
+    }
+
+    /// `go` for a stage that runs once per sequence of a verify block: the sequences' dispatches touch disjoint rows and
+    /// buffers, so they run concurrently and one barrier follows the last (one sequence: exactly `go`). `each` binds the
+    /// sequence's buffers and returns its arguments and grid, or `None` to skip it.
+    fn go_rows<A>(&self, e: &Enc, cls: u32, pso: &str, rows: &[VerRow], tg: usize, mut each: impl FnMut(&VerRow) -> Option<(A, (usize, usize, usize))>) {
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        e.pso(&self.gpu.pso(pso));
+        let mut any = false;
+        for r in rows {
+            if let Some((a, grid)) = each(r) {
+                e.bytes(&a, 5);
+                e.dispatch(grid, tg);
+                any = true;
+            }
+        }
+        if any { e.barrier(); }
     }
 
     pub fn verify_taps_buf(&self) -> Buf {
@@ -3875,27 +4402,98 @@ impl Engine {
     /// Caller must ensure `reserve(p0 + t + 1, true)`, `ensure_batch(64)`, and `ensure_verify_buf()` beforehand.
     pub fn encode_verify_tokens_dense(&self, e: &Enc, p0: usize, t: usize, capture_taps: bool) {
         assert!((1..=8).contains(&t), "encode_verify_tokens_dense requires 1 <= T <= 8, got {t}");
-        assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
-        let vb_ref = self.verify_buf.borrow();
-        let vb = vb_ref.as_ref().expect("ensure_verify_buf before encode_verify_tokens_dense");
-        let b = self.ba.get();
+        let hook = self.persona.borrow();
+        self.encode_verify_rows(e, &[self.ver_row(&self.seq, p0, t, 0, hook.as_ref())], capture_taps);
+    }
 
-        self.bind(e);
+    /// The first single-sequence feature that is on and that `encode_verify_tokens_dense_multi` does not run, or `None`
+    /// when it can run. MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert
+    /// budget (and its root pin) and sticky routing, which couple a block's rows. LoopCD-Hidden acts per row (each
+    /// row's final loop output against its own reference pass); think steering (coda, dyn_think) takes each block row's
+    /// scale from `think_steer_scales` and masks it by that row's sequence. An adapter hook acts per row group
+    /// (`encode_verify_tokens_dense_multi_hooks`).
+    pub fn multi_verify_blocker(&self) -> Option<&'static str> {
+        let per_token = |m: &VerifyMoeOpt| m.budget == 0;
+        if self.ws_harvest.borrow().is_some() { Some("ws harvest") }
+        else if self.loopcd.get().is_logits() { Some("LoopCD-Logits") }
+        else if self.ws_bridge_active() || self.ws_p0_bridge_active() { Some("ws bridge") }
+        else if self.skip_pass0.get() { Some("skip pass 0") }
+        else if self.moe_sticky_eps_u8.get() != 0 { Some("sticky routing") }
+        else if !per_token(&self.verify_moe.get()) || !self.per_pass_moe.get().is_none_or(|a| a.iter().all(per_token))
+                || !self.per_stage_moe.get().is_none_or(|a| a.iter().all(per_token)) { Some("MoE expert budget") }
+        else { None }
+    }
+
+    /// Dense verify of several sequences in one block: sequence `i` verifies the `t` tokens in its `toks[p0..p0+t]` on block
+    /// rows following the earlier sequences' (at most 8 rows in all). Token-parallel stages run once over all rows, the
+    /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
+    /// buffer (stride 8) and the top-64 rows in `read_verify_topk(rows)`, both in block-row order; commit each sequence with
+    /// `encode_commit_verify_dense_seq`. Each cache must hold `p0 + t + 1` positions, and the single-sequence features
+    /// (LoopCD-Logits, bridges, harvest, MoE expert budget, sticky routing) must be off. Think steering takes each block
+    /// row's scale from `think_steer_scales`. Every row computes under the engine's adapter hook (`persona`), if any.
+    pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
+        let hook = self.persona.borrow();
+        self.encode_verify_tokens_dense_multi_hooks(e, seqs, &vec![hook.as_ref(); seqs.len()], capture_taps);
+    }
+
+    /// `encode_verify_tokens_dense_multi` with sequence `i` under adapter hook `hooks[i]` (or none), whatever the engine's
+    /// own (`persona`) is. Each sequence computes as its single verify under its hook would: the LoRA deltas, loop
+    /// controllers, depth-mix queries and conv weights of its rows are its hook's. Consecutive sequences under the same
+    /// hook share each dispatch. A block under several hooks (none counted) takes no hook that merges a router LoRA:
+    /// routing groups the whole block's rows in one dispatch.
+    pub fn encode_verify_tokens_dense_multi_hooks(
+        &self, e: &Enc, seqs: &[(&SeqState, usize, usize)], hooks: &[Option<&PersonaHook>], capture_taps: bool,
+    ) {
+        let rows_n: usize = seqs.iter().map(|s| s.2).sum();
+        assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
+        assert_eq!(seqs.len(), hooks.len(), "multi-sequence dense verify: a hook (or none) per sequence");
+        if let Some(f) = self.multi_verify_blocker() { panic!("multi-sequence dense verify runs with the single-sequence features off ({f} is on)"); }
+        let mut off = 0;
+        let rows: Vec<VerRow> = seqs.iter().zip(hooks).map(|(&(st, p0, t), &hook)| {
+            let cap = if st.swa_cap.get() >= EXT { st.full_cap.get() } else { st.swa_cap.get().min(st.full_cap.get()) };
+            assert!(p0 + t < cap, "sequence cache holds {cap} positions, verify needs {}", p0 + t + 1);
+            let r = self.ver_row(st, p0, t, off, hook);
+            off += t;
+            r
+        }).collect();
+        self.encode_verify_rows(e, &rows, capture_taps);
+    }
+
+    /// The dense verify of a block of rows (one sequence or several); `t` below is the block's row count.
+    fn encode_verify_rows(&self, e: &Enc, rows: &[VerRow], capture_taps: bool) {
+        assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
+        let t: usize = rows.iter().map(|r| r.t).sum();
+        // think steering: the engine's own sequence alone as the single verify always did; any other block per sequence
+        let own = rows.len() == 1 && std::ptr::eq(rows[0].st, &self.seq);
+        let p0 = rows[0].p0;
+        let vb = &*rows[0].vb;
+        let b = self.ba.get();
+        // adapters: one hook (or none) over the block binds it for every stage, as the single verify binds the engine's;
+        // under several, the base is bound and each stage that reads a hook's tensors runs per row group under its own
+        let groups = persona_groups(rows);
+        let base = if groups.len() == 1 { groups[0].0 } else { None };
+        assert!(groups.len() == 1 || groups.iter().all(|g| g.0.is_none_or(|h| !h.merges_router())),
+                "dense verify: a block under several adapter hooks takes none that merges a router LoRA");
+
+        self.bind_with(e, base);
         if capture_taps {
             e.buf(&vb.taps, 0, 9);
         }
 
-        let ea = EmbedArgs {
-            emb_lo: self.tok_embd.off as u32,
-            emb_hi: (self.tok_embd.off >> 32) as u32,
-            row_bytes: self.tok_embd.row_bytes,
-            norm_off: self.tok_norm,
-            out0: b.vec(0),
-            out1: b.vec(0),
-            tok_index: p0 as u32,
-            eps: self.eps,
-        };
-        self.go(e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+        self.go_rows(e, C_EMBED, "k_embed", rows, 256, |r| {
+            e.buf(&r.st.toks, 0, 6);
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: b.vec(0) + (r.off * E) as u32,
+                out1: b.vec(0) + (r.off * E) as u32,
+                tok_index: r.p0 as u32,
+                eps: self.eps,
+            };
+            Some((ea, (r.t, 1, 1)))
+        });
 
         let cap_tap = |e: &Enc, src_off: u32, tap_idx: u32| {
             if capture_taps {
@@ -3912,7 +4510,7 @@ impl Engine {
 
         for ip in 0..LOOP_START {
             if ip == 5 { cap_tap(e, b.vec(cur), 0); } // visit 5
-            cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
+            cur = self.layer_verify_dense(e, rows, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -3924,7 +4522,7 @@ impl Engine {
         }
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, N_PASS) };
+        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if skip_p0 {
@@ -3963,15 +4561,20 @@ impl Engine {
                 p
             };
             for ip in LOOP_START..LOOP_END {
-                if pass == 1 && ip == 11 { cap_tap(e, b.vec(cur), 1); } // visit 23
+                let tap1_pass = if n_pass >= 5 { n_pass - 2 } else if n_pass >= 2 { 1 } else { 0 };
+                if pass == tap1_pass && ip == 11 { cap_tap(e, b.vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(e, b.vec(cur), 2); } // visit 41
                 let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
-                cur = self.layer_verify_dense(e, p0, t, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vb);
+                cur = self.layer_verify_dense(e, rows, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
-            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
-                e.buf(&self.toks, 0, 6);
+            if own {
+                if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                    e.buf(&self.toks, 0, 6);
+                }
+                self.encode_think_steer_l17(e, t, b.vec(cur), pass == n_pass - 1, p0 as u32);
+            } else if pass == n_pass - 1 || self.think_steer_l17_all_pass.get() {
+                self.encode_think_steer_rows(e, rows, &self.think_steer_l17, b.vec(cur), 0);
             }
-            self.encode_think_steer_l17(e, t, b.vec(cur), pass == n_pass - 1, p0 as u32);
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if let Some(ref h) = *self.ws_harvest.borrow() {
                 if pass < 3 {
@@ -3992,6 +4595,16 @@ impl Engine {
         if let Some((rb0, rb1)) = ref_bank {
             let final_b0 = *blocks.get(prelude_blocks.len() + 1).unwrap_or(&0);
             let final_b1 = cur;
+            if self.l17_probe_on.get() {
+                if let Some(ref lp) = *self.l17_pair.borrow() {
+                    let n_f32 = (t * E) as u32;
+                    e.buf(lp, 0, 8);
+                    let bc_r = BufCopyArgs { a_off: b.vec(rb1), ext_off: 0, n: n_f32, to_a: 0 };
+                    self.go(e, C_OMIX, "k_buf_copy_f32", &bc_r, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                    let bc_f = BufCopyArgs { a_off: b.vec(final_b1), ext_off: (8 * E) as u32, n: n_f32, to_a: 0 };
+                    self.go(e, C_OMIX, "k_buf_copy_f32", &bc_f, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
+                }
+            }
             if use_bridge {
                 self.encode_replaceme_bridge_pair(e, t, b.vec(final_b0), b.vec(rb0), b.vec(final_b1), b.vec(rb1));
                 cap_tap(e, b.vec(final_b1), 2);
@@ -4008,7 +4621,7 @@ impl Engine {
                 if loopcd.use_coda {
                     let ref_pin = [prelude, final_b0, final_b1];
                     for ip in LOOP_END..N_PHYS {
-                        ref_cur = self.layer_verify_dense(e, p0, t, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin, vb);
+                        ref_cur = self.layer_verify_dense(e, rows, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin);
                     }
                 }
                 let mut ref_st: Vec<u32> = ref_blocks.iter().map(|&v| b.vec(v)).collect();
@@ -4029,7 +4642,7 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
+            cur = self.layer_verify_dense(e, rows, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
 
         // Final AttnRes output mix -> both f32 (ver_fout, for DSpark tap 48!) and half (ver_fout_h, for k_mv_t lm_head!)
@@ -4038,7 +4651,7 @@ impl Engine {
         let mut jo = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.ver_fout], &[self.output_norm as i32], E as u32);
         jo.hout[0] = b.ver_fout_h as i32;
         jo.nof32 = 0;
-        self.mix_t(e, C_OMIX, &[jo], t);
+        self.mix_groups(e, C_OMIX, &[jo], t, &groups);
         if use_bridge {
             self.encode_replaceme_out_bridge(e, t, b.ver_fout, b.ver_fout_h, true);
         }
@@ -4049,15 +4662,19 @@ impl Engine {
             self.go(e, C_OMIX, "k_buf_copy_f32", &bc, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
         }
         cap_tap(e, b.ver_fout, 3); // visit 48 (final normalized output)
-        if self.think_steer_cfg.get().scale.abs() > 1e-6 {
-            e.buf(&self.toks, 0, 6);
+        if own {
+            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                e.buf(&self.toks, 0, 6);
+            }
+            self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
+        } else {
+            self.encode_think_steer_rows(e, rows, &self.think_steer, b.ver_fout, b.ver_fout_h);
         }
-        self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
 
-        // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
-        if loopcd_logits_ready && self.output.ty == T_Q6_K {
+        // Fused persistent Q6_K/Q8_0 LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
+        if loopcd_logits_ready && (self.output.ty == T_Q6_K || self.output.ty == T_Q8_0) {
             self.encode_loopcd_ver_lmhead_and_topk(e, t, b.ver_fout_h, b.ver_topk_cand, b.ver_topk, loopcd);
-        } else if self.output.ty == T_Q6_K {
+        } else if self.output.ty == T_Q6_K || self.output.ty == T_Q8_0 {
             let la = VerLmTopkArgs {
                 w_lo: self.output.off as u32,
                 w_hi: (self.output.off >> 32) as u32,
@@ -4068,7 +4685,9 @@ impl Engine {
                 xh_off: b.ver_fout_h,
                 cand_off: b.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if self.output.ty == T_Q8_0 {
+                if t <= 4 { "k_ver_lmhead_q8_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q8_mv_topk_6" } else { "k_ver_lmhead_q8_mv_topk_8" }
+            } else if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             self.go(e, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: b.ver_topk,
@@ -4197,19 +4816,33 @@ impl Engine {
 
     /// Encode `commit_verify_dense` dispatches onto an existing command encoder (for zero-sync fusion with DSpark!).
     pub fn encode_commit_verify_dense(&self, e: &Enc, p0: usize, n_acc: usize) {
+        self.encode_commit_verify_dense_seq(e, &self.seq, p0, n_acc);
+    }
+
+    /// `encode_commit_verify_dense` for one sequence of a multi-sequence verify (its rows start at 0 in its own buffers).
+    pub fn encode_commit_verify_dense_seq(&self, e: &Enc, st: &SeqState, p0: usize, n_acc: usize) {
         if n_acc == 0 { return; }
-        let vb_ref = self.verify_buf.borrow();
+        let vb_ref = st.verify_buf.borrow();
         let vb = vb_ref.as_ref().expect("encode_commit_verify_dense called before verify_tokens_dense");
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        e.buf(&self.cs, 0, 4);
+        e.buf(&st.cs, 0, 4);
         e.buf(&vb.cs_ring, 0, 8);
         let ca = CsCommitArgs { n_acc: n_acc as u32, p0: p0 as u32, seq_cs: 0, max_batch: 1, path_lo: 0x0302_0100, path_hi: 0x0706_0504, pad0: 0, pad1: 0 };
-        self.go(e, C_KVPREP, "k_cs_commit_f32", &ca, (NCH.div_ceil(256), N_SLOT, 1), 256);
+        self.go(e, C_KVPREP, "k_cs_commit_f32", &ca, (NCH.div_ceil(256), self.n_slot, 1), 256);
 
-        e.buf(&self.kv_swa.borrow(), 0, 3);
+        e.buf(&st.kv_swa.borrow(), 0, 3);
         e.buf(&vb.swa_ver, 0, 8);
-        let sa = SwaCommitDenseArgs { p0: p0 as u32, n_acc: n_acc as u32, swa_cap: self.swa_cap.get() as u32, pad0: 0 };
+        let sa = SwaCommitDenseArgs { p0: p0 as u32, n_acc: n_acc as u32, swa_cap: st.swa_cap.get() as u32, pad0: 0 };
         self.go(e, C_KVPREP, "k_swa_commit_dense", &sa, (n_acc, NKV, n_swa), 128);
+    }
+
+    /// The greedy token of verify block row `row` (the first id of its top-64, as greedy acceptance takes it) into
+    /// `st.toks[dst]`, on the GPU: the next step's anchor without a CPU round trip.
+    pub fn encode_verify_top1_to_seq(&self, e: &Enc, row: usize, st: &SeqState, dst: usize) {
+        let b = self.ba.get();
+        e.buf(&st.toks, 0, 8);
+        let bc = BufCopyArgs { a_off: b.ver_topk + (row * 128 + 64) as u32, ext_off: dst as u32, n: 1, to_a: 0 };
+        self.go(e, C_ARGMAX, "k_buf_copy_f32", &bc, (1, 1, 1), 32);
     }
 
     /// Commit `n_acc` (`1 <= n_acc <= T`) accepted tokens after `verify_tokens_dense(p0, toks)`:
@@ -4226,21 +4859,58 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn layer_verify_dense(
-        &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
+        &self, e: &Enc, rows: &[VerRow], slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
-        pinned: &[usize], vb: &DenseVerifyBuf,
+        pinned: &[usize],
     ) -> usize {
         let l = &self.layers[ip];
-        if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {
+        if slot < 64 && (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {
             if ip % BLOCK == 0 { blocks.push(cur); }
             return cur;
         }
+        // rows of the whole block; the per-sequence stages below shift their row offsets by the sequence's first row
+        let t: usize = rows.iter().map(|r| r.t).sum();
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs_slot = (slot * NCH * 3) as u32;
         let tt = t as u32;
         let es = E as u32;
+        // adapter hooks (`encode_verify_rows`): one over the block is bound; under several, the base is bound and the
+        // stages reading a hook's tensors (depth-mix queries, loop controllers, conv weights, LoRA deltas) run per group
+        let groups = persona_groups(rows);
+        let mixed = groups.len() > 1;
+        let ctrl = |lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], ho: &[(u32, bool)]| {
+            if !mixed { return self.ctrl_b(e, lw, jobs, t, ho); }
+            self.ctrl_b_groups(e, lw, jobs, &groups, ho);
+        };
+        // a base GEMM (it ends in a barrier) and the LoRA deltas on its outputs. Under several hooks: each group's stage
+        // A beside the GEMM (it reads only the GEMM's input) in tmp rows of its own (8 segments of 32 per block row, from
+        // the group's first row; `plora_tmp` holds 256 per batch row), then every group's stage B, one barrier
+        let lora = |gemm: &dyn Fn(), specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
+            if !mixed {
+                gemm();
+                if let Some(p) = groups[0].0.filter(|p| p.has_attn_lora()) { p.encode_lin(self, e, t, b.plora_tmp, &specs(p)); }
+                return;
+            }
+            let plans: Vec<(&PersonaHook, crate::persona::PLoraArgs)> = groups.iter().filter_map(|&(h, r0, n)| {
+                let p = h.filter(|p| p.has_attn_lora())?;
+                Some((p, p.lin_args(r0, n, b.plora_tmp + (r0 * 256) as u32, &specs(p))?))
+            }).collect();
+            for (p, a) in &plans {
+                self.bind_pb(e, Some(p));
+                PersonaHook::encode_lin_a(self, e, a);
+            }
+            if !plans.is_empty() { self.bind_pb(e, None); }
+            gemm();
+            if plans.is_empty() { return; }
+            for (p, a) in &plans {
+                self.bind_pb(e, Some(p));
+                PersonaHook::encode_lin_b(self, e, a);
+            }
+            self.bind_pb(e, None);
+            e.barrier();
+        };
 
         // 1. Attention input mix (+ optional loop controller)
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -4254,16 +4924,16 @@ impl Engine {
             if l.swa { ja.hcopy[0] = [b.cath[0] as i32, b.cath[1] as i32, b.cath[2] as i32]; }
             else { for j in 0..3 { ja.hcopy[j][0] = b.cath[j] as i32; } }
             for j in 0..4 { jm.hcopy[j][0] = (b.cath[j] + (E / 2) as u32) as i32; }
-            self.mix_t(e, C_MIXA, &[ja, jm], t);
+            self.mix_groups(e, C_MIXA, &[ja, jm], t, &groups);
             let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
             let ho: Vec<(u32, bool)> = (0..3).map(|j| (b.xh[j], true)).collect();
-            self.ctrl_b(e, lw, &jobs, t, &ho);
+            ctrl(lw, &jobs, &ho);
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
             let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
             for q in 0..nq as usize { ja.hout[q] = b.xh[q] as i32; }
             ja.nof32 = 0xF;
-            self.mix_t(e, C_MIXA, &[ja], t);
+            self.mix_groups(e, C_MIXA, &[ja], t, &groups);
         }
 
         // 2. QKV projections via k_mv_t (through self.gemm_h)
@@ -4282,60 +4952,148 @@ impl Engine {
             hs.push(Self::hseg(kp, b.xh[xi[1]], b.kdyn));
             hs.push(Self::hseg(vp, b.xh[xi[2]], b.vdyn));
         }
-        self.gemm_h(e, C_QKV, &hs, t);
+        lora(&|| self.gemm_h(e, C_QKV, &hs, t), &|p| {
+            let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
+            use crate::persona::LinSpec;
+            vec![
+                LinSpec { p0: l0.wq, p1: l1.wq, x_off: b.xh[xi[0]], y_off: b.q, in_half: true, out_half: true },
+                LinSpec { p0: l0.wgate, p1: l1.wgate, x_off: b.xh[xi[0]], y_off: b.gate, in_half: true, out_half: true },
+                LinSpec { p0: l0.wrel, p1: l1.wrel, x_off: b.xh[xi[0]], y_off: b.rel, in_half: true, out_half: false },
+                LinSpec { p0: l0.wsink, p1: l1.wsink, x_off: b.xh[xi[0]], y_off: b.sink, in_half: true, out_half: false },
+                LinSpec { p0: l0.wk, p1: l1.wk, x_off: b.xh[xi[1]], y_off: b.k, in_half: true, out_half: false },
+                LinSpec { p0: l0.wv, p1: l1.wv, x_off: b.xh[xi[2]], y_off: b.v, in_half: true, out_half: false },
+            ]
+        });
 
         // 3. Fused K/V conv + CS stash + direct SWA_VER / KV_FULL write (zero k_kvcopy, zero k_swa_stash_dense!)
-        let (kb, vb_kv, kcap) = self.kv_slot(slot);
+        //    Per sequence: its conv state, cache and verify ring; its rows of the block (`o` = its first row).
         let (is_swa, swa_idx) = self.slot_kind[slot];
-        self.bind_kv(e, is_swa);
-        e.buf(&vb.cs_ring, 0, 8);
-        e.buf(&vb.swa_ver, 0, 9);
-        let kva = KvPrepVerifyDenseArgs {
-            t: tt, p0: p0 as u32, cap: kcap, k_base: kb,
-            v_base: vb_kv, cs_off: cs_slot, q_off: b.q, k_off: b.k,
-            v_off: b.v, r_off: b.rel,
-            kdyn_off: if is_swa { -1 } else { b.kdyn as i32 },
-            vdyn_off: if is_swa { -1 } else { b.vdyn as i32 },
-            qp_off: b.qp, rp_off: b.rp, kconv_w: l.k_conv, vconv_w: l.v_conv,
-            qclip_w: l.q_clip, relclip_w: l.rel_clip,
-            log_alpha: self.log_alpha, log_floor: self.log_floor,
-            is_full: (!is_swa) as u32, slot: slot as u32, swa_idx: swa_idx as u32, pad0: 0,
-        };
-        self.go(e, C_KVPREP, "k_kvprep_verify_dense", &kva, (t, NKV, 1), 128);
+        let hrow = (NH * HD / 2) as u32; // one row of q / gate / qp / agh (half), in f32 units
+        self.go_rows(e, C_KVPREP, "k_kvprep_verify_dense", rows, 128, |r| {
+            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            if mixed { self.bind_pb(e, r.hook); } // its hook's K/V conv weights
+            self.bind_kv_of(e, r.st, is_swa);
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            e.buf(&r.vb.swa_ver, 0, 9);
+            let o = r.off as u32;
+            let kva = KvPrepVerifyDenseArgs {
+                t: r.t as u32, p0: r.p0 as u32, cap: kcap, k_base: kb,
+                v_base: vb_kv, cs_off: cs_slot, q_off: b.q + o * hrow, k_off: b.k + o * (NKV * HD) as u32,
+                v_off: b.v + o * (NKV * HD) as u32, r_off: b.rel + o * (NH * NREL) as u32,
+                kdyn_off: if is_swa { -1 } else { (b.kdyn + o * 32) as i32 },
+                vdyn_off: if is_swa { -1 } else { (b.vdyn + o * 32) as i32 },
+                qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, kconv_w: l.k_conv, vconv_w: l.v_conv,
+                qclip_w: l.q_clip, relclip_w: l.rel_clip,
+                log_alpha: self.log_alpha, log_floor: self.log_floor,
+                is_full: (!is_swa) as u32, slot: slot as u32, swa_idx: swa_idx as u32, pad0: 0,
+            };
+            Some((kva, (r.t, NKV, 1)))
+        });
+        if mixed { self.bind_pb(e, None); }
 
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
-        let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
-        let nkeys = (p0 + t) - first_pos;
-        let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
-        let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
-        let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
-        let da = DenseVerifyAttnArgs {
-            t: tt, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
-            window: if is_swa { EXT as u32 } else { 0 },
-            qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
-            part_off: b.ver_part, out_off: b.agh, relbias_w: l.rel_bias,
-            nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+        //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
+        static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+        let ver_vskip_tau = self.vskip_tau.get();
+        let use_ver_vskip = |r: &VerRow| !is_swa && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
+        let attn_args = |r: &VerRow| {
+            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            let (p0, t) = (r.p0, r.t);
+            let o = r.off as u32;
+            if use_ver_vskip(r) {
+                let n_far = p0 - EXT;
+                let nsp_f = n_far.div_ceil(128).clamp(1, 31);
+                let kps_f = if nsp_f < 31 { 128 } else { n_far.div_ceil(nsp_f).div_ceil(32) * 32 };
+                let nsplit = nsp_f + 1;
+                let da = DenseVerifyAttnArgs {
+                    t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
+                    window: 0,
+                    qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
+                    part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
+                    nsplit: nsplit as u32, kps: kps_f as u32, kpos0: swa_idx as i32,
+                    first_key: 0, key_end: n_far as u32,
+                    vs_mode: if ver_vskip_renorm { 4u32 } else { 2u32 }, vs_tau: ver_vskip_tau,
+                };
+                return (da, nsplit);
+            }
+            let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
+            let nkeys = (p0 + t) - first_pos;
+            let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
+            let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
+            let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
+            let da = DenseVerifyAttnArgs {
+                t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
+                window: if is_swa { EXT as u32 } else { 0 },
+                qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
+                part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
+                nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+                first_key: 0, key_end: 0, vs_mode: 0, vs_tau: 0.0,
+            };
+            (da, nsplit)
         };
-        self.go(e, C_ATTN, "k_attn_verify_dense_4", &da, (nsplit, NH, t.div_ceil(4)), 128);
-        if nsplit > 1 {
-            self.go(e, C_COMB, "k_attn_combine_verify", &da, (t, NH, 1), 128);
+        if rows.iter().any(&use_ver_vskip) {
+            // Stage 1: Exact Local-(1024+T) pre-pass -> writes (M_loc, L_loc, O_loc) into split nsplit-1
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                if !use_ver_vskip(r) { return None; }
+                self.bind_kv_of(e, r.st, false);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (mut da, _nsplit) = attn_args(r);
+                let n_far = r.p0 - EXT;
+                let n_loc = EXT + r.t;
+                da.first_key = n_far as u32;
+                da.key_end = (r.p0 + r.t) as u32;
+                da.kps = n_loc as u32;
+                da.vs_mode = 1;
+                Some((da, (1, NH, r.t.div_ceil(4))))
+            });
+            // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key simd_ballot V-skipping!
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                let g_x = if use_ver_vskip(r) { nsplit - 1 } else { nsplit };
+                Some((da, (g_x, NH, r.t.div_ceil(4))))
+            });
+        } else {
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                Some((da, (nsplit, NH, r.t.div_ceil(4))))
+            });
         }
+        self.go_rows(e, C_COMB, "k_attn_combine_verify", rows, 128, |r| {
+            let (da, nsplit) = attn_args(r);
+            if nsplit > 1 { Some((da, (r.t, NH, 1))) } else { None }
+        });
 
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
-        self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk);
+        lora(&|| self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk), &|p| {
+            let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
+            vec![crate::persona::LinSpec { p0: l0.wo, p1: l1.wo, x_off: b.agh, y_off: b.wo_y, in_half: true, out_half: false }]
+        });
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
-        e.buf(&vb.cs_ring, 0, 8);
-        let wop = PostConvStashF32Args {
-            y_off: b.wo_y, res_off: vo(cur), out_off: vo(mid),
-            cs_off: cs_slot + (2 * NKV * HD * 3) as u32, convw_off: l.attn_post_conv,
-            has_res: (!block_start) as u32, slot: slot as u32, ch_base: (2 * NKV * HD) as u32,
-            t: tt, pad0: wo_sk, pad1: 0, pad2: 0,
-        };
-        self.go(e, C_WOPOST, "k_postconv_stash_verify_f32", &wop, (E / 64, 1, 1), 64);
+        // per sequence (conv state and ring); pad1: the split-K partials' row stride when the sequence is part of a block
+        self.go_rows(e, C_WOPOST, "k_postconv_stash_verify_f32", rows, 64, |r| {
+            if mixed { self.bind_pb(e, r.hook); } // its hook's post-conv weights
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            let o = (r.off * E) as u32;
+            let wop = PostConvStashF32Args {
+                y_off: b.wo_y + o, res_off: vo(cur) + o, out_off: vo(mid) + o,
+                cs_off: cs_slot + (2 * NKV * HD * 3) as u32, convw_off: l.attn_post_conv,
+                has_res: (!block_start) as u32, slot: slot as u32, ch_base: (2 * NKV * HD) as u32,
+                t: r.t as u32, pad0: wo_sk, pad1: if r.t == t { 0 } else { tt }, pad2: 0,
+            };
+            Some((wop, (E / 64, 1, 1)))
+        });
+        if mixed { self.bind_pb(e, None); }
         if block_start { blocks.push(cur); }
 
         if (self.skip_moe_mask.get() & (1u64 << slot)) != 0 {
@@ -4348,13 +5106,13 @@ impl Engine {
         if let Some(lw) = ctl {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             jf.hcopy[0][0] = b.cath[3] as i32;
-            self.mix_t(e, C_MIXF, &[jf], t);
-            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[(b.fh, true)]);
+            self.mix_groups(e, C_MIXF, &[jf], t, &groups);
+            ctrl(lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], &[(b.fh, true)]);
         } else {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
             jf.hout[0] = b.fh as i32;
             jf.nof32 = 1;
-            self.mix_t(e, C_MIXF, &[jf], t);
+            self.mix_groups(e, C_MIXF, &[jf], t, &groups);
         }
         #[repr(C)] #[derive(Clone, Copy)]
         struct RouterTopkRouteArgs {
@@ -4364,14 +5122,17 @@ impl Engine {
             dn_y: u32, ctr: u32, pad0: u32, pad1: u32,
             wscale: f32, pad2: u32, pad3: u32, pad4: u32,
         }
-        let moe_eff = self.per_stage_moe.get().map_or(self.verify_moe.get(), |arr| arr[stage_of_slot(slot)]);
+        let moe_eff = self.per_pass_moe.get()
+            .map(|arr| arr[stage7_of_slot(slot)])
+            .or_else(|| self.per_stage_moe.get().map(|arr| arr[stage_of_slot(slot)]))
+            .unwrap_or_else(|| self.verify_moe.get());
         let ra = RouterTopkRouteArgs {
             w_off: l.router, xh_off: b.fh, logits_off: b.rlog, bias_off: l.exp_bias,
             sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv,
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
-            ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
-            wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
+            ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm() | ((self.moe_sticky_eps_u8.get() as u32) << 24),
+            wscale: self.wscale, pad2: b.ver_xsum, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
         self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
@@ -4382,7 +5143,7 @@ impl Engine {
                 wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
                 xh_off: b.fh, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.acth, ldo: b.perm,
-                situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                situ: b.ver_xsum, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
             };
             e.pso(&self.gpu.pso("k_moe_u_gu_p"));
             e.bytes(&g, 5);
@@ -4426,14 +5187,21 @@ impl Engine {
 
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        e.buf(&vb.cs_ring, 0, 8);
-        let fp = MoeCombPostVerifyF32Args {
-            yd_off: b.yd, inv_off: b.inv, res_off: vo(mid), out_off: vo(out),
-            cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv,
-            slot: slot as u32, ch_base: (2 * NKV * HD + E) as u32,
-            t: tt, pad0: 0, pad1: 0, pad2: 0,
-        };
-        self.go(e, C_FFNPOST, "k_moe_comb_post_verify_f32", &fp, (E / 64, 1, 1), 64);
+        // per sequence (conv state and ring); `inv` rows locate each token's expert outputs anywhere in `yd`
+        self.go_rows(e, C_FFNPOST, "k_moe_comb_post_verify_f32", rows, 64, |r| {
+            if mixed { self.bind_pb(e, r.hook); } // its hook's post-conv weights
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            let o = (r.off * E) as u32;
+            let fp = MoeCombPostVerifyF32Args {
+                yd_off: b.yd, inv_off: b.inv + (r.off * TOPK) as u32, res_off: vo(mid) + o, out_off: vo(out) + o,
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv,
+                slot: slot as u32, ch_base: (2 * NKV * HD + E) as u32,
+                t: r.t as u32, pad0: 0, pad1: 0, pad2: 0,
+            };
+            Some((fp, (E / 64, 1, 1)))
+        });
+        if mixed { self.bind_pb(e, None); }
         if let Some(ref h) = *self.ws_harvest.borrow() {
             #[repr(C)] #[derive(Clone, Copy)]
             struct HarvestMoeSqArgs { acth_off: u32, yd_off: u32, sel_off: u32, inv_off: u32, t: u32, ip: u32, pad0: u32, pad1: u32 }
@@ -4453,5 +5221,384 @@ impl Engine {
             }
         }
         out
+    }
+
+    // ======================================================================== VarLoop 1..5 + Adaptive + Mixed-KV
+    pub fn set_loops(&self, loops: usize) {
+        self.n_pass_override.set(loops.clamp(1, self.max_passes));
+    }
+
+    pub fn snapshot_cs(&self) -> Vec<u8> {
+        let len = self.n_slot * NCH * 3 * 4;
+        let mut v = vec![0u8; len];
+        unsafe { std::ptr::copy_nonoverlapping(self.cs.contents().as_ptr() as *const u8, v.as_mut_ptr(), len); }
+        v
+    }
+
+    pub fn restore_cs(&self, snap: &[u8]) {
+        unsafe { std::ptr::copy_nonoverlapping(snap.as_ptr(), self.cs.contents().as_ptr() as *mut u8, snap.len()); }
+    }
+
+    pub fn logits_top1_margin(&self) -> (u32, f32, f32) {
+        let lg = self.logits();
+        let sc = self.softcap;
+        let cap = |x: f32| if sc > 0.0 { sc * (x / sc).tanh() } else { x };
+        let (mut m1, mut m2) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut best = 0u32;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > m1 { m2 = m1; m1 = v; best = i as u32; }
+            else if v > m2 { m2 = v; }
+        }
+        (best, cap(m1) - cap(m2), 0.0)
+    }
+
+    pub fn step_pass0_probe(&self, pos: usize) -> (u32, f32, f32, Pass0State) {
+        assert!(!self.tier_on() && pos < self.kv_capacity());
+        let post_off_bytes = LOOP_END * NCH * 3 * 4;
+        let post_len_bytes = (N_PHYS - LOOP_END) * NCH * 3 * 4;
+        let mut post_cs_snap = vec![0u8; post_len_bytes];
+        unsafe {
+            std::ptr::copy_nonoverlapping((self.cs.contents().as_ptr() as *const u8).add(post_off_bytes), post_cs_snap.as_mut_ptr(), post_len_bytes);
+        }
+
+        let cb1 = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb1), cb: None };
+        self.bind(&cx.e);
+        let ar = self.ar;
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
+        self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let pinned_p0 = vec![prelude];
+        for ip in LOOP_START..LOOP_END {
+            cur = self.layer(&mut cx, pos, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &pinned_p0);
+        }
+        let bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+
+        let mut pinned_post = prelude_blocks.clone();
+        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &pinned_post);
+        }
+        let e = &cx.e;
+        let mut st = blocks.clone(); st.push(cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+        self.mix(e, C_OMIX, &[j]);
+        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+        cx.e.end();
+        cb1.commit();
+        cb1.waitUntilCompleted();
+
+        let (top1, margin, p_max) = self.logits_top1_margin();
+        (top1, margin, p_max, Pass0State { prelude, prelude_blocks, bank, post_cs_snap })
+    }
+
+    pub fn propagate_kv_cs_from_pass(&self, pos: usize, src_pass: usize, target_loops: usize) {
+        if src_pass + 1 >= target_loops { return; }
+        let row_bytes = HD * self.kvb;
+        let swa_buf = self.kv_swa.borrow();
+        let full_buf = self.kv_full.borrow();
+        let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
+        let full_ptr = full_buf.contents().as_ptr() as *mut u8;
+        let cs_ptr = self.cs.contents().as_ptr() as *mut f32;
+        for ip in LOOP_START..LOOP_END {
+            let src_slot = slot_of(src_pass, ip);
+            let (is_swa, _) = self.slot_kind[src_slot];
+            let (skb, svb, cap) = self.kv_slot(src_slot);
+            let cap_u = cap as usize;
+            let ridx = if is_swa { pos % cap_u } else { pos };
+            let base_ptr = if is_swa { swa_ptr } else { full_ptr };
+            for pass in (src_pass + 1)..target_loops {
+                let dst_slot = slot_of(pass, ip);
+                let (dkb, dvb, _) = self.kv_slot(dst_slot);
+                for g in 0..NKV {
+                    let gk_s = (skb as usize + (g * cap_u + ridx) * HD) * self.kvb;
+                    let gv_s = (svb as usize + (g * cap_u + ridx) * HD) * self.kvb;
+                    let gk_d = (dkb as usize + (g * cap_u + ridx) * HD) * self.kvb;
+                    let gv_d = (dvb as usize + (g * cap_u + ridx) * HD) * self.kvb;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(base_ptr.add(gk_s), base_ptr.add(gk_d), row_bytes);
+                        std::ptr::copy_nonoverlapping(base_ptr.add(gv_s), base_ptr.add(gv_d), row_bytes);
+                    }
+                }
+                let src_cs_base = src_slot * NCH * 3;
+                let dst_cs_base = dst_slot * NCH * 3;
+                unsafe {
+                    for c in 0..NCH {
+                        let d = dst_cs_base + c * 3;
+                        let s = src_cs_base + c * 3;
+                        *cs_ptr.add(d) = *cs_ptr.add(d + 1);
+                        *cs_ptr.add(d + 1) = *cs_ptr.add(d + 2);
+                        *cs_ptr.add(d + 2) = *cs_ptr.add(s + 2);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn propagate_kv_cs_from_pass0(&self, pos: usize, target_loops: usize) {
+        self.propagate_kv_cs_from_pass(pos, 0, target_loops);
+    }
+
+    /// Mirror `count` newly committed positions `[p0 .. p0 + count)` of K/V (and optionally the 3-tap
+    /// `cs` state when `copy_cs == true`) from `src_pass` into passes `(src_pass + 1)..target_loops`.
+    pub fn mirror_pass_kv_cs_range(&self, p0: usize, count: usize, src_pass: usize, target_loops: usize, copy_cs: bool) {
+        if (count == 0 && !copy_cs) || src_pass + 1 >= target_loops { return; }
+        let row_bytes = HD * self.kvb;
+        let swa_buf = self.kv_swa.borrow();
+        let full_buf = self.kv_full.borrow();
+        let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
+        let full_ptr = full_buf.contents().as_ptr() as *mut u8;
+        let cs_ptr = self.cs.contents().as_ptr() as *mut u8;
+        let cs_slot_bytes = NCH * 3 * 4;
+        for ip in LOOP_START..LOOP_END {
+            let src_slot = slot_of(src_pass, ip);
+            let (is_swa, _) = self.slot_kind[src_slot];
+            let (skb, svb, cap) = self.kv_slot(src_slot);
+            let cap_u = cap as usize;
+            let base_ptr = if is_swa { swa_ptr } else { full_ptr };
+            // A ring ends up holding only the last `cap` positions written; a full-attention row block is no ring.
+            let (from, n, ring) = if is_swa { let n = count.min(cap_u); (p0 + count - n, n, cap_u) } else { (p0, count, usize::MAX) };
+            for pass in (src_pass + 1)..target_loops {
+                let dst_slot = slot_of(pass, ip);
+                if count > 0 {
+                    let (dkb, dvb, _) = self.kv_slot(dst_slot);
+                    for g in 0..NKV {
+                        for (_, row, k) in ring_runs(from, n, ring) {
+                            for (s, d) in [(skb, dkb), (svb, dvb)] {
+                                let so = (s as usize + (g * cap_u + row) * HD) * self.kvb;
+                                let dof = (d as usize + (g * cap_u + row) * HD) * self.kvb;
+                                unsafe { std::ptr::copy_nonoverlapping(base_ptr.add(so), base_ptr.add(dof), k * row_bytes) };
+                            }
+                        }
+                    }
+                }
+                if copy_cs {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            cs_ptr.add(src_slot * cs_slot_bytes),
+                            cs_ptr.add(dst_slot * cs_slot_bytes),
+                            cs_slot_bytes,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn step_resume_loops(&self, pos: usize, target_loops: usize, st0: &Pass0State) -> u32 {
+        assert!(target_loops >= 2 && target_loops <= self.max_passes);
+        if !st0.post_cs_snap.is_empty() {
+            let post_off_bytes = LOOP_END * NCH * 3 * 4;
+            unsafe {
+                std::ptr::copy_nonoverlapping(st0.post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), st0.post_cs_snap.len());
+            }
+        }
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: None };
+        self.bind(&cx.e);
+        let ar = self.ar;
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let prelude = st0.prelude;
+        let prelude_blocks = st0.prelude_blocks.clone();
+        let mut bank = st0.bank;
+        let mut cur = prelude;
+        let mut blocks = prelude_blocks.clone();
+        for pass in 1..target_loops {
+            cur = prelude; blocks = prelude_blocks.clone();
+            let msg = Some(bank);
+            let mut pinned = prelude_blocks.clone();
+            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer(&mut cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+        }
+        for ip in LOOP_END..N_PHYS { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let e = &cx.e;
+        let mut st = blocks.clone(); st.push(cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+        self.mix(e, C_OMIX, &[j]);
+        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+        let nparts = 128u32;
+        let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
+        self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+        self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+        cx.e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        unsafe { *(self.toks.contents().as_ptr() as *const u32).add(pos + 1) }
+    }
+
+    pub fn step_resume_escalate(&self, pos: usize, mid_loops: usize, max_loops: usize, margin_thr: f32, st0: &Pass0State) -> (u32, usize) {
+        assert!(mid_loops >= 2 && mid_loops <= max_loops && max_loops <= self.max_passes);
+        let post_off_bytes = LOOP_END * NCH * 3 * 4;
+        let restore_post_cs = || {
+            if !st0.post_cs_snap.is_empty() {
+                unsafe { std::ptr::copy_nonoverlapping(st0.post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), st0.post_cs_snap.len()); }
+            }
+        };
+        restore_post_cs();
+        let cb1 = self.gpu.cmd();
+        let mut cx1 = Cx { e: Enc::new(&cb1), cb: None };
+        self.bind(&cx1.e);
+        let ar = self.ar;
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let prelude = st0.prelude;
+        let prelude_blocks = st0.prelude_blocks.clone();
+        let mut bank = st0.bank;
+        let mut cur = prelude;
+        let mut blocks = prelude_blocks.clone();
+        for pass in 1..mid_loops {
+            cur = prelude; blocks = prelude_blocks.clone();
+            let msg = Some(bank);
+            let mut pinned = prelude_blocks.clone();
+            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
+            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cx1, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+        }
+        let mut pinned_post = prelude_blocks.clone();
+        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
+        let mut p_blocks = blocks.clone();
+        let mut p_cur = cur;
+        for ip in LOOP_END..N_PHYS { p_cur = self.layer(&mut cx1, pos, ip, ip, p_cur, &mut p_blocks, None, &mut va, &pinned_post); }
+        let e = &cx1.e;
+        let mut st = p_blocks.clone(); st.push(p_cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+        self.mix(e, C_OMIX, &[j]);
+        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+        cx1.e.end();
+        cb1.commit();
+        cb1.waitUntilCompleted();
+
+        let (mut top1, mut margin, _) = self.logits_top1_margin();
+        let mut used_loops = mid_loops;
+        while margin < margin_thr && used_loops < max_loops {
+            restore_post_cs();
+            let pass = used_loops;
+            let cb_p = self.gpu.cmd();
+            let mut cxp = Cx { e: Enc::new(&cb_p), cb: None };
+            self.bind(&cxp.e);
+            self.done.set(0);
+            cur = prelude; blocks = prelude_blocks.clone();
+            let msg = Some(bank);
+            let mut pinned = prelude_blocks.clone();
+            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
+            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cxp, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            used_loops += 1;
+
+            let mut pinned_post2 = prelude_blocks.clone();
+            pinned_post2.push(prelude); pinned_post2.push(bank.0); pinned_post2.push(bank.1);
+            let mut pb2 = blocks.clone();
+            let mut pc2 = cur;
+            for ip in LOOP_END..N_PHYS { pc2 = self.layer(&mut cxp, pos, ip, ip, pc2, &mut pb2, None, &mut va, &pinned_post2); }
+            let e = &cxp.e;
+            let mut st2 = pb2.clone(); st2.push(pc2);
+            let j2 = self.mix_job(&st2, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+            self.mix(e, C_OMIX, &[j2]);
+            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            cxp.e.end();
+            cb_p.commit();
+            cb_p.waitUntilCompleted();
+            let (t_new, m_new, _) = self.logits_top1_margin();
+            top1 = t_new; margin = m_new;
+        }
+        self.set_tokens(pos + 1, &[top1]);
+        if used_loops < max_loops { self.propagate_kv_cs_from_pass(pos, used_loops - 1, max_loops); }
+        (top1, used_loops)
+    }
+
+    pub fn step_deep_escalate(&self, pos: usize, min_loops: usize, max_loops: usize, margin_thr: f32) -> (u32, usize, f32) {
+        assert!(!self.tier_on() && min_loops >= 1 && min_loops <= max_loops && max_loops <= self.max_passes && pos < self.kv_capacity());
+        let post_off_bytes = LOOP_END * NCH * 3 * 4;
+        let post_len_bytes = (N_PHYS - LOOP_END) * NCH * 3 * 4;
+        let mut post_cs_snap = vec![0u8; post_len_bytes];
+        unsafe { std::ptr::copy_nonoverlapping((self.cs.contents().as_ptr() as *const u8).add(post_off_bytes), post_cs_snap.as_mut_ptr(), post_len_bytes); }
+
+        let cb1 = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb1), cb: None };
+        self.bind(&cx.e);
+        let ar = self.ar;
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
+        self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..min_loops {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let mut pinned = prelude_blocks.clone();
+            pinned.push(prelude);
+            if pass > 0 { pinned.push(bank.0); pinned.push(bank.1); }
+            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+        }
+        let mut pinned_post = prelude_blocks.clone();
+        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
+        let mut post_blocks = blocks.clone();
+        let mut post_cur = cur;
+        for ip in LOOP_END..N_PHYS { post_cur = self.layer(&mut cx, pos, ip, ip, post_cur, &mut post_blocks, None, &mut va, &pinned_post); }
+        let e = &cx.e;
+        let mut st = post_blocks.clone(); st.push(post_cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+        self.mix(e, C_OMIX, &[j]);
+        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+        cx.e.end();
+        cb1.commit();
+        cb1.waitUntilCompleted();
+
+        let (mut top1, mut margin, _) = self.logits_top1_margin();
+        let mut used_loops = min_loops;
+        while margin < margin_thr && used_loops < max_loops {
+            unsafe { std::ptr::copy_nonoverlapping(post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), post_len_bytes); }
+            let pass = used_loops;
+            let cb_p = self.gpu.cmd();
+            let mut cxp = Cx { e: Enc::new(&cb_p), cb: None };
+            self.bind(&cxp.e);
+            self.done.set(0);
+            cur = prelude; blocks = prelude_blocks.clone();
+            let msg = Some(bank);
+            let mut pinned = prelude_blocks.clone();
+            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
+            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cxp, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            used_loops += 1;
+
+            let mut pinned_post2 = prelude_blocks.clone();
+            pinned_post2.push(prelude); pinned_post2.push(bank.0); pinned_post2.push(bank.1);
+            let mut pb2 = blocks.clone();
+            let mut pc2 = cur;
+            for ip in LOOP_END..N_PHYS { pc2 = self.layer(&mut cxp, pos, ip, ip, pc2, &mut pb2, None, &mut va, &pinned_post2); }
+            let e = &cxp.e;
+            let mut st2 = pb2.clone(); st2.push(pc2);
+            let j2 = self.mix_job(&st2, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+            self.mix(e, C_OMIX, &[j2]);
+            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            cxp.e.end();
+            cb_p.commit();
+            cb_p.waitUntilCompleted();
+            let (t_new, m_new, _) = self.logits_top1_margin();
+            top1 = t_new; margin = m_new;
+        }
+        self.set_tokens(pos + 1, &[top1]);
+        if used_loops < max_loops { self.propagate_kv_cs_from_pass(pos, used_loops - 1, max_loops); }
+        (top1, used_loops, margin)
     }
 }

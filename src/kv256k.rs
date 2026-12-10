@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -520,6 +521,7 @@ struct OptArena {
     ver_topk_cand: u32,
     ver_fout: u32,
     ver_fout_h: u32,
+    ver_xsum: u32,
     // B=1 streaming matvec fast-path scratch (disjoint/phase-aliased with batched buffers)
     b1_cat: [u32; 4],
     b1_ctrlg: [u32; 4],
@@ -600,6 +602,7 @@ impl OptArena {
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead before moe_down writes yd
         d.ffn_y = if need_chunk_y { take(&mut of, cap * E) } else { 0 };
+        d.ver_xsum = take(&mut of, 8 * (E / 32));
         d.gain_o[3] = ffn_gain_o;
         d.gh[3] = ffn_gh;
 
@@ -913,6 +916,7 @@ fn enc_moe_dispatch(
             e.buf(&eng.w, 0, 0);
         }
     }
+
 }
 
 #[inline]
@@ -1504,8 +1508,67 @@ impl RadixPageTable {
 }
 
 // ----------------------------------------------------------------------------- F_NOCACHE NVMe Cold Page Store
+// Hold Retained<MTLBuffer> refcounts alive inside async worker tasks so buffers can never be freed mid-copy,
+// even if caller drops its buffer owners before dropping ColdPrefetchHandle (Astra Audit Rank-3 fix).
+struct SendBuf(#[allow(dead_code)] Buf);
+unsafe impl Send for SendBuf {}
+
+struct AsyncColdTask {
+    jobs: Vec<(u64, u32)>,
+    _kv_comp_keepalive: SendBuf,
+    _kv_scales_keepalive: SendBuf,
+    p_dst_addr: usize,
+    s_dst_addr: usize,
+    hot_cap: usize,
+    psb: usize,
+    ssb: usize,
+    rec_bytes: usize,
+    done_flag: Arc<AtomicBool>,
+    done_tx: mpsc::SyncSender<Result<(u64, Duration), String>>,
+}
+
+/// Ticket returned by `NvmeColdStore::prefetch_pages_async` / `HotRamLruCache::submit_lookahead_batch` (MSA2 lookahead
+/// pattern: launch at layer `n-5`..`n-2` so parallel `F_NOCACHE pread` into `StorageModeShared` overlaps SWA compute).
+pub struct ColdPrefetchHandle {
+    done_rx: Option<mpsc::Receiver<Result<(u64, Duration), String>>>,
+    n_jobs: usize,
+}
+
+impl Drop for ColdPrefetchHandle {
+    fn drop(&mut self) {
+        // Safety barrier: never let caller drop Metal buffers while worker holds raw p_dst_addr/s_dst_addr pointers.
+        if let Some(rx) = self.done_rx.take() {
+            let _ = rx.recv();
+        }
+    }
+
+}
+
+impl ColdPrefetchHandle {
+    pub fn empty() -> Self {
+        Self { done_rx: None, n_jobs: 0 }
+    }
+
+    pub fn jobs(&self) -> usize {
+        self.n_jobs
+    }
+
+    /// Block only if the background NVMe reads have not yet finished; returns `(bytes_read, io_time, caller_stall_time)`.
+    pub fn wait(mut self, cold: &mut NvmeColdStore) -> Result<(u64, Duration, Duration), String> {
+        let Some(rx) = self.done_rx.take() else {
+            return Ok((0, Duration::ZERO, Duration::ZERO));
+        };
+        let t_wait = Instant::now();
+        let res = rx.recv().map_err(|_| "async cold prefetcher worker closed".to_string())??;
+        let stall = t_wait.elapsed();
+        cold.bytes_read += res.0;
+        cold.read_time += res.1;
+        Ok((res.0, res.1, stall))
+    }
+}
+
 pub struct NvmeColdStore {
-    file: File,
+    file: Arc<File>,
     pub page_toks: usize,
     pub kv_bits: u32,
     pub payload_slot_bytes: usize, // bytes of payload for 1 full slot x 1 page
@@ -1514,20 +1577,91 @@ pub struct NvmeColdStore {
     free_slots: Vec<u64>,
     next_slot: u64,
     scratch: Vec<u8>,
+    async_tx: Option<mpsc::Sender<AsyncColdTask>>,
+    async_worker: Option<thread::JoinHandle<()>>,
     pub bytes_written: u64,
     pub bytes_read: u64,
     pub write_time: Duration,
     pub read_time: Duration,
 }
 
+impl Drop for NvmeColdStore {
+    fn drop(&mut self) {
+        self.async_tx.take();
+        if let Some(h) = self.async_worker.take() {
+            let _ = h.join();
+        }
+    }
+
+}
+
 impl NvmeColdStore {
     pub fn new(page_toks: usize, kv_bits: u32) -> Result<Self, String> {
         assert!(matches!(kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
-        let file = open_nocache_temp_file("kv256k-cold")?;
+        let file = Arc::new(open_nocache_temp_file("kv256k-cold")?);
         let payload_slot_bytes = NKV * page_toks * kv_pair_payload_bytes(kv_bits);
         let scale_slot_bytes = 2 * NKV * page_toks * 2;
         let raw_bytes = N_FULL * (payload_slot_bytes + scale_slot_bytes);
         let aligned_page_bytes = raw_bytes.div_ceil(ALIGN_4K) * ALIGN_4K;
+        let (tx, rx) = mpsc::channel::<AsyncColdTask>();
+        let f_bg = Arc::clone(&file);
+        let worker = thread::Builder::new()
+            .name("kv256k-cold-lookahead".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let t0 = Instant::now();
+                    let nthreads = task.jobs.len().min(4).max(1);
+                    let next = AtomicUsize::new(0);
+                    let err_flag = AtomicBool::new(false);
+                    let jobs = &task.jobs;
+                    let f_ref = &*f_bg;
+                    let psb = task.psb;
+                    let ssb = task.ssb;
+                    let rec_bytes = task.rec_bytes;
+                    let hot_cap = task.hot_cap;
+                    let p_dst_addr = task.p_dst_addr;
+                    let s_dst_addr = task.s_dst_addr;
+                    thread::scope(|sc| {
+                        for _ in 0..nthreads {
+                            let next = &next;
+                            let err_flag = &err_flag;
+                            sc.spawn(move || {
+                                let mut local_buf = vec![0u8; rec_bytes];
+                                loop {
+                                    let k = next.fetch_add(1, Ordering::Relaxed);
+                                    if k >= jobs.len() { break; }
+                                    let (cold_slot, pid) = jobs[k];
+                                    let foff = cold_slot * rec_bytes as u64;
+                                    if f_ref.read_exact_at(&mut local_buf, foff).is_err() {
+                                        err_flag.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let mut off = 0usize;
+                                    let p_dst = p_dst_addr as *mut u8;
+                                    let s_dst = s_dst_addr as *mut u8;
+                                    for slot in 0..N_FULL {
+                                        let pidx = slot * hot_cap + pid as usize;
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(local_buf.as_ptr().add(off), p_dst.add(pidx * psb), psb);
+                                            off += psb;
+                                            std::ptr::copy_nonoverlapping(local_buf.as_ptr().add(off), s_dst.add(pidx * ssb), ssb);
+                                            off += ssb;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    let res = if err_flag.load(Ordering::Relaxed) {
+                        Err("async cold store parallel read_exact_at failed".into())
+                    } else {
+                        Ok(((jobs.len() * rec_bytes) as u64, t0.elapsed()))
+                    };
+                    task.done_flag.store(true, Ordering::Release);
+                    let _ = task.done_tx.send(res);
+                }
+            })
+            .map_err(|e| format!("spawn cold lookahead worker: {e}"))?;
         Ok(Self {
             file,
             page_toks,
@@ -1538,11 +1672,53 @@ impl NvmeColdStore {
             free_slots: Vec::new(),
             next_slot: 0,
             scratch: vec![0u8; aligned_page_bytes],
+            async_tx: Some(tx),
+            async_worker: Some(worker),
             bytes_written: 0,
             bytes_read: 0,
             write_time: Duration::ZERO,
             read_time: Duration::ZERO,
         })
+    }
+
+    /// Non-blocking lookahead prefetch: submits parallel `F_NOCACHE pread` directly into `StorageModeShared` GPU buffers
+    /// so NVMe I/O overlaps Inkling's 5 intervening SWA layers (MSA2 lookahead adapted to Apple Silicon unified memory).
+    pub fn prefetch_pages_async(
+        &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize,
+    ) -> ColdPrefetchHandle {
+        self.prefetch_pages_async_with_flag(jobs, kv_comp, kv_scales, hot_cap, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn prefetch_pages_async_with_flag(
+        &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize, done_flag: Arc<AtomicBool>,
+    ) -> ColdPrefetchHandle {
+        if jobs.is_empty() {
+            done_flag.store(true, Ordering::Release);
+            return ColdPrefetchHandle::empty();
+        }
+        let n_jobs = jobs.len();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let task = AsyncColdTask {
+            jobs,
+            _kv_comp_keepalive: SendBuf(kv_comp.clone()),
+            _kv_scales_keepalive: SendBuf(kv_scales.clone()),
+            p_dst_addr: kv_comp.contents().as_ptr() as usize,
+            s_dst_addr: kv_scales.contents().as_ptr() as usize,
+            hot_cap,
+            psb: self.payload_slot_bytes,
+            ssb: self.scale_slot_bytes,
+            rec_bytes: self.aligned_page_bytes,
+            done_flag: Arc::clone(&done_flag),
+            done_tx,
+        };
+        if let Some(tx) = &self.async_tx {
+            if tx.send(task).is_err() {
+                done_flag.store(true, Ordering::Release);
+            }
+        } else {
+            done_flag.store(true, Ordering::Release);
+        }
+        ColdPrefetchHandle { done_rx: Some(done_rx), n_jobs }
     }
 
     pub fn alloc_slot(&mut self) -> u64 {
@@ -1643,6 +1819,7 @@ pub struct HotRamLruCache {
     logical_to_hot: HashMap<u64, u32>,
     logical_to_cold: HashMap<u64, u64>,
     pin_count: Vec<u32>,
+    inflight_pids: Vec<(u32, Arc<AtomicBool>)>,
     dirty: Vec<bool>,
     last_used: Vec<u64>,
     clock: u64,
@@ -1661,6 +1838,7 @@ impl HotRamLruCache {
             logical_to_hot: HashMap::with_capacity(hot_cap * 2),
             logical_to_cold: HashMap::new(),
             pin_count: vec![0; hot_cap],
+            inflight_pids: Vec::new(),
             dirty: vec![false; hot_cap],
             last_used: vec![0; hot_cap],
             clock: 1,
@@ -1710,17 +1888,19 @@ impl HotRamLruCache {
         let pid = if let Some(p) = self.free_pids.pop() {
             p
         } else {
-            // Find LRU unpinned victim
+            // Reap finished async lookahead slots before selecting an LRU victim so in-flight DMA targets are never evicted.
+            self.inflight_pids.retain(|(_, done)| !done.load(Ordering::Acquire));
+            // Find LRU unpinned & non-inflight victim
             let mut victim: Option<(usize, u64)> = None;
             for p in 0..self.hot_cap {
-                if self.pin_count[p] == 0 {
+                if self.pin_count[p] == 0 && !self.inflight_pids.iter().any(|(ip, _)| *ip as usize == p) {
                     let ts = self.last_used[p];
                     if victim.map_or(true, |(_, best_ts)| ts < best_ts) {
                         victim = Some((p, ts));
                     }
                 }
             }
-            let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned!".to_string())?;
+            let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned or in-flight!".to_string())?;
             if let Some(old_lid) = self.hot_to_logical[vp].take() {
                 if self.dirty[vp] || !self.logical_to_cold.contains_key(&old_lid) {
                     let cslot = *self.logical_to_cold.entry(old_lid).or_insert_with(|| cold.alloc_slot());
@@ -1741,27 +1921,88 @@ impl HotRamLruCache {
         Ok(pid)
     }
 
+    fn rollback_unfetched(&mut self, allocated: &[(u64, u32)]) {
+        for &(lid, pid) in allocated {
+            self.unpin(pid);
+            self.logical_to_hot.remove(&lid);
+            self.hot_to_logical[pid as usize] = None;
+            self.dirty[pid as usize] = false;
+            self.free_pids.push(pid);
+        }
+    }
+
     /// Demand-fetch a set of cold logical pages into Hot RAM LRU (batched parallel `pread`).
     pub fn demand_fetch_batch(
         &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
     ) -> Result<(usize, usize), String> {
         let mut jobs: Vec<(u64, u32)> = Vec::new();
+        let mut allocated: Vec<(u64, u32)> = Vec::new();
         let (mut hit, mut miss) = (0usize, 0usize);
         for &lid in logical_ids {
             if self.lookup_hot(lid).is_some() {
                 hit += 1;
                 self.hits += 1;
             } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
-                let pid = self.alloc_for_logical(lid, false, false, cold, kv_comp, kv_scales)?;
-                jobs.push((cslot, pid));
-                miss += 1;
-                self.misses += 1;
+                match self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales) {
+                    Ok(pid) => {
+                        allocated.push((lid, pid));
+                        jobs.push((cslot, pid));
+                        miss += 1;
+                        self.misses += 1;
+                    }
+                    Err(e) => {
+                        self.rollback_unfetched(&allocated);
+                        return Err(e);
+                    }
+                }
             }
         }
         if !jobs.is_empty() {
-            cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
+            if let Err(e) = cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap) {
+                self.rollback_unfetched(&allocated);
+                return Err(e);
+            }
+        }
+        for &(_, pid) in &allocated {
+            self.unpin(pid);
         }
         Ok((hit, miss))
+    }
+
+    /// Lookahead async prefetch: allocates hot LRU slots now (evicting cold victims if needed) and launches parallel
+    /// `F_NOCACHE pread` into `StorageModeShared` GPU buffers off the critical path so NVMe latency overlaps SWA layers.
+    pub fn submit_lookahead_batch(
+        &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
+    ) -> Result<(usize, usize, ColdPrefetchHandle), String> {
+        let mut jobs: Vec<(u64, u32)> = Vec::new();
+        let mut allocated: Vec<(u64, u32)> = Vec::new();
+        let (mut hit, mut miss) = (0usize, 0usize);
+        for &lid in logical_ids {
+            if self.lookup_hot(lid).is_some() {
+                hit += 1;
+                self.hits += 1;
+            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
+                match self.alloc_for_logical(lid, true, false, cold, kv_comp, kv_scales) {
+                    Ok(pid) => {
+                        allocated.push((lid, pid));
+                        jobs.push((cslot, pid));
+                        miss += 1;
+                        self.misses += 1;
+                    }
+                    Err(e) => {
+                        self.rollback_unfetched(&allocated);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let done_flag = Arc::new(AtomicBool::new(false));
+        for &(_, pid) in &allocated {
+            self.inflight_pids.push((pid, Arc::clone(&done_flag)));
+            self.unpin(pid);
+        }
+        let handle = cold.prefetch_pages_async_with_flag(jobs, kv_comp, kv_scales, self.hot_cap, done_flag);
+        Ok((hit, miss, handle))
     }
 
     pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
@@ -1775,6 +2016,7 @@ impl HotRamLruCache {
             cold.free_slot(cslot);
         }
     }
+
 }
 
 // ----------------------------------------------------------------------------- Wave-Swap Manager (F_NOCACHE + Async Prefetcher)
@@ -1855,7 +2097,9 @@ impl WaveSwapManager {
             self.bytes_swapped_in += d.data.len() as u64;
             self.swap_in_time += d.elapsed;
             self.staged_bytes += d.data.len();
-            self.prefetched.insert(d.seq_id, d.data);
+            if let Some(old) = self.prefetched.insert(d.seq_id, d.data) {
+                self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
+            }
         }
     }
 
@@ -2208,6 +2452,7 @@ impl Drop for WaveSwapManager {
             let _ = w.join();
         }
     }
+
 }
 
 // ----------------------------------------------------------------------------- Kv256kPool & Kv256kSession
@@ -2312,6 +2557,7 @@ impl SparseMetaLayout {
             local_pt_stride, far_pt_stride, mask_words, total_u32: o as usize,
         }
     }
+
 }
 
 pub struct Kv256kSession {
@@ -4720,7 +4966,7 @@ impl<'a> Kv256kPool<'a> {
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
                 gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
                 ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
-                wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
+                wscale: self.eng.wscale, pad2: da.ver_xsum, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
             enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
@@ -4731,7 +4977,7 @@ impl<'a> Kv256kPool<'a> {
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
                     xh_off: da.fh, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.acth, ldo: da.perm,
-                    situ: 1, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                    situ: da.ver_xsum, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
                 e.pso(&self.eng.gpu.pso("k_moe_u_gu_p"));
                 e.bytes(&g, 5);
@@ -4912,10 +5158,10 @@ impl<'a> Kv256kPool<'a> {
         }
         self.eng.encode_think_steer_fout(e, t, da.ver_fout, da.ver_fout_h, 0);
 
-        // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
-        if loopcd_logits_ready && self.eng.output.ty == crate::gguf::T_Q6_K {
+        // Fused persistent Q6_K/Q8_0 LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
+        if loopcd_logits_ready && (self.eng.output.ty == crate::gguf::T_Q6_K || self.eng.output.ty == crate::gguf::T_Q8_0) {
             self.eng.encode_loopcd_ver_lmhead_and_topk(e, t, da.ver_fout_h, da.ver_topk_cand, da.ver_topk, loopcd);
-        } else if self.eng.output.ty == crate::gguf::T_Q6_K {
+        } else if self.eng.output.ty == crate::gguf::T_Q6_K || self.eng.output.ty == crate::gguf::T_Q8_0 {
             let la = crate::engine::VerLmTopkArgs {
                 w_lo: self.eng.output.off as u32,
                 w_hi: (self.eng.output.off >> 32) as u32,
@@ -4926,7 +5172,9 @@ impl<'a> Kv256kPool<'a> {
                 xh_off: da.ver_fout_h,
                 cand_off: da.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if self.eng.output.ty == crate::gguf::T_Q8_0 {
+                if t <= 4 { "k_ver_lmhead_q8_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q8_mv_topk_6" } else { "k_ver_lmhead_q8_mv_topk_8" }
+            } else if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             enc_go(self.eng, e, skip, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: da.ver_topk,
@@ -5926,7 +6174,7 @@ impl<'a> Kv256kPool<'a> {
             }
 
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
-            debug_assert_eq!(l.wo.ty, crate::gguf::T_Q4_K);
+            debug_assert!(l.wo.ty == crate::gguf::T_Q4_K || l.wo.ty == crate::gguf::T_Q8_0);
             let block_start = ip % BLOCK == 0;
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
@@ -7233,6 +7481,7 @@ fn clone_sum_page_slot(pool: &Kv256kPool, src_spid: u32, dst_spid: u32) {
             unsafe { std::ptr::copy_nonoverlapping(base.add(src_off), base.add(dst_off), row_bytes); }
         }
     }
+
 }
 
 /// Extreme-Context 1M (`1,049,344` tok) & 10M (`10,486,528` tok) Needle-in-a-Haystack Benchmark.
@@ -7944,5 +8193,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_lookahead_handle_drop_and_inflight_rollback() {
+        let gpu = crate::metal::Gpu::new("kernel void noop(){}", &[]);
+        let page_toks = 64usize;
+        let kv_bits = 4u32;
+        let hot_cap = 2usize;
+        let mut cold = NvmeColdStore::new(page_toks, kv_bits).expect("nvme cold store");
+        let mut lru = HotRamLruCache::new(hot_cap);
+        let pair_b = kv_pair_payload_bytes(kv_bits);
+        let kv_comp = gpu.buffer(N_FULL * hot_cap * NKV * page_toks * pair_b);
+        let kv_scales = gpu.buffer(N_FULL * hot_cap * 2 * NKV * page_toks * 2);
+
+        // Spill 4 logical pages (hot_cap=2 -> pages 10,11 evicted to cold; 12,13 stay hot)
+        for lid in 10..14u64 {
+            let _ = lru.alloc_for_logical(lid, false, true, &mut cold, &kv_comp, &kv_scales).unwrap();
+        }
+        assert!(lru.peek_hot(10).is_none() && lru.peek_hot(11).is_none());
+
+        // 1. Oversized demand_fetch_batch (3 cold/evictable pages > hot_cap=2 when 1 page is pinned) must error AND roll back!
+        let p12 = lru.peek_hot(12).unwrap();
+        lru.pin(p12);
+        let err = lru.demand_fetch_batch(&[10, 11], &mut cold, &kv_comp, &kv_scales);
+        assert!(err.is_err(), "exceeding unpinned hot_cap must error rather than evicting earlier batch slot");
+        assert!(lru.peek_hot(10).is_none() && lru.peek_hot(11).is_none(), "mid-batch rollback must clear unfetched hot entries");
+        lru.unpin(p12);
+
+        // 2. submit_lookahead_batch followed by dropping handle WITHOUT calling wait() must safely join worker & mark done!
+        {
+            let (hits, misses, _handle) = lru.submit_lookahead_batch(&[10, 11], &mut cold, &kv_comp, &kv_scales).unwrap();
+            assert_eq!((hits, misses), (0, 2));
+            assert_eq!(lru.inflight_pids.len(), 2);
+            // _handle drops here -> Drop barrier joins worker before Metal buffers could ever be freed!
+        }
+        assert!(lru.inflight_pids.iter().all(|(_, f)| f.load(Ordering::Acquire)));
+        // Next alloc cleanly reaps completed inflight_pids
+        let _ = lru.alloc_for_logical(12, false, false, &mut cold, &kv_comp, &kv_scales).unwrap();
+        assert!(lru.inflight_pids.is_empty());
     }
 }

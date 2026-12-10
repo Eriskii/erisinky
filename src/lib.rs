@@ -1,6 +1,9 @@
+pub mod api;
+pub mod bank;
 pub mod batch;
 pub mod engine;
 pub mod gguf;
+pub mod harvest;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
