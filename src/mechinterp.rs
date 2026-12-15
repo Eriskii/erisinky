@@ -12,7 +12,7 @@ use crate::tokenizer::Tokenizer;
 use crate::ws_edit::{
     f32_to_f16, solve_procrustes, solve_ridge_ex, ReplaceMeBridge, WsPatch,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -36,13 +36,13 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-fn read_buf_f16_as_f32(buf: &crate::metal::Buf, n: usize) -> Vec<f32> {
+fn read_buf_f16_as_f32(buf: &crate::gpu::Buf, n: usize) -> Vec<f32> {
     let ptr = buf.contents().as_ptr() as *const u16;
     let sl = unsafe { std::slice::from_raw_parts(ptr, n) };
     sl.iter().map(|&h| f16_to_f32(h)).collect()
 }
 
-fn write_buf_f16_from_f32(buf: &crate::metal::Buf, data: &[f32]) {
+fn write_buf_f16_from_f32(buf: &crate::gpu::Buf, data: &[f32]) {
     let ptr = buf.contents().as_ptr() as *mut u16;
     let sl = unsafe { std::slice::from_raw_parts_mut(ptr, data.len()) };
     for (dst, &src) in sl.iter_mut().zip(data.iter()) {
@@ -50,7 +50,7 @@ fn write_buf_f16_from_f32(buf: &crate::metal::Buf, data: &[f32]) {
     }
 }
 
-fn read_buf_f32(buf: &crate::metal::Buf, n: usize) -> Vec<f32> {
+fn read_buf_f32(buf: &crate::gpu::Buf, n: usize) -> Vec<f32> {
     let ptr = buf.contents().as_ptr() as *const f32;
     unsafe { std::slice::from_raw_parts(ptr, n).to_vec() }
 }
@@ -701,7 +701,7 @@ pub fn run_diag_mechinterp(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, only_4
                 if pos >= 16 && (pos % 16 == 0) {
                     let mut rng_d = 777u64 + pos as u64;
                     let cb = eng.gpu.cmd();
-                    let e = crate::metal::Enc::new(&cb);
+                    let e = crate::gpu::Enc::new(&cb);
                     ds.encode_draft(eng, &e, pos, seg[pos], 3, 1.0, 0.95, 64, &mut rng_d);
                     e.end();
                     cb.commit();
@@ -830,7 +830,7 @@ pub fn run_diag_mechinterp(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, only_4
                 if pos >= 16 && (pos % 16 == 0) {
                     let mut rng_d = 777u64 + pos as u64;
                     let cb = eng.gpu.cmd();
-                    let e = crate::metal::Enc::new(&cb);
+                    let e = crate::gpu::Enc::new(&cb);
                     ds.encode_draft(eng, &e, pos, seg[pos], 3, 1.0, 0.95, 64, &mut rng_d);
                     e.end();
                     cb.commit();

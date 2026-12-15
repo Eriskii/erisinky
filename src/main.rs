@@ -1,11 +1,11 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{dspark, kv256k, kv_probe, kv_share, loopcd, mechinterp, metal, models, offload, persona, spec, webui, ws_calib, ws_edit};
+use inkling::{dspark, gpu, kv256k, kv_probe, kv_share, loopcd, mechinterp, models, offload, persona, spec, webui, ws_calib, ws_edit};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::gpu::prelude::*;
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
@@ -766,8 +766,11 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    gpu::prof_dump("warm-up", 1);
     let first = sess.prefill(&toks);
+    gpu::prof_dump("prefill, per prompt token", toks.len());
     sess.generate(first, n, &mut sampler, |_| true);
+    gpu::prof_dump("decode, per token", n);
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
@@ -834,6 +837,12 @@ fn check(o: &Opts) {
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < first_ref { continue; }
+        // dev: INK_CHECK_DUMP=file appends our (softcapped) logits of every checked position, f32 little-endian
+        if let Ok(path) = std::env::var("INK_CHECK_DUMP") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            f.write_all(&lg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
         let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
         let (a1, a2) = (am(&lg), am(r));
@@ -998,7 +1007,7 @@ fn vcost(o: &Opts) {
     eng.reset();
     eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     let pos = 300usize;
-    let time = |f: &dyn Fn(&metal::CmdBuf)| -> f64 {
+    let time = |f: &dyn Fn(&gpu::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
         for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3
@@ -1098,15 +1107,16 @@ fn main() {
             // dev: does a no-copy Metal buffer over anonymous memory commit pages only when they are touched, and what does
             // the GPU's first touch of a page cost?
             let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_w(device uint * B [[buffer(0)]], constant uint2 & a [[buffer(1)]], uint gid [[thread_position_in_grid]]) { B[a.x + gid * a.y] += gid + 1; }\n";
-            let gpu = metal::Gpu::new(src, &["k_w"]);
-            let foot = || unsafe { let mut ri: libc::rusage_info_v4 = std::mem::zeroed(); libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t); ri.ri_phys_footprint as f64 / 1048576.0 };
+            let gpu = gpu::Gpu::new(src, &["k_w"]);
+            let foot = || inkling::sys::rusage().phys_footprint as f64 / 1048576.0;
+            let pg = inkling::sys::page_size();
             let len = 1usize << 30;
             let f0 = foot();
             let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) } as *mut u8;
             let buf = gpu.buffer_nocopy(ptr, len);
             println!("footprint: start {f0:.1} MiB, after wrapping 1 GiB of untouched memory {:.1} MiB", foot());
             let run = |first: u32, stride: u32, n: usize| {
-                let cb = gpu.cmd(); let e = metal::Enc::new(&cb);
+                let cb = gpu.cmd(); let e = gpu::Enc::new(&cb);
                 e.pso(&gpu.pso("k_w")); e.buf(&buf, 0, 0); e.bytes(&[first, stride], 1);
                 e.dispatch((n.div_ceil(64), 1, 1), 64); e.end();
                 let t = std::time::Instant::now(); cb.commit(); cb.waitUntilCompleted(); t.elapsed().as_secs_f64() * 1e3
@@ -1115,7 +1125,7 @@ fn main() {
             let rd = |m: usize| unsafe { *(ptr.add(m << 20) as *const u32) };
             let mut last = foot();
             // pages of the mapping that physically exist (the footprint ledger does not see pages only the GPU has touched)
-            let resident = || { let mut v = vec![0i8; len / 16384]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr()); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * 16384.0 / 1048576.0 };
+            let resident = || { let mut v = vec![0 as libc::c_char; len / pg]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr() as *mut _); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * pg as f64 / 1048576.0 };
             let mut lastr = resident();
             let mut step = |what: &str, ms: f64| { let (f, r) = (foot(), resident()); println!("{what}: {ms:.2} ms, footprint {:+.2} MiB (now {f:.1}), resident in the mapping {:+.2} MiB (now {r:.1})", f - last, r - lastr); last = f; lastr = r; };
             step("GPU writes one word at 0", run(0, 1, 1));
@@ -1129,7 +1139,7 @@ fn main() {
             step("GPU writes 4 MiB dense at 200 MiB again", run(mib(200), 1, 1 << 20));
             step("GPU writes 32 MiB dense at 300 MiB", run(mib(300), 1, 8 << 20));
             step("GPU writes 32 MiB dense at 300 MiB again", run(mib(300), 1, 8 << 20));
-            for i in 0..2048usize { unsafe { *ptr.add((400 << 20) + i * 16384) = 1; } }
+            for i in 0..(32usize << 20) / pg { unsafe { *ptr.add((400 << 20) + i * pg) = 1; } }
             step("CPU touches 32 MiB at 400 MiB", 0.0);
             step("GPU writes 32 MiB dense at 400 MiB (CPU-touched)", run(mib(400), 1, 8 << 20));
             step("GPU writes 32 MiB dense at 400 MiB again", run(mib(400), 1, 8 << 20));
@@ -1328,6 +1338,7 @@ fn main() {
         }
         "fast-read-probe" => run_fast_read_probe(&o),
         "check-verify" => run_check_verify(&o),
+        "dbg-verify" => dbg_verify(&o),
         "bench-verify" => run_bench_verify(&o),
         "check-spec" => {
             o.dspark_on = true;
@@ -2357,6 +2368,112 @@ fn run_fast_read_probe(o: &Opts) {
 /// Phase 1 Spec-Decode Parity Gate: verifies 100% Top-1 & logit parity across mixed partial accepts
 /// (`n_acc = 3/8, 1/6, 5/5, 7/7`) past `EXT = 1024` (live SWA ring wrap + far Full KV + page boundaries!)
 /// on BOTH Dense (`verify_tokens_dense`) AND Sparse 256K (`Kv256kPool::verify_tokens`).
+/// (dev) verify-batch vs sequential decode, slot by slot, over prompt lengths `INK_DBG_LENS` (default a sweep)
+fn dbg_verify(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(4096));
+    let tk = Tokenizer::load(&eng.g);
+    let mut prompt = String::new();
+    for i in 0..60 { prompt.push_str(&format!("Record {i:02}: The quick brown fox jumps over lazy river stone #{i} near ridge {}.\n", (i * 13 + 7) % 97)); }
+    let all = tk.encode(&prompt, true);
+    let lens: Vec<usize> = std::env::var("INK_DBG_LENS").ok().map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or(vec![60, 500, 1000, 1020, 1023, 1024, 1025, 1030, 1100, 1300]);
+    let nt: usize = std::env::var("INK_DBG_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    if let Ok(tv) = std::env::var("INK_DBG_PROF") {
+        // time a T-token dense verify pass with each kernel class skipped (like `prof` for decode)
+        let tv: usize = tv.parse().unwrap_or(6);
+        let plen = lens[0];
+        eng.reset(); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+        let mut s = Session::new(&eng, &tk);
+        let first = s.prefill(&all[..plen]);
+        let toks: Vec<u32> = (0..tv as u32).map(|i| if i == 0 { first } else { 1000 + i }).collect();
+        let time = |skip: u32| -> f64 {
+            eng.skip.set(skip);
+            let mut v: Vec<f64> = (0..7).map(|_| eng.verify_tokens_dense(plen, &toks, false).1).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[3]
+        };
+        let base = time(0);
+        println!("dense verify T={tv} at pos {plen}: {base:.2} ms GPU");
+        for (c, name) in engine::CLS_NAMES.iter().enumerate() {
+            let d = base - time(1 << c);
+            if d.abs() > 0.3 { println!("  {name:>11}: {d:7.2} ms"); }
+        }
+        eng.skip.set(0);
+        return;
+    }
+    if let Ok(m) = std::env::var("INK_DBG_ARENA") {
+        // run only layer slots in the mask through the prefill (t = 1) and the verify path; compare the intermediates
+        let only: u64 = m.parse().unwrap_or(1);
+        let plen = lens[0];
+        let ptoks = &all[..plen];
+        let snap = |verify: bool| {
+            eng.reset(); eng.skip_visit_mask.set(0); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+            let mut s = Session::new(&eng, &tk);
+            let first = s.prefill(ptoks);
+            eng.skip_visit_mask.set(!only);
+            if verify { let _ = eng.verify_tokens_dense(plen, &[first], false); }
+            else { eng.set_tokens(plen, &[first]); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, plen, 1, false, false); cb.commit(); cb.waitUntilCompleted(); }
+            eng.skip_visit_mask.set(0);
+            eng.dbg_arena()
+        };
+        let (pa, va) = (snap(false), snap(true));
+        for ((n, x), (_, y)) in pa.iter().zip(&va) {
+            let md = x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let mx = x.iter().fold(0f32, |m, a| m.max(a.abs()));
+            println!("  {n:>5}: max diff {md:10.5} (max |prefill| {mx:9.3})");
+        }
+        return;
+    }
+    for &plen in &lens {
+        if plen >= all.len() { break; }
+        let ptoks = &all[..plen];
+        eng.reset(); eng.reserve(plen + 64, false); eng.ensure_batch(eng.chunk);
+        let mut s = Session::new(&eng, &tk);
+        let first = s.prefill(ptoks);
+        let mut toks = vec![first];
+        let mut refs = Vec::new();
+        for j in 0..nt {
+            let pos = plen + j;
+            eng.set_tokens(pos, &[toks[j]]);
+            let cb = eng.gpu.cmd(); eng.encode_step(&cb, pos, true, true); cb.commit(); cb.waitUntilCompleted();
+            let lg = eng.logits();
+            let (bi, bv) = lg.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+            refs.push((bi as u32, bv));
+            toks.push(bi as u32);
+        }
+        eng.reset();
+        let mut s2 = Session::new(&eng, &tk);
+        let _ = s2.prefill(ptoks);
+        let (v, _) = eng.verify_tokens_dense(plen, &toks[..nt], true);
+        // hidden-state taps (visits 5, 23, 41, 48) of slot 0: verify vs a decode step
+        let vt: Vec<u16> = unsafe { std::slice::from_raw_parts(eng.verify_taps_buf().contents().as_ptr() as *const u16, 4 * 8 * engine::E) }.to_vec();
+        {
+            eng.reset();
+            let mut s3 = Session::new(&eng, &tk);
+            let _ = s3.prefill(ptoks);
+            let tb = eng.gpu.buffer(4 * 8 * engine::E * 2);
+            eng.set_tokens(plen, &[toks[0]]);
+            let cb = eng.gpu.cmd(); eng.encode_step_with_taps(&cb, plen, true, false, Some((&tb, 0, 8))); cb.commit(); cb.waitUntilCompleted();
+            let st: &[u16] = unsafe { std::slice::from_raw_parts(tb.contents().as_ptr() as *const u16, 4 * 8 * engine::E) };
+            let h = |b: u16| -> f32 { let s = if b & 0x8000 != 0 { -1.0 } else { 1.0 }; let e = ((b >> 10) & 31) as i32; let m = (b & 1023) as f32;
+                                      if e == 0 { s * m * 2f32.powi(-24) } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) } };
+            let mut d = String::new();
+            for k in 0..4 {
+                let (mut md, mut mx) = (0f32, 0f32);
+                for i in 0..engine::E { let (a, b) = (h(vt[k * 8 * engine::E + i]), h(st[k * 8 * engine::E + i])); md = md.max((a - b).abs()); mx = mx.max(b.abs()); }
+                d += &format!(" tap{k}: {md:.4}/{mx:.1}");
+            }
+            println!("plen {plen:5} taps verify-vs-step (max diff / max |x|):{d}");
+        }
+        let mut line = format!("plen {plen:5}:");
+        for j in 0..nt {
+            let ok = v[j].ids[0] == refs[j].0;
+            line += &format!("  [{j}] {} {:.2}/{:.2}", if ok { "ok" } else { "XX" }, v[j].vals[0], refs[j].1);
+        }
+        println!("{line}");
+    }
+}
+
 fn run_check_verify(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx.max(4096));
     let tk = Tokenizer::load(&eng.g);

@@ -1,6 +1,6 @@
 # erisinky (`inkling`)
 
-A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
+A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap` — plus a [Vulkan backend](#vulkan-backend-intel-xe2--xe3-eg-panther-lake-arc-b390) for Intel Xe2/Xe3 GPUs.
 
 Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5 Pro), `erisinky` implements **Zero-RoPE KV caching, sparse long-context paging, speculative Turbo decoding, and mechanistic thinking compression** (`Kv256kPool`, DSpark + `WS3P` + `L17-Coda`, TokenDance/KVCOMM multi-agent KV sharing, and the companion [`inkling-ikv`](https://github.com/Eriskii/inkling-ikv) pre-compiled `.ikv` cartridge harness & OpenAI API server):
 
@@ -225,6 +225,30 @@ On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` 
 
 ---
 
+## Vulkan Backend (Intel Xe2 / Xe3, e.g. Panther Lake Arc B390)
+
+Off Apple Silicon the same engine runs on **Vulkan 1.3** (`ash`, buffer device addresses), with the GPU code in **Slang**:
+
+- `src/gpu/` picks the backend per target: `metal.rs` on macOS, `vulkan.rs` elsewhere. The Vulkan wrapper keeps the Metal-shaped API (buffer slot *i* = push-constant pointer *i*, `setBytes` = per-command-buffer upload arena, 32-wide SIMD-groups = required subgroup size 32), so the ~200 dispatch sites in `src/*.rs` are shared. It also splits grids beyond Vulkan's workgroup-count limits, buffers beyond 4 GiB, and long command buffers (xe kills a single submission after 5 s).
+- `tools/msl2slang.py` translates `src/*.metal` (and the Metal sources embedded in Rust) into `shaders/gen/*.slang`, checked in. **After editing a `.metal` file, run `python3 tools/msl2slang.py`** (`--check` fails if `shaders/gen/` is stale). `build.rs` compiles every shader with `slangc`.
+- Kernels built on Metal tensor ops (M5 neural-accelerator `matmul2d`) are hand-written for the **Xe matrix engines** (XMX, KHR cooperative matrices, subgroup 16) in `shaders/xe_*.slang`; `shaders/_xe.slang` holds the shared fp16 GEMM tile and dequantizers.
+- Q4_K prefill GEMMs (MoE gate/up, attention projections) use an **integer-B** tile: each lane builds its weight fragments with integer ops only (fp16 bits `0x3C00 | n·sc`, exact), applies `d` once per 256-k super-block in fp32 and the min term with two small extra multiply-adds against per-token sub-block sums (`k_xsum`). ~1.5x the fp16-dequantizing tile on a B390 and 10-90x more accurate per GEMM (weights are never rounded to fp16). `INK_NO_Q4I=1` switches back for A/B comparisons.
+- `nix develop` provides the toolchain (Rust with the `aarch64-apple-darwin` std so the Metal backend can be `cargo check`ed from Linux, `slangc`, Vulkan tools/layers); `nix build` builds the engine; `nix build .#ref-logits` builds the llama.cpp parity oracle.
+
+Measured on an Arc B390 (Core Ultra X9 388H, LPDDR5-7467, ~100 GB/s), Q4_K_M:
+
+| | `inkling` (Vulkan) | `llama.cpp` (Vulkan) |
+|---|---|---|
+| Decode (greedy, `--slow`) | **24–25 tok/s** (~87% of the ~28 tok/s roofline: 3.53 GB of weights per token at the measured ~100 GB/s) | 19.3 tok/s |
+| Prefill, 2048-token chunk | **980–995 tok/s** | 335 tok/s |
+| Batched decode, B = 32, `--temp 1` | **158 tok/s** aggregate (225 greedy, but greedy `bench-batch` streams are identical and share experts) | — |
+
+Verification on the B390: `check --ref` (llama.cpp logits, 2126-token prefill + decode: 25/25 argmax), `check-verify` (dense 16/16), `check-spec` (bit-exact lossless on Dense & Sparse), `check-batch` (4/4), `check-loopcd`, `bench-offload` (bit-exact). Backend and kernel tests: `cargo test --release --test vk_backend --test vk_kernels` (`--ignored` for throughput benchmarks).
+
+Not yet on Vulkan: the Metal-only `INK_NO_HGEMM` fallback GEMMs and the M5 tensor-core micro-benchmarks (`kgemm`, `kb_tc_*`). Known gap: Sparse (`Kv256kPool`) verify agrees with its own decode step on 15–16/16 top-1 with up to ~0.8 logit difference, where Metal is bit-invariant. Dev knobs: `INK_VK_DEVICE`, `INK_VK_TRACE=1` (log dispatches), `INK_VK_NOOP=k_a,k_b` (drop kernels), `INK_VK_SPLIT=N`, `INK_SLANG_FP=precise` (no FP contraction), `INK_VK_PROF=1` (per-kernel GPU time; `bench` prints prefill and decode tables, dispatches are serialized while it is on), `INK_NO_Q4I=1` (fp16 tiles for Q4_K prefill GEMMs).
+
+---
+
 ## Model Architecture (`inkling2_loop`)
 
 `inkling2_loop` executes **24 physical layers** as **48 layer executions** by looping layers 6–17 three times (48 distinct KV and convolution cache slots):
@@ -265,11 +289,19 @@ src/batch.metal         Batched paged-KV decode kernels
 src/batch_opt.metal     Optimized B=1/batched Kv256kPool WHT quantize, sketch-scan, and sparse-attention kernels
 src/kv_share.metal      Fused TokenDance Master-Mirror + sparse-diff attention kernels
 src/bench_kernels.metal Matvec & GEMM micro-benchmark kernels
-src/metal.rs            Minimal objc2-metal compute wrapper
+src/gpu/metal.rs        Minimal objc2-metal compute wrapper (macOS)
+src/gpu/vulkan.rs       Vulkan 1.3 backend with the same API (elsewhere)
+src/sys.rs              OS shims (page size, uncached I/O, memory accounting) for macOS & Linux
+shaders/gen/*.slang     Metal kernels translated to Slang by tools/msl2slang.py (generated, checked in)
+shaders/xe_*.slang      Hand-written Intel Xe matrix-engine ports of the tensor-op kernels (GEMMs, flash attention, DSpark)
+shaders/_common.slang   MSL compatibility layer + binding ABI; shaders/_xe.slang: shared XMX GEMM tile & dequantizers
+build.rs                Compiles shaders/ with slangc and generates the Vulkan kernel table
+tests/vk_*.rs           Vulkan backend self-tests, kernel tests and microbenchmarks
 src/gguf.rs             Zero-copy mmapped GGUF reader
 src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
 src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
-tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
+tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification (`nix build .#ref-logits`)
+tools/msl2slang.py      Metal -> Slang translator for the Vulkan backend
 ```
 
 ---

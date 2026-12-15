@@ -9,9 +9,9 @@
 //!   slots carry the true prefix-induced KV offset shift — and `blk.5` (slot 5) is a natural early check layer!
 
 use crate::engine::{Engine, EXT, HD, LOOP_END, LOOP_START, NCH, NH, NKV, NREL, N_PHYS, N_SLOT};
-use crate::metal::{Buf, Enc};
+use crate::gpu::{Buf, Enc};
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::prelude::*;
 use std::collections::HashMap;
 
 pub const KV_BLK: usize = 32;

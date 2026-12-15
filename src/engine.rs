@@ -1,8 +1,8 @@
 //! Inkling 2 Mini decode engine: weight binding, GPU memory layout and the per-token dispatch schedule.
 
 use crate::gguf::*;
-use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::*;
+use crate::gpu::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -78,6 +78,10 @@ pub(crate) const C_CTRLN: u32 = 20; pub(crate) const C_TOPK: u32 = 21;
 pub(crate) const C_EMBED: u32 = 0; pub(crate) const C_MIXA: u32 = 1; pub(crate) const C_QKV: u32 = 2; pub(crate) const C_ATTN: u32 = 3; pub(crate) const C_COMB: u32 = 4; pub(crate) const C_WO: u32 = 5;
 pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate) const C_GU: u32 = 8; pub(crate) const C_DOWN: u32 = 9; pub(crate) const C_CTRLD: u32 = 10; pub(crate) const C_CTRLA: u32 = 11;
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
+
+/// The f32-activation tensor-op kernels (`k_gemm_t`, `k_moe_gemm_t`, `k_attn_bt`) exist on this backend. The fp16-activation
+/// (`hgemm`) path exists everywhere (Vulkan: shaders/xe_*.slang, gated by `layout_ok`).
+const TENSOR_OPS: bool = cfg!(target_os = "macos");
 
 pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
@@ -193,6 +197,34 @@ pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, p
 pub(crate) struct HSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub xh_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub hout: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct GemmHArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub seg: [HSeg; 10] }
+/// Vulkan Q4_K integer-B tiles (shaders/xe_hgemm.slang k_gemm_q4k*, k_moe_q4k*, k_xsum): GemmHArgs / MoeGemmHArgs plus the
+/// offsets of the inputs' token sums
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GemmQ4Args { nseg: u32, t: u32, pad: [u32; 2], seg: [HSeg; 10], xs_off: [u32; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeQ4Args { g: MoeGemmHArgs, xs_off: u32, perm_off: u32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct XsumArgs { xh_off: u32, ldx: u32, k: u32, rows: u32, out_off: u32 }
+/// the integer-B Q4_K GEMMs (Vulkan; ~1.5x the fp16-dequantizing tiles on Xe3, and exact weights). INK_NO_Q4I=1: the
+/// fp16 tiles instead (A/B comparisons)
+fn q4i() -> bool {
+    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| cfg!(not(target_os = "macos")) && std::env::var_os("INK_NO_Q4I").is_none())
+}
+/// Vulkan: the fused / token-loop versions of small prefill kernels (shaders/xe_fuse.slang); INK_NO_FUSE=1: the originals
+fn fuse() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| cfg!(not(target_os = "macos")) && std::env::var_os("INK_NO_FUSE").is_none())
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PostTokArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, n: u32, comb: u32, yd_off: u32, inv_off: u32, pad: u32 }
+/// tokens per threadgroup of k_post_tok
+const PT_TOK: usize = 32;
+/// per path: (dense projections, MoE gate/up); INK_NO_Q4I_DENSE / INK_NO_Q4I_MOE turn one off (bisecting)
+fn q4i_paths() -> (bool, bool) {
+    static Q: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| (q4i() && std::env::var_os("INK_NO_Q4I_DENSE").is_none(), q4i() && std::env::var_os("INK_NO_Q4I_MOE").is_none()))
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MoeGemmHArgs {
     pub w_lo: u32, pub w_hi: u32, pub expert_bytes: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub xh_off: u32,
@@ -350,7 +382,7 @@ pub struct BArena {
     vec0: u32, q: u32, gate: u32, k: u32, v: u32, rel: u32, sink: u32, kdyn: u32, vdyn: u32, qp: u32, rp: u32, attn_g: u32,
     inp: [u32; 3], msg: [u32; 4], cin: [u32; 3], fin: u32, finc: u32, ctrlg: [u32; 4],
     cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
-    xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
+    xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4], xsum: u32,
     tl: [u32; NTC], tl2: u32, ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32,
     ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32,
@@ -380,6 +412,8 @@ impl BArena {
         b.agh = take(t * NH * HD / 2);
         b.xgh = take(t * TOPK * E / 2);
         b.acth = take(t * TOPK * FF / 2);
+        // Q4_K token sums (Vulkan integer-B GEMMs): up to 3 inputs of E halves per token (K / 16 halves of sums each)
+        b.xsum = take(if q4i() { 3 * t * (E / 16) / 2 + 64 } else { 0 });
         for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
         for i in 0..4 { b.ctrlg[i] = take(t * 64); }
         b.wo_y = take(t * E); b.ffn_y = take(t * E);
@@ -799,7 +833,7 @@ impl Engine {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            let _ = crate::sys::set_nocache(std::os::fd::AsRawFd::as_raw_fd(&file));
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
@@ -817,11 +851,11 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: TENSOR_OPS && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: !TENSOR_OPS || (std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err()),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
-            skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
+            skip: std::cell::Cell::new(std::env::var("INK_SKIP_CLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)), n_pass_override: std::cell::Cell::new(N_PASS),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
             skip_pass0: std::cell::Cell::new(false),
@@ -830,8 +864,12 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
+        if !TENSOR_OPS && (std::env::var("INK_NO_HGEMM").is_ok() || std::env::var("INK_NO_TENSOR").is_ok()) {
+            eprintln!("[inkling] INK_NO_HGEMM / INK_NO_TENSOR: the f32-activation fallback kernels are Metal-only; keeping the fp16 path");
+        }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
+        assert!(ok || TENSOR_OPS, "this GPU's cooperative-matrix accumulator layout is not the Xe one shaders/xe_*.slang were written for");
         eng.release_batch();
         if !ok {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
@@ -2271,6 +2309,20 @@ impl Engine {
     }
     /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
     /// (see the comment above k_gemm_sg in prefill.metal).
+    #[cfg(not(target_os = "macos"))]
+    fn layout_ok(&self) -> bool {
+        // Xe cooperative-matrix accumulators (shaders/_xe.slang): lane l holds column l, element i is row i of 8x16
+        let out_off = self.ba.get().yd;
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        e.pso(&self.gpu.pso("k_layout_sg")); e.bytes(&out_off, 5);
+        e.dispatch((1, 1, 1), 16);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(out_off as usize), 256) };
+        (0..16).all(|l| o[l * 16 + 15] == 8.0 && (0..8).all(|i| o[l * 16 + i] == ((i << 8) | l) as f32))
+    }
+    #[cfg(target_os = "macos")]
     fn layout_ok(&self) -> bool {
         {
             let out_off = self.ba.get().yd;
@@ -2312,6 +2364,23 @@ impl Engine {
             }
         }
         true
+    }
+    /// (dev) batch-arena intermediates of token 0 as f32 (fp16 regions converted), to compare the batch paths
+    pub fn dbg_arena(&self) -> Vec<(&'static str, Vec<f32>)> {
+        let b = self.ba.get();
+        let a = self.act.borrow();
+        let base = a.contents().as_ptr() as *const f32;
+        let f = |off: u32, n: usize| unsafe { std::slice::from_raw_parts(base.add(off as usize), n).to_vec() };
+        let h = |off: u32, n: usize| -> Vec<f32> {
+            unsafe { std::slice::from_raw_parts(base.add(off as usize) as *const u16, n) }.iter().map(|&x| {
+                let s = if x & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let (e, m) = (((x >> 10) & 31) as i32, (x & 1023) as f32);
+                if e == 0 { s * m * 2f32.powi(-24) } else if e == 31 { f32::NAN } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+            }).collect()
+        };
+        vec![("xh0", h(b.xh[0], E)), ("q", h(b.q, NH * HD)), ("gate", h(b.gate, NH * HD)), ("k", f(b.k, NKV * HD)), ("v", f(b.v, NKV * HD)),
+             ("rel", f(b.rel, NH * NREL)), ("sink", f(b.sink, NH)), ("qp", h(b.qp, NH * HD)), ("rp", f(b.rp, NH * NREL)),
+             ("agh", h(b.agh, NH * HD)), ("wo_y", f(b.wo_y, E)), ("fh", h(b.fh, E)), ("rlog", f(b.rlog, NEXP)), ("sel", f(b.sel, 16))]
     }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
@@ -2643,11 +2712,10 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
-                 self.gpu.dev.name(),
-                 self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
-                 self.gpu.dev.maxBufferLength() as f64 / (1u64 << 30) as f64);
+                 self.gpu.device_name(),
+                 self.gpu.recommended_max_working_set() as f64 / (1u64 << 30) as f64,
+                 self.gpu.max_buffer_length() as f64 / (1u64 << 30) as f64);
         self.ensure_batch(512);
         let b = self.ba.get();
         let h = self.act.borrow().contents().as_ptr() as *mut u16;
@@ -3433,11 +3501,50 @@ impl Engine {
             e.barrier();
             return;
         }
+        let rest;
+        let segs = if q4i_paths().0 && t > 64 && self.skip.get() & (1 << cls) == 0 {
+            rest = self.gemm_q4k(e, segs, t);
+            if rest.is_empty() { e.barrier(); return; }
+            &rest[..]
+        } else { segs };
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
         if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
         else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+    }
+    /// token sums of `rows` fp16 rows (k halves, `ldx` apart) for the Q4_K integer-B GEMMs; no barrier
+    fn xsum(&self, e: &Enc, xh_off: u32, ldx: usize, k: usize, rows: usize, out_off: u32) {
+        let a = XsumArgs { xh_off, ldx: ldx as u32, k: k as u32, rows: rows as u32, out_off };
+        e.pso(&self.gpu.pso("k_xsum")); e.bytes(&a, 5); e.dispatch(((rows * k / 8).div_ceil(256), 1, 1), 256);
+    }
+    /// Vulkan: the Q4_K segments of a prefill GEMM on the integer-B tile (k_gemm_q4k_2x8: 64 tokens x 256 rows per
+    /// threadgroup): token sums of each distinct input, then one dispatch (no barrier after it). Returns the other segments.
+    fn gemm_q4k(&self, e: &Enc, segs: &[HSeg], t: usize) -> Vec<HSeg> {
+        let (q4, rest): (Vec<HSeg>, Vec<HSeg>) = segs.iter().partition(|s| s.wtype == T_Q4_K && s.k % 256 == 0 && s.wsrc == 0);
+        if q4.is_empty() { return rest; }
+        let b = self.ba.get();
+        let mut a = GemmQ4Args { nseg: q4.len() as u32, t: t as u32, ..Default::default() };
+        let mut xs: Vec<(u32, u32, u32)> = Vec::new();    // (input, k, sums)
+        let (mut next, mut tiles) = (b.xsum, 0u32);
+        for (i, sg) in q4.iter().enumerate() {
+            let off = match xs.iter().find(|x| x.0 == sg.xh_off && x.1 == sg.k) {
+                Some(x) => x.2,
+                None => {
+                    let off = next;
+                    next += (t * sg.k as usize / 32).next_multiple_of(64) as u32;
+                    assert!(next <= b.xsum + (3 * b.cap * (E / 16) / 2 + 64) as u32, "Q4_K token sums overflow their arena region");
+                    self.xsum(e, sg.xh_off, sg.k as usize, sg.k as usize, t, off);
+                    xs.push((sg.xh_off, sg.k, off));
+                    off
+                }
+            };
+            a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(256);
+            a.xs_off[i] = off;
+        }
+        e.barrier();
+        e.pso(&self.gpu.pso("k_gemm_q4k_2x8")); e.bytes(&a, 5); e.dispatch((t.div_ceil(64), tiles as usize, 1), 256);
+        rest
     }
     pub(crate) fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
@@ -3563,6 +3670,10 @@ impl Engine {
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
+        if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {      // (dev) as in layer_verify_dense
+            if ip % BLOCK == 0 { blocks.push(cur); }
+            return cur;
+        }
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
@@ -3728,7 +3839,11 @@ impl Engine {
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
         let cv = ConvBArgs { y_off: sh(b.wo_y, E), ldy: es, res_off: sh(vo(cur), E), out_off: sh(vo(mid), E), cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                              convw_off: l.attn_post_conv, has_res: (!block_start) as u32, pad: 0 };
-        self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
+        if fuse() {
+            let pt = PostTokArgs { y_off: cv.y_off, ldy: es, res_off: cv.res_off, out_off: cv.out_off, cs_off: cv.cs_off, convw_off: cv.convw_off,
+                                   has_res: cv.has_res, n: nn_, ..Default::default() };
+            self.go(e, C_WOPOST, "k_post_tok", &pt, (E / 256, n.div_ceil(PT_TOK), 1), 64);
+        } else { self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256); }
         let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         if block_start { blocks.push(cur); }
@@ -3755,9 +3870,12 @@ impl Engine {
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
+        // Vulkan: the gate/up GEMM on the Q4_K integer-B tile (k_moe_q4k: 64 gate + 64 up rows per threadgroup)
+        let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
+        let gu_q4 = q4i_paths().1 && self.hgemm && !moe_lora && l.gu.ty == T_Q4_K && E % 256 == 0;
         if self.hgemm {
-            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
-                                  dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
+            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind,
+                                  gu_y: (if gu_q4 { FF / 64 } else { FF / 32 }) as u32, dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
             self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
@@ -3773,9 +3891,10 @@ impl Engine {
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
-            self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true);
+            // the integer-B tile reads the source rows through perm (no gather pass) and needs their token sums
+            if gu_q4 { if self.skip.get() & (1 << C_GU) == 0 { self.xsum(e, sh(b.fh, E / 2), E, E, n, b.xsum); } }
+            else { self.tohalf_x(e, C_GATHER, sh(b.fh, E / 2), E, b.xgh, E, E, n * TOPK, Some(b.perm), true); }
             e.barrier();
-            let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
             // tiles in four widths, sized on the GPU by the routing kernel (indirect dispatch); classes run concurrently
             if self.skip.get() & (1 << C_GU) == 0 {
                 if moe_lora {
@@ -3799,8 +3918,15 @@ impl Engine {
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
-                        e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        if gu_q4 {
+                            // 128-token tiles: 4 token groups (256 threads); 64-token tiles: 2 (128 threads)
+                            let q = MoeQ4Args { g: MoeGemmHArgs { xh_off: sh(b.fh, E / 2), ..g }, xs_off: b.xsum, perm_off: b.perm, pad: [0; 2] };
+                            e.pso(&self.gpu.pso(if c == 0 { "k_moe_q4k" } else { "k_moe_q4k2" })); e.bytes(&q, 5);
+                            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, if c == 0 { 256 } else { 128 });
+                        } else {
+                            e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                            e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
+                        }
                     }
                     e.barrier();
                 }
@@ -3827,7 +3953,10 @@ impl Engine {
         self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
-        if self.hgemm {
+        // Vulkan: the combine runs inside the FFN post-conv (k_post_tok) unless a MoE LoRA adds to ffn_y in between
+        let comb_fused = fuse() && self.hgemm && !self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
+        if comb_fused {
+        } else if self.hgemm {
             self.go(e, C_COMB2, "k_moe_comb_h", &ca, (n, E.div_ceil(1024), 1), 256);
             if let Some(p) = self.persona.borrow().as_ref() {
                 if p.has_moe_lora() {
@@ -3840,7 +3969,11 @@ impl Engine {
         let out = va.alloc(&live);
         let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                              convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };
-        self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
+        if fuse() {
+            let pt = PostTokArgs { y_off: cv.y_off, ldy: es, res_off: cv.res_off, out_off: cv.out_off, cs_off: cv.cs_off, convw_off: cv.convw_off,
+                                   has_res: 1, n: nn_, comb: comb_fused as u32, yd_off: b.yd, inv_off: b.inv, pad: 0 };
+            self.go(e, if comb_fused { C_COMB2 } else { C_FFNPOST }, "k_post_tok", &pt, (E / 256, n.div_ceil(PT_TOK), 1), 64);
+        } else { self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256); }
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         out

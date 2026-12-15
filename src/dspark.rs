@@ -12,13 +12,13 @@
 
 use crate::engine::{Engine, E, HD, NH, NKV};
 use crate::kv256k::{Kv256kPool, Kv256kSession};
-use crate::metal::{Buf, Enc, Pso};
+use crate::gpu::{Buf, Enc, Pso};
 use crate::spec::{
     filtered_target_dist, next_u01, pack_node_path, verify_draft_topk_with_policy_masked,
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -2130,7 +2130,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
             let mut k0_pending_none = false;
             let limit = K0_PROBE.min(max_new_toks - out.len());
             if temp <= 0.0 && limit > 0 {
-                let mut inflight: std::collections::VecDeque<(usize, crate::metal::CmdBuf)> = std::collections::VecDeque::new();
+                let mut inflight: std::collections::VecDeque<(usize, crate::gpu::CmdBuf)> = std::collections::VecDeque::new();
                 eng.set_tokens(p0, &[anchor_tok]);
                 let cb_first = eng.gpu.cmd();
                 eng.encode_step_with_taps(&cb_first, p0, true, true, Some((&dspark.taps_k0, 0, 64)));

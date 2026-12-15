@@ -122,7 +122,7 @@ impl Gguf {
     pub fn open(path: &str) -> std::io::Result<Gguf> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len() as usize;
-        let page = 16384usize;
+        let page = crate::sys::page_size(); // never map whole pages past EOF (SIGBUS, and GPU import can't pin them)
         let map_len = file_len.div_ceil(page) * page;
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)

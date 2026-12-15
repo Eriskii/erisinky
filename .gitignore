@@ -8,3 +8,6 @@
 /ref/*.log
 /tools/ref_logits
 .DS_Store
+/result
+/result-*
+__pycache__/

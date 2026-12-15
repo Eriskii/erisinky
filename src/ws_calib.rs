@@ -17,7 +17,7 @@ use crate::ws_edit::{
     solve_procrustes, solve_ridge_ex, top_r_principal_dirs, AlphaEditDnProj, DsLoopCdCalib,
     PbPatch, ReplaceMeBridge, WsPatch,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::gpu::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -48,12 +48,12 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-fn read_buf_f32(buf: &crate::metal::Buf, n: usize) -> Vec<f32> {
+fn read_buf_f32(buf: &crate::gpu::Buf, n: usize) -> Vec<f32> {
     let ptr = buf.contents().as_ptr() as *const f32;
     unsafe { std::slice::from_raw_parts(ptr, n).to_vec() }
 }
 
-fn read_buf_f16_as_f32(buf: &crate::metal::Buf, n: usize) -> Vec<f32> {
+fn read_buf_f16_as_f32(buf: &crate::gpu::Buf, n: usize) -> Vec<f32> {
     let ptr = buf.contents().as_ptr() as *const u16;
     let sl = unsafe { std::slice::from_raw_parts(ptr, n) };
     sl.iter().map(|&h| f16_to_f32(h)).collect()
@@ -920,7 +920,7 @@ pub fn run_calibrate_loopcd(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, out_d
                 if pos >= 16 && (pos % 48 == 0) {
                     let mut rng_d = 777u64 + pos as u64;
                     let cb = eng.gpu.cmd();
-                    let e = crate::metal::Enc::new(&cb);
+                    let e = crate::gpu::Enc::new(&cb);
                     ds.encode_draft(eng, &e, pos, seg[pos], 3, 1.0, 0.95, 64, &mut rng_d);
                     e.end();
                     cb.commit();
@@ -2002,7 +2002,7 @@ pub fn run_calibrate_ws2p_p0(eng: &Engine, tk: &Tokenizer, ds: &mut DSpark, out_
                 if pos >= 16 && (pos % 48 == 0) {
                     let mut rng_d = 777u64 + pos as u64;
                     let cb = eng.gpu.cmd();
-                    let e = crate::metal::Enc::new(&cb);
+                    let e = crate::gpu::Enc::new(&cb);
                     ds.encode_draft(eng, &e, pos, seg[pos], 3, 1.0, 0.95, 64, &mut rng_d);
                     e.end();
                     cb.commit();
